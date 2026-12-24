@@ -1,0 +1,7 @@
+/target
+/bench/cnfs_sat
+/bench/cnfs_unsat
+/bench/cnfs_hard
+*.lrat
+*.drat
+/bench/cnfs_hard

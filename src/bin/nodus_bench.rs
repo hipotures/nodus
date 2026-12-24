@@ -1,0 +1,243 @@
+//! A/B benchmark harness comparing `nodus` in-process against external `kissat`.
+//!
+//! Usage:
+//!   nodus-bench <kissat_bin> <cnf_dir1> [cnf_dir2 ...] [--timeout-s 5]
+
+use nodus::dimacs::{parse_dimacs_file, verify_model};
+use nodus::{SolveBudget, SolveStatus, Solver, SolverConfig};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+fn run_kissat(kissat_bin: &str, path: &Path, timeout_s: u64) -> (SolveStatus, f64, f64, u64) {
+    let t0 = Instant::now();
+    let out = Command::new("timeout")
+        .arg(format!("{timeout_s}s"))
+        .arg(kissat_bin)
+        .arg(path)
+        .output()
+        .expect("failed to run kissat");
+    let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let status = match out.status.code().unwrap_or(124) {
+        10 => SolveStatus::Sat,
+        20 => SolveStatus::Unsat,
+        _ => SolveStatus::Interrupted,
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut proc_ms = wall_ms;
+    let mut confs = 0u64;
+    for line in stdout.lines() {
+        if line.starts_with("c process-time:") {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if let Some(pos) = toks.iter().position(|&t| t == "seconds") {
+                if pos > 0 {
+                    if let Ok(sec) = toks[pos - 1].parse::<f64>() {
+                        proc_ms = sec * 1e3;
+                    }
+                }
+            }
+        } else if line.starts_with("c conflicts:") {
+            if let Some(tok) = line.split_whitespace().nth(2) {
+                if let Ok(c) = tok.parse::<u64>() {
+                    confs = c;
+                }
+            }
+        }
+    }
+    (status, wall_ms, proc_ms, confs)
+}
+
+fn collect_cnfs(dirs: &[String]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for d in dirs {
+        let p = Path::new(d);
+        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("cnf") {
+            files.push(p.to_path_buf());
+            continue;
+        }
+        for entry in fs::read_dir(d).expect("failed to read dir") {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) == Some("cnf") {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        eprintln!("Usage: nodus-bench <kissat_bin> <cnf_dir1> [cnf_dir2 ...] [--timeout-s 5]");
+        std::process::exit(1);
+    }
+
+    let kissat_bin = &args[1];
+    let mut timeout_s = 5u64;
+    let mut dirs = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--timeout-s" && i + 1 < args.len() {
+            timeout_s = args[i + 1].parse().expect("invalid timeout");
+            i += 2;
+        } else {
+            dirs.push(args[i].clone());
+            i += 1;
+        }
+    }
+
+    let files = collect_cnfs(&dirs);
+
+    println!(
+        "{:<18} {:>5} {:>5} {:>4} | {:>8} {:>7} {:>6} {:>5} | {:>8} {:>8} {:>7} | {:>6}",
+        "instance", "vars", "bin%", "res",
+        "nod_ms", "n_conf", "Mp/s", "otfs",
+        "k_wall", "k_proc", "k_conf", "ratio"
+    );
+    println!("{}", "-".repeat(110));
+
+    let mut tot_nodus = 0.0;
+    let mut tot_sat_nodus = 0.0;
+    let mut tot_unsat_nodus = 0.0;
+    let mut tot_kwall = 0.0;
+    let mut tot_sat_kwall = 0.0;
+    let mut tot_unsat_kwall = 0.0;
+    let mut tot_kproc = 0.0;
+    let mut tot_nconf = 0u64;
+    let mut tot_kconf = 0u64;
+    let mut tot_props = 0u64;
+    let mut tot_otfs = 0u64;
+    let mut sat_cnt = 0usize;
+    let mut unsat_cnt = 0usize;
+    let mut mismatches = 0usize;
+
+    for p in &files {
+        let inst = parse_dimacs_file(p).expect("failed to parse CNF");
+        let bin_cnt = inst.clauses.iter().filter(|c| c.len() == 2).count();
+        let bin_pct = 100.0 * bin_cnt as f64 / inst.clauses.len().max(1) as f64;
+
+        let t0 = Instant::now();
+        let mut solver = Solver::new(inst.n_vars, SolverConfig::default());
+        for cl in &inst.clauses {
+            solver.add_clause(cl);
+        }
+        let n_stat = solver.solve(SolveBudget {
+            timeout_ms: Some(timeout_s * 1000),
+            ..Default::default()
+        });
+        let nodus_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let st = solver.stats();
+
+        if n_stat == SolveStatus::Sat {
+            assert!(
+                verify_model(&inst.clauses, |l| solver.value(l)),
+                "INVALID MODEL on {:?}",
+                p
+            );
+        }
+
+        let (k_stat, k_wall, k_proc, k_conf) = run_kissat(kissat_bin, p, timeout_s);
+        if n_stat != SolveStatus::Interrupted
+            && k_stat != SolveStatus::Interrupted
+            && n_stat != k_stat
+        {
+            mismatches += 1;
+            eprintln!("MISMATCH on {:?}: nodus={:?} kissat={:?}", p, n_stat, k_stat);
+        }
+
+        tot_nodus += nodus_ms;
+        tot_kwall += k_wall;
+        tot_kproc += k_proc;
+        tot_nconf += st.conflicts;
+        tot_kconf += k_conf;
+        tot_props += st.propagations;
+        tot_otfs += st.otfs_strengthened;
+
+        match k_stat {
+            SolveStatus::Sat => {
+                sat_cnt += 1;
+                tot_sat_nodus += nodus_ms;
+                tot_sat_kwall += k_wall;
+            }
+            SolveStatus::Unsat => {
+                unsat_cnt += 1;
+                tot_unsat_nodus += nodus_ms;
+                tot_unsat_kwall += k_wall;
+            }
+            SolveStatus::Interrupted => {}
+        }
+
+        let mps = (st.propagations as f64 / 1e6) / (nodus_ms / 1e3).max(1e-6);
+        let tag = match n_stat {
+            SolveStatus::Sat => "SAT",
+            SolveStatus::Unsat => "UNS",
+            SolveStatus::Interrupted => "TO!",
+        };
+        let label = format!(
+            "{}/{}",
+            p.parent()
+                .and_then(|pp| pp.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .trim_start_matches("cnfs_"),
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .rsplit('_')
+                .next()
+                .unwrap_or("")
+        );
+        println!(
+            "{:<18} {:>5} {:>4.0}% {:>4} | {:>7.2}ms {:>7} {:>6.1} {:>5} | {:>7.2}ms {:>7.2}ms {:>7} | {:>5.2}x",
+            label,
+            inst.n_vars,
+            bin_pct,
+            tag,
+            nodus_ms,
+            st.conflicts,
+            mps,
+            st.otfs_strengthened,
+            k_wall,
+            k_proc,
+            k_conf,
+            nodus_ms / k_wall.max(0.01)
+        );
+    }
+
+    println!("{}", "-".repeat(110));
+    let total_mps = (tot_props as f64 / 1e6) / (tot_nodus / 1e3).max(1e-6);
+    println!(
+        "SAT ({} CNFs):   nodus={:.1}ms | kissat wall={:.1}ms | ratio={:.2}x",
+        sat_cnt,
+        tot_sat_nodus,
+        tot_sat_kwall,
+        tot_sat_nodus / tot_sat_kwall.max(0.01)
+    );
+    println!(
+        "UNSAT ({} CNFs): nodus={:.1}ms | kissat wall={:.1}ms | ratio={:.2}x",
+        unsat_cnt,
+        tot_unsat_nodus,
+        tot_unsat_kwall,
+        tot_unsat_nodus / tot_unsat_kwall.max(0.01)
+    );
+    println!(
+        "TOTAL ({} CNFs, mismatches={}): nodus={:.1}ms ({} conf, {:.1} Mprops/s, otfs={}) | kissat wall={:.1}ms, proc={:.1}ms ({} conf) | wall ratio={:.2}x",
+        files.len(),
+        mismatches,
+        tot_nodus,
+        tot_nconf,
+        total_mps,
+        tot_otfs,
+        tot_kwall,
+        tot_kproc,
+        tot_kconf,
+        tot_nodus / tot_kwall.max(0.01)
+    );
+
+    if mismatches > 0 {
+        std::process::exit(2);
+    }
+}

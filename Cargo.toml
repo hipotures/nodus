@@ -1,0 +1,23 @@
+[package]
+name = "nodus"
+version = "0.1.0"
+edition = "2024"
+description = "In-process CDCL + AVX-512 XOR SAT solver tailored for Zen 4"
+
+[lib]
+name = "nodus"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nodus"
+path = "src/main.rs"
+
+[[bin]]
+name = "nodus-bench"
+path = "src/bin/nodus_bench.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
