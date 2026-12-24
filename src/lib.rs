@@ -2,5 +2,6 @@
 
 pub mod dimacs;
 mod sat_core;
+pub mod sat_inproc;
 
 pub use sat_core::{Lit, SolveBudget, SolveStatus, Solver, SolverConfig, SolverStats};

@@ -13,6 +13,7 @@
 //! - Incremental `solve_with_assumptions` and `failed_assumptions` core extraction.
 //! - Strictly zero startup tax in Gear 1 (`conflicts < gear2_conflict_threshold`).
 
+use crate::sat_inproc::ReconEntry;
 use std::ops::Not;
 use std::time::{Duration, Instant};
 
@@ -150,12 +151,22 @@ pub struct SolverStats {
     pub mode_switches: u64,
     pub rephases: u64,
     pub stable_mode: bool,
+    pub scc_merged: u64,
+    pub trans_red_removed: u64,
+    pub probe_units: u64,
+    pub probe_hbr: u64,
+    pub viv_strengthened: u64,
+    pub viv_deleted: u64,
+    pub viv_units: u64,
+    pub subsumed: u64,
+    pub ssr_strengthened: u64,
+    pub bve_eliminated: u64,
 }
 
 #[derive(Clone, Copy)]
-struct Watch {
-    blocker: u32,
-    cref: u32,
+pub(crate) struct Watch {
+    pub(crate) blocker: u32,
+    pub(crate) cref: u32,
 }
 
 /// Inline clause header helpers in `arena: Vec<u32>`.
@@ -163,91 +174,97 @@ struct Watch {
 /// - `arena[cref + 0]`: `len: u32`
 /// - `arena[cref + 1]`: `meta: u32` = `(lbd as u32) | ((used as u32) << 16) | ((flags as u32) << 24)`
 /// - `arena[cref + 2 .. cref + 2 + len]`: literals
-const CLAUSE_HDR_WORDS: usize = 2;
-const FLAG_LEARNT: u32 = 1 << 24;
-const FLAG_DELETED: u32 = 2 << 24;
+pub(crate) const CLAUSE_HDR_WORDS: usize = 2;
+pub(crate) const FLAG_LEARNT: u32 = 1 << 24;
+pub(crate) const FLAG_DELETED: u32 = 2 << 24;
+pub(crate) const FLAG_VIVIFIED: u32 = 4 << 24;
 
 #[inline]
-const fn pack_meta(lbd: u16, used: u8, flags: u8) -> u32 {
+pub(crate) const fn pack_meta(lbd: u16, used: u8, flags: u8) -> u32 {
     (lbd as u32) | ((used as u32) << 16) | ((flags as u32) << 24)
 }
 
 #[inline]
-const fn meta_lbd(meta: u32) -> u16 {
+pub(crate) const fn meta_lbd(meta: u32) -> u16 {
     (meta & 0xFFFF) as u16
 }
 
 #[inline]
-const fn meta_used(meta: u32) -> u8 {
+pub(crate) const fn meta_used(meta: u32) -> u8 {
     ((meta >> 16) & 0xFF) as u8
 }
 
 #[inline]
-const fn meta_flags(meta: u32) -> u8 {
+pub(crate) const fn meta_flags(meta: u32) -> u8 {
     (meta >> 24) as u8
 }
 
 #[inline]
-const fn meta_is_learnt(meta: u32) -> bool {
+pub(crate) const fn meta_is_learnt(meta: u32) -> bool {
     (meta & FLAG_LEARNT) != 0
 }
 
 #[inline]
-const fn meta_is_deleted(meta: u32) -> bool {
+pub(crate) const fn meta_is_deleted(meta: u32) -> bool {
     (meta & FLAG_DELETED) != 0
 }
 
 #[inline]
-const fn meta_set_lbd(meta: u32, lbd: u16) -> u32 {
+pub(crate) const fn meta_is_vivified(meta: u32) -> bool {
+    (meta & FLAG_VIVIFIED) != 0
+}
+
+#[inline]
+pub(crate) const fn meta_set_lbd(meta: u32, lbd: u16) -> u32 {
     (meta & 0xFFFF_0000) | (lbd as u32)
 }
 
 #[inline]
-const fn meta_set_used(meta: u32, used: u8) -> u32 {
+pub(crate) const fn meta_set_used(meta: u32, used: u8) -> u32 {
     (meta & 0xFF00_FFFF) | ((used as u32) << 16)
 }
 
 /// Compact 4-byte propagation reason.
 /// Top 2 bits: 00 = Decision, 01 = Binary(other_lit), 10 = Clause(cref).
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Reason(u32);
+pub(crate) struct Reason(u32);
 
 impl Reason {
-    const DECISION: Self = Self(0);
+    pub(crate) const DECISION: Self = Self(0);
     const TAG_MASK: u32 = 0xC000_0000;
     const VAL_MASK: u32 = 0x3FFF_FFFF;
     const TAG_BIN: u32 = 0x4000_0000;
     const TAG_CLAUSE: u32 = 0x8000_0000;
 
     #[inline]
-    fn binary(other_lit: u32) -> Self {
+    pub(crate) fn binary(other_lit: u32) -> Self {
         debug_assert!(other_lit <= Self::VAL_MASK);
         Self(Self::TAG_BIN | other_lit)
     }
 
     #[inline]
-    fn clause(cref: u32) -> Self {
+    pub(crate) fn clause(cref: u32) -> Self {
         debug_assert!(cref <= Self::VAL_MASK);
         Self(Self::TAG_CLAUSE | cref)
     }
 
     #[inline]
-    fn is_decision(self) -> bool {
+    pub(crate) fn is_decision(self) -> bool {
         self.0 == 0
     }
 
     #[inline]
-    fn is_binary(self) -> bool {
+    pub(crate) fn is_binary(self) -> bool {
         (self.0 & Self::TAG_MASK) == Self::TAG_BIN
     }
 
     #[inline]
-    fn payload(self) -> u32 {
+    pub(crate) fn payload(self) -> u32 {
         self.0 & Self::VAL_MASK
     }
 }
 
-enum Conflict {
+pub(crate) enum Conflict {
     Binary(u32, u32),
     Clause(u32),
 }
@@ -270,14 +287,14 @@ fn luby(mut i: u64) -> u64 {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct VarData {
-    level: u32,
-    reason: Reason,
+pub(crate) struct VarData {
+    pub(crate) level: u32,
+    pub(crate) reason: Reason,
 }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct VmtfLink {
+pub(crate) struct VmtfLink {
     prev: u32,
     next: u32,
     stamp: u64,
@@ -285,7 +302,7 @@ struct VmtfLink {
 
 /// Variable Move-To-Front (VMTF) decision queue for Focused mode.
 /// O(1) bump and O(1) unassign cursor update, single-array cache-friendly layout.
-struct VmtfQueue {
+pub(crate) struct VmtfQueue {
     links: Vec<VmtfLink>,
     head: u32,             // oldest
     tail: u32,             // newest (front of decision order)
@@ -389,7 +406,7 @@ impl VmtfQueue {
     }
 
     #[inline]
-    fn on_unassign(&mut self, v: usize) {
+    pub(crate) fn on_unassign(&mut self, v: usize) {
         let st = unsafe { self.links.get_unchecked(v).stamp };
         if st > self.unassigned_stamp {
             self.unassigned = v as u32;
@@ -398,11 +415,11 @@ impl VmtfQueue {
     }
 
     #[inline]
-    fn pick(&mut self, values: &[i8]) -> Option<u32> {
+    fn pick(&mut self, values: &[i8], eliminated: &[bool]) -> Option<u32> {
         let mut cur = self.unassigned;
         while cur != VMTF_NONE {
             let ci = cur as usize;
-            if unsafe { *values.get_unchecked(ci << 1) } == 0 {
+            if unsafe { *values.get_unchecked(ci << 1) == 0 && !*eliminated.get_unchecked(ci) } {
                 self.unassigned = cur;
                 self.unassigned_stamp = unsafe { self.links.get_unchecked(ci).stamp };
                 return Some(cur);
@@ -415,8 +432,8 @@ impl VmtfQueue {
     }
 
     #[inline]
-    fn peek_stamp(&mut self, values: &[i8]) -> u64 {
-        if let Some(v) = self.pick(values) {
+    fn peek_stamp(&mut self, values: &[i8], eliminated: &[bool]) -> u64 {
+        if let Some(v) = self.pick(values, eliminated) {
             self.links[v as usize].stamp
         } else {
             0
@@ -425,10 +442,10 @@ impl VmtfQueue {
 }
 
 /// VSIDS binary max-heap for Stable mode.
-struct VarHeap {
+pub(crate) struct VarHeap {
     heap: Vec<u32>,
     pos: Vec<i32>,
-    activity: Vec<f64>,
+    pub(crate) activity: Vec<f64>,
     var_inc: f64,
 }
 
@@ -506,7 +523,7 @@ impl VarHeap {
     }
 
     #[inline]
-    fn insert(&mut self, v: u32) {
+    pub(crate) fn insert(&mut self, v: u32) {
         if self.pos[v as usize] < 0 {
             let i = self.heap.len();
             self.heap.push(v);
@@ -545,13 +562,13 @@ impl VarHeap {
         }
     }
 
-    /// Rebuild heap from all unassigned variables in O(n) (Floyd's heapify).
-    fn rebuild(&mut self, values: &[i8]) {
+    /// Rebuild heap from all unassigned, non-eliminated variables in O(n) (Floyd's heapify).
+    fn rebuild(&mut self, values: &[i8], eliminated: &[bool]) {
         self.heap.clear();
         self.pos.fill(-1);
         let n_vars = values.len() >> 1;
         for v in 0..n_vars {
-            if values[v << 1] == 0 {
+            if values[v << 1] == 0 && !eliminated[v] {
                 let idx = self.heap.len() as i32;
                 self.heap.push(v as u32);
                 self.pos[v] = idx;
@@ -566,10 +583,11 @@ impl VarHeap {
     }
 
     #[inline]
-    fn peek_activity(&mut self, values: &[i8]) -> f64 {
+    fn peek_activity(&mut self, values: &[i8], eliminated: &[bool]) -> f64 {
         while let Some(&v) = self.heap.first() {
-            if values[(v as usize) << 1] == 0 {
-                return self.activity[v as usize];
+            let vi = v as usize;
+            if values[vi << 1] == 0 && !eliminated[vi] {
+                return self.activity[vi];
             }
             self.pop_max();
         }
@@ -584,37 +602,37 @@ impl VarHeap {
 
 /// High-throughput in-process CDCL SAT solver.
 pub struct Solver {
-    cfg: SolverConfig,
-    n_vars: usize,
-    ok: bool,
+    pub(crate) cfg: SolverConfig,
+    pub(crate) n_vars: usize,
+    pub(crate) ok: bool,
 
     // Clause storage (inline headers in flat arena for single-cache-line BCP)
-    arena: Vec<u32>,
-    clause_refs: Vec<u32>,
-    bin_watches: Vec<Vec<u32>>,
-    watches: Vec<Vec<Watch>>,
-    bin_clause_count: usize,
+    pub(crate) arena: Vec<u32>,
+    pub(crate) clause_refs: Vec<u32>,
+    pub(crate) bin_watches: Vec<Vec<u32>>,
+    pub(crate) watches: Vec<Vec<Watch>>,
+    pub(crate) bin_clause_count: usize,
 
     // Assignment & trail (values indexed by literal code: 1 = true, -1 = false, 0 = unassigned)
-    values: Vec<i8>,
+    pub(crate) values: Vec<i8>,
     saved_phase: Vec<i8>,
     target_phase: Vec<i8>,
     best_phase: Vec<i8>,
     target_trail_len: usize,
     best_trail_len: usize,
-    vardata: Vec<VarData>,
-    trail: Vec<u32>,
-    trail_lim: Vec<usize>,
-    qhead: usize,
-    qhead_bin: usize,
+    pub(crate) vardata: Vec<VarData>,
+    pub(crate) trail: Vec<u32>,
+    pub(crate) trail_lim: Vec<usize>,
+    pub(crate) qhead: usize,
+    pub(crate) qhead_bin: usize,
 
     // Decision heuristics
-    vmtf: VmtfQueue,
-    heap: VarHeap,
+    pub(crate) vmtf: VmtfQueue,
+    pub(crate) heap: VarHeap,
 
     // Conflict analysis scratch
-    seen: Vec<u8>,
-    seen_list: Vec<usize>,
+    pub(crate) seen: Vec<u8>,
+    pub(crate) seen_list: Vec<usize>,
     learnt: Vec<u32>,
     to_bump: Vec<usize>,
     add_buf: Vec<u32>,
@@ -622,30 +640,59 @@ pub struct Solver {
     stamp_id: u32,
     failed_assumps: Vec<Lit>,
 
+    // Inprocessing state & model reconstruction
+    pub(crate) frozen: Vec<u8>,
+    pub(crate) eliminated: Vec<bool>,
+    pub(crate) has_eliminated: bool,
+    pub(crate) rep_map: Vec<u32>,
+    pub(crate) recon_stack: Vec<ReconEntry>,
+    pub(crate) recon_lits: Vec<u32>,
+    pub(crate) model: Vec<i8>,
+    pub(crate) has_model: bool,
+
     // Search stats & schedules
-    conflicts: u64,
-    propagations: u64,
+    pub(crate) conflicts: u64,
+    pub(crate) propagations: u64,
     decisions: u64,
     restarts: u64,
     otfs_strengthened: u64,
     mode_switches: u64,
-    learnt_live: usize,
+    pub(crate) learnt_live: usize,
     reduce_limit: u64,
     reduce_count: u64,
     fast_lbd: f64,
     slow_lbd: f64,
     confs_since_restart: u64,
-    stable: bool,
+    pub(crate) stable: bool,
     mode_limit: u64,
     mode_span: u64,
     rephase_limit: u64,
     rephase_count: u64,
     luby_idx: u64,
+
+    // Phase 2 inprocessing schedules & stats
+    pub(crate) inproc_limit: u64,
+    pub(crate) inproc_rounds: u64,
+    pub(crate) vivify_limit: u64,
+    pub(crate) vivify_rounds: u64,
+    pub(crate) bve_limit: u64,
+    pub(crate) bve_rounds: u64,
+    pub(crate) scc_merged: u64,
+    pub(crate) trans_red_removed: u64,
+    pub(crate) probe_units: u64,
+    pub(crate) probe_hbr: u64,
+    pub(crate) viv_strengthened: u64,
+    pub(crate) viv_deleted: u64,
+    pub(crate) viv_units: u64,
+    pub(crate) subsumed: u64,
+    pub(crate) ssr_strengthened: u64,
+    pub(crate) bve_eliminated: u64,
 }
 
 impl Solver {
     /// Create a new solver with `n_vars` variables and the given configuration.
     pub fn new(n_vars: usize, cfg: SolverConfig) -> Self {
+        let g2 = cfg.gear2_conflict_threshold;
         Self {
             cfg,
             n_vars,
@@ -682,6 +729,14 @@ impl Solver {
             lbd_stamp: vec![0; n_vars + 1],
             stamp_id: 0,
             failed_assumps: Vec::new(),
+            frozen: vec![0; n_vars],
+            eliminated: vec![false; n_vars],
+            has_eliminated: false,
+            rep_map: (0..(2 * n_vars) as u32).collect(),
+            recon_stack: Vec::new(),
+            recon_lits: Vec::new(),
+            model: Vec::new(),
+            has_model: false,
             conflicts: 0,
             propagations: 0,
             decisions: 0,
@@ -700,6 +755,22 @@ impl Solver {
             rephase_limit: 1000,
             rephase_count: 0,
             luby_idx: 0,
+            inproc_limit: g2,
+            inproc_rounds: 0,
+            vivify_limit: g2.max(2000),
+            vivify_rounds: 0,
+            bve_limit: g2.max(3500),
+            bve_rounds: 0,
+            scc_merged: 0,
+            trans_red_removed: 0,
+            probe_units: 0,
+            probe_hbr: 0,
+            viv_strengthened: 0,
+            viv_deleted: 0,
+            viv_units: 0,
+            subsumed: 0,
+            ssr_strengthened: 0,
+            bve_eliminated: 0,
         }
     }
 
@@ -709,11 +780,62 @@ impl Solver {
         self.n_vars
     }
 
+    /// Mark variable `var` (0-indexed) as frozen so inprocessing (BVE / ELS) will not eliminate it.
+    pub fn freeze_var(&mut self, var: u32) {
+        let idx = var as usize;
+        if idx >= self.n_vars {
+            self.reserve_vars(idx + 1);
+        }
+        self.frozen[idx] = 1;
+        if self.eliminated[idx] {
+            self.restore_eliminated_var(idx);
+        }
+    }
+
+    /// Restore a variable previously eliminated by BVE (e.g. if later referenced incrementally).
+    fn restore_eliminated_var(&mut self, v: usize) {
+        if !self.eliminated[v] {
+            return;
+        }
+        // Only BVE-eliminated vars (rep_map[v<<1] == v<<1) need clause restoration;
+        // ELS-substituted vars are mapped via `resolve_rep`.
+        if self.rep_map[v << 1] != ((v as u32) << 1) {
+            return;
+        }
+        self.eliminated[v] = false;
+        self.vmtf.on_unassign(v);
+        if self.stable {
+            self.heap.insert(v as u32);
+        }
+        let mut to_readd: Vec<Vec<Lit>> = Vec::new();
+        let mut keep = Vec::with_capacity(self.recon_stack.len());
+        for entry in std::mem::take(&mut self.recon_stack) {
+            match entry {
+                ReconEntry::Clause {
+                    witness,
+                    start,
+                    len,
+                } if (witness >> 1) as usize == v => {
+                    let s = start as usize;
+                    let l = len as usize;
+                    let cl: Vec<Lit> = self.recon_lits[s..s + l].iter().map(|&c| Lit(c)).collect();
+                    to_readd.push(cl);
+                }
+                other => keep.push(other),
+            }
+        }
+        self.recon_stack = keep;
+        for cl in to_readd {
+            self.add_clause(&cl);
+        }
+    }
+
     /// Ensure at least `n_vars` variables are allocated.
     pub fn reserve_vars(&mut self, n_vars: usize) {
         if n_vars <= self.n_vars {
             return;
         }
+        let old_lits = 2 * self.n_vars;
         self.bin_watches.resize_with(2 * n_vars, Vec::new);
         self.watches.resize_with(2 * n_vars, Vec::new);
         self.values.resize(2 * n_vars, 0);
@@ -732,6 +854,12 @@ impl Solver {
         }
         self.seen.resize(n_vars, 0);
         self.lbd_stamp.resize(n_vars + 1, 0);
+        self.frozen.resize(n_vars, 0);
+        self.eliminated.resize(n_vars, false);
+        self.rep_map.reserve(2 * n_vars - old_lits);
+        for l in old_lits..(2 * n_vars) {
+            self.rep_map.push(l as u32);
+        }
         self.vmtf.resize(n_vars);
         self.heap.resize(n_vars);
         self.n_vars = n_vars;
@@ -739,6 +867,7 @@ impl Solver {
 
     /// Add a clause to the solver. Safe to call incrementally between `solve` calls.
     pub fn add_clause(&mut self, lits: &[Lit]) {
+        self.has_model = false;
         if !self.ok {
             return;
         }
@@ -756,8 +885,18 @@ impl Solver {
             self.reserve_vars(max_var);
         }
 
+        if self.has_eliminated {
+            for &l in lits {
+                let r = self.resolve_rep(l.0);
+                let rv = (r >> 1) as usize;
+                if self.eliminated[rv] {
+                    self.restore_eliminated_var(rv);
+                }
+            }
+        }
+
         // Fast path for binary clauses (82-88% of target CNFs): zero allocations.
-        if lits.len() == 2 {
+        if lits.len() == 2 && !self.has_eliminated {
             let (a, b) = if lits[0].0 <= lits[1].0 {
                 (lits[0].0, lits[1].0)
             } else {
@@ -796,8 +935,14 @@ impl Solver {
         }
 
         self.add_buf.clear();
-        for &l in lits {
-            self.add_buf.push(l.0);
+        if self.has_eliminated {
+            for &l in lits {
+                self.add_buf.push(self.resolve_rep(l.0));
+            }
+        } else {
+            for &l in lits {
+                self.add_buf.push(l.0);
+            }
         }
         self.add_buf.sort_unstable();
         self.add_buf.dedup();
@@ -926,6 +1071,7 @@ impl Solver {
         assumps: &[Lit],
         budget: SolveBudget,
     ) -> SolveStatus {
+        self.has_model = false;
         self.failed_assumps.clear();
         if self.decision_level() > 0 {
             self.backtrack(0);
@@ -938,7 +1084,7 @@ impl Solver {
             return SolveStatus::Unsat;
         }
 
-        // Ensure all assumption variables exist.
+        // Ensure all assumption variables exist and are frozen (and restored if BVE-eliminated).
         let mut max_var = self.n_vars;
         for &a in assumps {
             let need = a.var_idx() + 1;
@@ -949,6 +1095,24 @@ impl Solver {
         if max_var > self.n_vars {
             self.reserve_vars(max_var);
         }
+
+        let mut mapped_assumps: Vec<Lit> = Vec::with_capacity(assumps.len());
+        for &a in assumps {
+            let v = a.var_idx();
+            self.frozen[v] = 1;
+            if self.has_eliminated {
+                let r = self.resolve_rep(a.0);
+                let rv = (r >> 1) as usize;
+                self.frozen[rv] = 1;
+                if self.eliminated[rv] {
+                    self.restore_eliminated_var(rv);
+                }
+                mapped_assumps.push(Lit(r));
+            } else {
+                mapped_assumps.push(a);
+            }
+        }
+        let eff_assumps: &[Lit] = &mapped_assumps;
 
         let start_conflicts = self.conflicts;
         let start_props = self.propagations;
@@ -1024,7 +1188,13 @@ impl Solver {
                     continue;
                 }
 
-                let should_restart = if self.conflicts >= self.reduce_limit {
+                let inproc_due = self.cfg.enable_inproc
+                    && self.conflicts >= self.cfg.gear2_conflict_threshold
+                    && (self.conflicts >= self.inproc_limit
+                        || self.conflicts >= self.vivify_limit
+                        || self.conflicts >= self.bve_limit);
+
+                let should_restart = if self.conflicts >= self.reduce_limit || inproc_due {
                     true
                 } else if self.stable {
                     let lim = luby(self.luby_idx) * 100;
@@ -1042,7 +1212,8 @@ impl Solver {
                     self.restarts += 1;
                     self.confs_since_restart = 0;
 
-                    let need_level0 = !assumps.is_empty()
+                    let need_level0 = !eff_assumps.is_empty()
+                        || inproc_due
                         || self.conflicts >= self.mode_limit
                         || self.conflicts >= self.rephase_limit
                         || self.conflicts >= self.reduce_limit;
@@ -1061,6 +1232,29 @@ impl Solver {
                                 return SolveStatus::Unsat;
                             }
                         }
+                        // Strictly Gear 2 deferred inprocessing (zero overhead below threshold).
+                        if self.cfg.enable_inproc
+                            && self.conflicts >= self.cfg.gear2_conflict_threshold
+                        {
+                            if self.conflicts >= self.inproc_limit {
+                                self.run_big_and_subsumption();
+                                if !self.ok {
+                                    return SolveStatus::Unsat;
+                                }
+                            }
+                            if self.conflicts >= self.vivify_limit {
+                                self.run_vivify();
+                                if !self.ok {
+                                    return SolveStatus::Unsat;
+                                }
+                            }
+                            if self.conflicts >= self.bve_limit {
+                                self.run_bve();
+                                if !self.ok {
+                                    return SolveStatus::Unsat;
+                                }
+                            }
+                        }
                     } else {
                         let reuse_lvl = self.compute_reuse_level();
                         self.backtrack(reuse_lvl);
@@ -1077,8 +1271,8 @@ impl Solver {
 
                 // First enforce assumptions.
                 let mut assump_decided = false;
-                while (self.decision_level() as usize) < assumps.len() {
-                    let a = assumps[self.decision_level() as usize];
+                while (self.decision_level() as usize) < eff_assumps.len() {
+                    let a = eff_assumps[self.decision_level() as usize];
                     match self.eval(a.0) {
                         1 => {
                             // Already satisfied; push empty decision level to align levels with assumptions.
@@ -1087,6 +1281,19 @@ impl Solver {
                         -1 => {
                             // Conflict with assumption `a`: extract failed assumptions core.
                             self.analyze_final(a);
+                            // Map internal representatives back to original assumption literals if needed.
+                            if self.has_eliminated {
+                                let mut orig_failed = Vec::with_capacity(self.failed_assumps.len());
+                                for &orig_a in assumps {
+                                    let mapped = Lit(self.resolve_rep(orig_a.0));
+                                    if self.failed_assumps.contains(&mapped)
+                                        && !orig_failed.contains(&orig_a)
+                                    {
+                                        orig_failed.push(orig_a);
+                                    }
+                                }
+                                self.failed_assumps = orig_failed;
+                            }
                             self.backtrack(0);
                             return SolveStatus::Unsat;
                         }
@@ -1105,6 +1312,9 @@ impl Solver {
 
                 // Normal decision.
                 let Some(lit) = self.pick_branch_lit() else {
+                    if self.has_eliminated {
+                        self.reconstruct_model();
+                    }
                     return SolveStatus::Sat;
                 };
                 self.decisions += 1;
@@ -1120,6 +1330,13 @@ impl Solver {
         let v = lit.var_idx();
         if v >= self.n_vars {
             return None;
+        }
+        if self.has_model {
+            let mv = self.model[v];
+            if mv == 0 {
+                return None;
+            }
+            return Some(if lit.is_neg() { mv < 0 } else { mv > 0 });
         }
         match self.eval(lit.0) {
             1 => Some(true),
@@ -1147,6 +1364,16 @@ impl Solver {
             mode_switches: self.mode_switches,
             rephases: self.rephase_count,
             stable_mode: self.stable,
+            scc_merged: self.scc_merged,
+            trans_red_removed: self.trans_red_removed,
+            probe_units: self.probe_units,
+            probe_hbr: self.probe_hbr,
+            viv_strengthened: self.viv_strengthened,
+            viv_deleted: self.viv_deleted,
+            viv_units: self.viv_units,
+            subsumed: self.subsumed,
+            ssr_strengthened: self.ssr_strengthened,
+            bve_eliminated: self.bve_eliminated,
         }
     }
 
@@ -1159,17 +1386,17 @@ impl Solver {
     // ---- Internal core primitives ----
 
     #[inline]
-    fn decision_level(&self) -> u32 {
+    pub(crate) fn decision_level(&self) -> u32 {
         self.trail_lim.len() as u32
     }
 
     #[inline]
-    fn eval(&self, lit: u32) -> i8 {
+    pub(crate) fn eval(&self, lit: u32) -> i8 {
         self.values[lit as usize]
     }
 
     #[inline]
-    fn enqueue(&mut self, lit: u32, reason: Reason) {
+    pub(crate) fn enqueue(&mut self, lit: u32, reason: Reason) {
         let v = (lit >> 1) as usize;
         self.values[lit as usize] = 1;
         self.values[(lit ^ 1) as usize] = -1;
@@ -1206,7 +1433,7 @@ impl Solver {
     }
 
     #[inline]
-    fn attach_binary_dedup(&mut self, a: u32, b: u32) {
+    pub(crate) fn attach_binary_dedup(&mut self, a: u32, b: u32) {
         let wa = &mut self.bin_watches[(a ^ 1) as usize];
         if !wa.contains(&b) {
             wa.push(b);
@@ -1216,7 +1443,7 @@ impl Solver {
     }
 
     #[inline]
-    fn attach_clause(&mut self, cref: u32, l0: u32, l1: u32) {
+    pub(crate) fn attach_clause(&mut self, cref: u32, l0: u32, l1: u32) {
         self.watches[(l0 ^ 1) as usize].push(Watch { blocker: l1, cref });
         self.watches[(l1 ^ 1) as usize].push(Watch { blocker: l0, cref });
     }
@@ -1230,11 +1457,11 @@ impl Solver {
     }
 
     #[inline]
-    fn propagate(&mut self) -> Option<Conflict> {
+    pub(crate) fn propagate(&mut self) -> Option<Conflict> {
         self.propagate_inner::<false, false>(u32::MAX)
     }
 
-    fn propagate_inner<const IGNORE: bool, const PROOF: bool>(
+    pub(crate) fn propagate_inner<const IGNORE: bool, const PROOF: bool>(
         &mut self,
         ignore_cref: u32,
     ) -> Option<Conflict> {
@@ -1413,7 +1640,7 @@ impl Solver {
             return 0;
         }
         if self.stable {
-            let top_act = self.heap.peek_activity(&self.values);
+            let top_act = self.heap.peek_activity(&self.values, &self.eliminated);
             for lvl in 0..cur_lvl {
                 let dec_lit = self.trail[self.trail_lim[lvl as usize]];
                 let v = (dec_lit >> 1) as usize;
@@ -1423,7 +1650,7 @@ impl Solver {
             }
             cur_lvl
         } else {
-            let top_stamp = self.vmtf.peek_stamp(&self.values);
+            let top_stamp = self.vmtf.peek_stamp(&self.values, &self.eliminated);
             for lvl in 0..cur_lvl {
                 let dec_lit = self.trail[self.trail_lim[lvl as usize]];
                 let v = (dec_lit >> 1) as usize;
@@ -1476,7 +1703,7 @@ impl Solver {
         self.mode_limit = self.conflicts + self.mode_span;
         if self.stable {
             self.luby_idx = 0;
-            self.heap.rebuild(&self.values);
+            self.heap.rebuild(&self.values, &self.eliminated);
         }
     }
 
@@ -1984,7 +2211,7 @@ impl Solver {
         self.clause_refs = new_refs;
         self.learnt_live = live_learnt;
         self.reduce_count += 1;
-        self.reduce_limit = self.conflicts + (800 + 150 * self.reduce_count).min(1600);
+        self.reduce_limit = self.conflicts + (900 + 200 * self.reduce_count).min(4000);
     }
 
     fn rephase(&mut self) {
@@ -2045,7 +2272,7 @@ impl Solver {
         if self.stable {
             while let Some(v) = self.heap.pop_max() {
                 let vi = v as usize;
-                if self.values[vi << 1] == 0 {
+                if self.values[vi << 1] == 0 && !self.eliminated[vi] {
                     let ph = if self.target_phase[vi] != 0 {
                         self.target_phase[vi]
                     } else {
@@ -2056,7 +2283,7 @@ impl Solver {
             }
             None
         } else {
-            let v = self.vmtf.pick(&self.values)?;
+            let v = self.vmtf.pick(&self.values, &self.eliminated)?;
             let ph = self.saved_phase[v as usize];
             Some(if ph > 0 { v << 1 } else { (v << 1) | 1 })
         }

@@ -70,34 +70,37 @@ fn collect_cnfs(dirs: &[String]) -> Vec<PathBuf> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 3 {
-        eprintln!("Usage: nodus-bench <kissat_bin> <cnf_dir1> [cnf_dir2 ...] [--timeout-s 5]");
-        std::process::exit(1);
-    }
-
-    let kissat_bin = &args[1];
     let mut timeout_s = 5u64;
-    let mut dirs = Vec::new();
-    let mut i = 2;
+    let mut positional = Vec::new();
+    let mut i = 1;
     while i < args.len() {
         if args[i] == "--timeout-s" && i + 1 < args.len() {
             timeout_s = args[i + 1].parse().expect("invalid timeout");
             i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--timeout-s=") {
+            timeout_s = val.parse().expect("invalid timeout");
+            i += 1;
         } else {
-            dirs.push(args[i].clone());
+            positional.push(args[i].clone());
             i += 1;
         }
     }
+    if positional.len() < 2 {
+        eprintln!("Usage: nodus-bench [--timeout-s <N>] <kissat_bin> <cnf_dir1> [cnf_dir2 ...]");
+        std::process::exit(1);
+    }
 
-    let files = collect_cnfs(&dirs);
+    let kissat_bin = &positional[0];
+    let dirs = &positional[1..];
+    let files = collect_cnfs(dirs);
 
     println!(
-        "{:<18} {:>5} {:>5} {:>4} | {:>8} {:>7} {:>6} {:>5} | {:>8} {:>8} {:>7} | {:>6}",
+        "{:<22} {:>5} {:>5} {:>4} | {:>9} {:>8} {:>6} {:>5} | {:>9} {:>9} {:>8} | {:>6}",
         "instance", "vars", "bin%", "res",
         "nod_ms", "n_conf", "Mp/s", "otfs",
         "k_wall", "k_proc", "k_conf", "ratio"
     );
-    println!("{}", "-".repeat(110));
+    println!("{}", "-".repeat(118));
 
     let mut tot_nodus = 0.0;
     let mut tot_sat_nodus = 0.0;
@@ -112,6 +115,8 @@ fn main() {
     let mut tot_otfs = 0u64;
     let mut sat_cnt = 0usize;
     let mut unsat_cnt = 0usize;
+    let mut nodus_to = 0usize;
+    let mut kissat_to = 0usize;
     let mut mismatches = 0usize;
 
     for p in &files {
@@ -138,8 +143,14 @@ fn main() {
                 p
             );
         }
+        if n_stat == SolveStatus::Interrupted {
+            nodus_to += 1;
+        }
 
         let (k_stat, k_wall, k_proc, k_conf) = run_kissat(kissat_bin, p, timeout_s);
+        if k_stat == SolveStatus::Interrupted {
+            kissat_to += 1;
+        }
         if n_stat != SolveStatus::Interrupted
             && k_stat != SolveStatus::Interrupted
             && n_stat != k_stat
@@ -176,22 +187,20 @@ fn main() {
             SolveStatus::Unsat => "UNS",
             SolveStatus::Interrupted => "TO!",
         };
-        let label = format!(
-            "{}/{}",
-            p.parent()
-                .and_then(|pp| pp.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .trim_start_matches("cnfs_"),
-            p.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .rsplit('_')
-                .next()
-                .unwrap_or("")
-        );
+        let parent = p
+            .parent()
+            .and_then(|pp| pp.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim_start_matches("cnfs_");
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let short_stem = stem
+            .strip_prefix("sat_lns_f2_t_")
+            .or_else(|| stem.rsplit('_').next())
+            .unwrap_or(stem);
+        let label = format!("{parent}/{short_stem}");
         println!(
-            "{:<18} {:>5} {:>4.0}% {:>4} | {:>7.2}ms {:>7} {:>6.1} {:>5} | {:>7.2}ms {:>7.2}ms {:>7} | {:>5.2}x",
+            "{:<22} {:>5} {:>4.0}% {:>4} | {:>8.2}ms {:>8} {:>6.1} {:>5} | {:>8.2}ms {:>8.2}ms {:>8} | {:>5.2}x",
             label,
             inst.n_vars,
             bin_pct,
@@ -207,26 +216,32 @@ fn main() {
         );
     }
 
-    println!("{}", "-".repeat(110));
+    println!("{}", "-".repeat(118));
     let total_mps = (tot_props as f64 / 1e6) / (tot_nodus / 1e3).max(1e-6);
+    if sat_cnt > 0 {
+        println!(
+            "SAT ({} CNFs):   nodus={:.1}ms | kissat wall={:.1}ms | ratio={:.2}x",
+            sat_cnt,
+            tot_sat_nodus,
+            tot_sat_kwall,
+            tot_sat_nodus / tot_sat_kwall.max(0.01)
+        );
+    }
+    if unsat_cnt > 0 {
+        println!(
+            "UNSAT ({} CNFs): nodus={:.1}ms | kissat wall={:.1}ms | ratio={:.2}x",
+            unsat_cnt,
+            tot_unsat_nodus,
+            tot_unsat_kwall,
+            tot_unsat_nodus / tot_unsat_kwall.max(0.01)
+        );
+    }
     println!(
-        "SAT ({} CNFs):   nodus={:.1}ms | kissat wall={:.1}ms | ratio={:.2}x",
-        sat_cnt,
-        tot_sat_nodus,
-        tot_sat_kwall,
-        tot_sat_nodus / tot_sat_kwall.max(0.01)
-    );
-    println!(
-        "UNSAT ({} CNFs): nodus={:.1}ms | kissat wall={:.1}ms | ratio={:.2}x",
-        unsat_cnt,
-        tot_unsat_nodus,
-        tot_unsat_kwall,
-        tot_unsat_nodus / tot_unsat_kwall.max(0.01)
-    );
-    println!(
-        "TOTAL ({} CNFs, mismatches={}): nodus={:.1}ms ({} conf, {:.1} Mprops/s, otfs={}) | kissat wall={:.1}ms, proc={:.1}ms ({} conf) | wall ratio={:.2}x",
+        "TOTAL ({} CNFs, mismatches={}, TO: nodus={}/kissat={}): nodus={:.1}ms ({} conf, {:.1} Mprops/s, otfs={}) | kissat wall={:.1}ms, proc={:.1}ms ({} conf) | wall ratio={:.2}x",
         files.len(),
         mismatches,
+        nodus_to,
+        kissat_to,
         tot_nodus,
         tot_nconf,
         total_mps,

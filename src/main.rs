@@ -63,6 +63,19 @@ fn main() {
         "c nodus time: {:.4}s | conflicts: {} | props: {} ({:.1} Mprops/s) | decisions: {} | restarts: {} | otfs: {}",
         elapsed_s, st.conflicts, st.propagations, mps, st.decisions, st.restarts, st.otfs_strengthened
     );
+    println!(
+        "c inproc: scc={} trans={} probe(u={},hbr={}) viv(s={},d={},u={}) sub(s={},ssr={}) bve={}",
+        st.scc_merged,
+        st.trans_red_removed,
+        st.probe_units,
+        st.probe_hbr,
+        st.viv_strengthened,
+        st.viv_deleted,
+        st.viv_units,
+        st.subsumed,
+        st.ssr_strengthened,
+        st.bve_eliminated
+    );
 
     match status {
         SolveStatus::Sat => {

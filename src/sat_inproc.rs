@@ -1,0 +1,2053 @@
+//! Deferred Gear-2 inprocessing engine (`sat_inproc`) with Zen 4 AVX-512 acceleration.
+//!
+//! All passes run strictly at decision level 0 after Gear-2 conflict thresholds:
+//! 1. Binary Implication Graph (BIG): iterative Tarjan SCC (Equivalent Literal Substitution),
+//!    transitive reduction on `bin_watches`, and budget-capped failed-literal probing / HBR.
+//! 2. Tiered Vivification: Tier A (learnt `lbd <= 6` @ >= 2000 conflicts), Tier B (irredundant
+//!    @ >= 8000 conflicts, strictly shorter replacement only).
+//! 3. AVX-512 8-wide 64-bit signature subsumption & self-subsuming resolution (with portable
+//!    scalar fallback).
+//! 4. Bounded Variable Elimination (BVE) with AND/XOR/ITE gate detection and a reconstruction
+//!    stack for full SAT model recovery.
+
+use crate::sat_core::{
+    CLAUSE_HDR_WORDS, Conflict, FLAG_DELETED, FLAG_LEARNT, FLAG_VIVIFIED, Reason, Solver,
+    meta_flags, meta_is_deleted, meta_is_learnt, meta_is_vivified, meta_lbd, meta_set_lbd,
+    meta_used, pack_meta,
+};
+
+/// Reconstruction stack entry for model recovery on SAT after ELS / BVE.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReconEntry {
+    /// `lit` was substituted by `rep` (`lit <=> rep`).
+    Equiv { lit: u32, rep: u32 },
+    /// Eliminated clause stored in `recon_lits[start..start+len]`, with witness literal `witness`.
+    Clause { witness: u32, start: u32, len: u32 },
+}
+
+/// 64-byte-aligned block of 8 × 64-bit clause abstraction signatures for AVX-512 loads.
+#[repr(align(64))]
+#[derive(Clone, Copy, Default)]
+pub struct AlignedSigBlock(pub [u64; 8]);
+
+/// Compute 64-bit variable-abstraction signature for a clause slice of packed literals.
+#[inline]
+pub fn clause_signature(lits: &[u32]) -> u64 {
+    let mut sig = 0u64;
+    for &l in lits {
+        sig |= 1u64 << ((l >> 1) & 63);
+    }
+    sig
+}
+
+/// Portable scalar signature screening: pushes every index `i` where `(sig_a & !sigs_b[i]) == 0`.
+pub fn screen_subsumption_scalar(sig_a: u64, sigs_b: &[u64], out: &mut Vec<usize>) {
+    for (i, &sb) in sigs_b.iter().enumerate() {
+        if (sig_a & !sb) == 0 {
+            out.push(i);
+        }
+    }
+}
+
+/// Zen 4 AVX-512 8-wide signature screening: screens 8 candidate 64-bit signatures per iteration
+/// using `_mm512_andnot_si512` + `_mm512_test_epi64_mask`.
+///
+/// # Safety
+/// Caller must ensure `avx512f` is supported on the current CPU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+pub unsafe fn screen_subsumption_avx512(
+    sig_a: u64,
+    blocks: &[AlignedSigBlock],
+    total_len: usize,
+    out: &mut Vec<usize>,
+) {
+    use std::arch::x86_64::*;
+
+    let va = _mm512_set1_epi64(sig_a as i64);
+    let full_blocks = total_len / 8;
+
+    for b_idx in 0..full_blocks {
+        let ptr = unsafe { blocks.get_unchecked(b_idx).0.as_ptr() as *const __m512i };
+        let vb = unsafe { _mm512_load_si512(ptr) };
+        // `_mm512_andnot_si512(vb, va)` computes `(!vb) & va` == `sig_a & !sig_b`.
+        let diff = _mm512_andnot_si512(vb, va);
+        // Bit k is 1 iff lane k is non-zero; invert to get lanes where `(sig_a & !sig_b) == 0`.
+        let nz_mask: u8 = _mm512_test_epi64_mask(diff, diff);
+        let mut hit_mask: u8 = !nz_mask;
+        let base = b_idx * 8;
+        while hit_mask != 0 {
+            let tz = hit_mask.trailing_zeros() as usize;
+            out.push(base + tz);
+            hit_mask &= hit_mask - 1;
+        }
+    }
+
+    let rem_start = full_blocks * 8;
+    if rem_start < total_len {
+        let blk = &blocks[full_blocks].0;
+        for lane in 0..(total_len - rem_start) {
+            if (sig_a & !blk[lane]) == 0 {
+                out.push(rem_start + lane);
+            }
+        }
+    }
+}
+
+/// Dispatch signature screening to AVX-512 when available, falling back to scalar otherwise.
+#[inline]
+pub fn screen_subsumption_blocks(
+    sig_a: u64,
+    blocks: &[AlignedSigBlock],
+    total_len: usize,
+    out: &mut Vec<usize>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            unsafe {
+                screen_subsumption_avx512(sig_a, blocks, total_len, out);
+            }
+            return;
+        }
+    }
+    let full_blocks = total_len / 8;
+    for b_idx in 0..full_blocks {
+        let base = b_idx * 8;
+        let blk = &blocks[b_idx].0;
+        for lane in 0..8 {
+            if (sig_a & !blk[lane]) == 0 {
+                out.push(base + lane);
+            }
+        }
+    }
+    let rem_start = full_blocks * 8;
+    if rem_start < total_len {
+        let blk = &blocks[full_blocks].0;
+        for lane in 0..(total_len - rem_start) {
+            if (sig_a & !blk[lane]) == 0 {
+                out.push(rem_start + lane);
+            }
+        }
+    }
+}
+
+impl Solver {
+    /// Follow `rep_map` to the canonical representative of `lit`.
+    #[inline]
+    pub(crate) fn resolve_rep(&self, mut lit: u32) -> u32 {
+        loop {
+            let next = self.rep_map[lit as usize];
+            if next == lit {
+                return lit;
+            }
+            lit = next;
+        }
+    }
+
+    /// Reconstruct full model in `self.model` from current `self.values` and `self.recon_stack`.
+    pub(crate) fn reconstruct_model(&mut self) {
+        self.model.resize(self.n_vars, -1);
+        for v in 0..self.n_vars {
+            let a = self.values[v << 1];
+            self.model[v] = if a != 0 { a } else { -1 };
+        }
+        for i in (0..self.recon_stack.len()).rev() {
+            match self.recon_stack[i] {
+                ReconEntry::Equiv { lit, rep } => {
+                    let rep_v = (rep >> 1) as usize;
+                    let rep_val = self.model[rep_v];
+                    let rep_true = if (rep & 1) == 0 {
+                        rep_val > 0
+                    } else {
+                        rep_val < 0
+                    };
+                    let lit_v = (lit >> 1) as usize;
+                    self.model[lit_v] = if rep_true ^ ((lit & 1) != 0) { 1 } else { -1 };
+                }
+                ReconEntry::Clause {
+                    witness,
+                    start,
+                    len,
+                } => {
+                    let s = start as usize;
+                    let l = len as usize;
+                    let mut sat = false;
+                    for k in s..(s + l) {
+                        let q = self.recon_lits[k];
+                        let mv = self.model[(q >> 1) as usize];
+                        let q_true = if (q & 1) == 0 { mv > 0 } else { mv < 0 };
+                        if q_true {
+                            sat = true;
+                            break;
+                        }
+                    }
+                    if !sat {
+                        let wv = (witness >> 1) as usize;
+                        self.model[wv] = if (witness & 1) == 0 { 1 } else { -1 };
+                    }
+                }
+            }
+        }
+        self.has_model = true;
+    }
+
+    /// Compact `arena` and rebuild `watches` cleanly at decision level 0.
+    /// Removes all `FLAG_DELETED` clauses and strengthens against level-0 units.
+    pub(crate) fn compact_clauses_level0(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        for &lit in &self.trail {
+            self.vardata[(lit >> 1) as usize].reason = Reason::DECISION;
+        }
+        let mut new_arena = Vec::with_capacity(self.arena.len());
+        let mut new_refs = Vec::with_capacity(self.clause_refs.len());
+        for ws in &mut self.watches {
+            ws.clear();
+        }
+        let mut tmp = Vec::with_capacity(64);
+        let mut live_learnt = 0usize;
+
+        for idx in 0..self.clause_refs.len() {
+            let base = self.clause_refs[idx] as usize;
+            let meta = self.arena[base + 1];
+            if meta_is_deleted(meta) {
+                continue;
+            }
+            let len = self.arena[base] as usize;
+            let start = base + CLAUSE_HDR_WORDS;
+            tmp.clear();
+            let mut sat = false;
+            for k in 0..len {
+                let l = self.arena[start + k];
+                match self.eval(l) {
+                    1 => {
+                        sat = true;
+                        break;
+                    }
+                    -1 => continue,
+                    _ => tmp.push(l),
+                }
+            }
+            if sat {
+                continue;
+            }
+            match tmp.len() {
+                0 => {
+                    self.ok = false;
+                    return;
+                }
+                1 => {
+                    if self.eval(tmp[0]) == 0 {
+                        self.enqueue(tmp[0], Reason::DECISION);
+                    }
+                }
+                2 => self.attach_binary_dedup(tmp[0], tmp[1]),
+                _ => {
+                    let new_cref = new_arena.len() as u32;
+                    let new_lbd = meta_lbd(meta).min(tmp.len() as u16);
+                    let new_meta = pack_meta(new_lbd, meta_used(meta), meta_flags(meta));
+                    new_arena.push(tmp.len() as u32);
+                    new_arena.push(new_meta);
+                    new_arena.extend_from_slice(&tmp);
+                    new_refs.push(new_cref);
+                    if meta_is_learnt(meta) {
+                        live_learnt += 1;
+                    }
+                    self.attach_clause(new_cref, tmp[0], tmp[1]);
+                }
+            }
+        }
+
+        self.arena = new_arena;
+        self.clause_refs = new_refs;
+        self.learnt_live = live_learnt;
+    }
+
+    /// Run BIG (SCC + transitive reduction + probing) and AVX-512 subsumption/SSR.
+    pub(crate) fn run_big_and_subsumption(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.ok || self.propagate().is_some() {
+            self.ok = false;
+            return;
+        }
+        let trace = std::env::var_os("NODUS_TRACE_INPROC").is_some();
+        let t0 = std::time::Instant::now();
+
+        let merged = self.inproc_tarjan_scc();
+        if !self.ok {
+            return;
+        }
+        if merged > 0 && self.propagate().is_some() {
+            self.ok = false;
+            return;
+        }
+        let t1 = std::time::Instant::now();
+
+        let tr = self.inproc_transitive_reduction();
+        let t2 = std::time::Instant::now();
+
+        let hbr_before = self.probe_hbr;
+        self.inproc_probe_hbr();
+        if !self.ok {
+            return;
+        }
+        if self.propagate().is_some() {
+            self.ok = false;
+            return;
+        }
+        // If probing added binary edges, run a fast SCC pass to collapse new cycles.
+        if self.probe_hbr > hbr_before {
+            let m2 = self.inproc_tarjan_scc();
+            if !self.ok {
+                return;
+            }
+            if m2 > 0 && self.propagate().is_some() {
+                self.ok = false;
+                return;
+            }
+        }
+        let t3 = std::time::Instant::now();
+
+        self.inproc_subsumption_avx512();
+        if !self.ok {
+            return;
+        }
+        let t4 = std::time::Instant::now();
+
+        self.compact_clauses_level0();
+        if !self.ok || self.propagate().is_some() {
+            self.ok = false;
+            return;
+        }
+        let t5 = std::time::Instant::now();
+
+        if trace {
+            eprintln!(
+                "  [big+sub @{}] scc={:.2}ms({}) trans={:.2}ms({}) probe={:.2}ms sub={:.2}ms compact={:.2}ms",
+                self.conflicts,
+                (t1 - t0).as_secs_f64() * 1e3,
+                merged,
+                (t2 - t1).as_secs_f64() * 1e3,
+                tr,
+                (t3 - t2).as_secs_f64() * 1e3,
+                (t4 - t3).as_secs_f64() * 1e3,
+                (t5 - t4).as_secs_f64() * 1e3,
+            );
+        }
+
+        self.inproc_rounds += 1;
+        self.inproc_limit = self.conflicts + 2500 + (self.inproc_rounds * 750).min(6000);
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Binary Implication Graph: Iterative Tarjan SCC (ELS)
+    // -------------------------------------------------------------------------
+
+    /// Collapse strongly connected components in `bin_watches` (Equivalent Literal Substitution).
+    /// Returns number of eliminated (substituted) variables.
+    pub(crate) fn inproc_tarjan_scc(&mut self) -> usize {
+        let n_lits = 2 * self.n_vars;
+        if n_lits == 0 {
+            return 0;
+        }
+
+        let mut index = vec![0u32; n_lits];
+        let mut lowlink = vec![0u32; n_lits];
+        let mut on_stack = vec![false; n_lits];
+        let mut tarjan_stack: Vec<u32> = Vec::with_capacity(256);
+        let mut dfs_stack: Vec<(u32, usize)> = Vec::with_capacity(256);
+        let mut cur_idx = 0u32;
+
+        // Local substitution map for this round.
+        let mut local_rep: Vec<u32> = (0..n_lits as u32).collect();
+        let mut assigned_scc = vec![false; n_lits];
+        let mut scc_buf: Vec<u32> = Vec::with_capacity(32);
+        let mut merged_vars = 0usize;
+
+        for start in 0..n_lits as u32 {
+            let sv = (start >> 1) as usize;
+            if index[start as usize] != 0
+                || self.eliminated[sv]
+                || self.values[start as usize] != 0
+                || self.bin_watches[start as usize].is_empty()
+            {
+                continue;
+            }
+
+            cur_idx += 1;
+            index[start as usize] = cur_idx;
+            lowlink[start as usize] = cur_idx;
+            tarjan_stack.push(start);
+            on_stack[start as usize] = true;
+            dfs_stack.push((start, 0));
+
+            while let Some((u, edge_i)) = dfs_stack.pop() {
+                let ui = u as usize;
+                let bw_len = self.bin_watches[ui].len();
+                if edge_i < bw_len {
+                    dfs_stack.push((u, edge_i + 1));
+                    let w = self.bin_watches[ui][edge_i];
+                    let wi = w as usize;
+                    if self.eliminated[wi >> 1] || self.values[wi] != 0 {
+                        continue;
+                    }
+                    if index[wi] == 0 {
+                        cur_idx += 1;
+                        index[wi] = cur_idx;
+                        lowlink[wi] = cur_idx;
+                        tarjan_stack.push(w);
+                        on_stack[wi] = true;
+                        dfs_stack.push((w, 0));
+                    } else if on_stack[wi] {
+                        if index[wi] < lowlink[ui] {
+                            lowlink[ui] = index[wi];
+                        }
+                    }
+                } else {
+                    if let Some(&(parent, _)) = dfs_stack.last() {
+                        let pi = parent as usize;
+                        if lowlink[ui] < lowlink[pi] {
+                            lowlink[pi] = lowlink[ui];
+                        }
+                    }
+                    if lowlink[ui] == index[ui] {
+                        scc_buf.clear();
+                        loop {
+                            let w = tarjan_stack.pop().unwrap();
+                            on_stack[w as usize] = false;
+                            scc_buf.push(w);
+                            if w == u {
+                                break;
+                            }
+                        }
+                        if scc_buf.len() <= 1 {
+                            continue;
+                        }
+                        // Check for contradiction: `l` and `l ^ 1` in same SCC.
+                        scc_buf.sort_unstable();
+                        for pair in scc_buf.windows(2) {
+                            if pair[0] == (pair[1] ^ 1) {
+                                self.ok = false;
+                                return 0;
+                            }
+                        }
+                        // Skip if complementary SCC was already assigned.
+                        if assigned_scc[scc_buf[0] as usize] {
+                            continue;
+                        }
+                        // Pick representative: prefer frozen literal, else smallest literal.
+                        let rep = scc_buf
+                            .iter()
+                            .copied()
+                            .find(|&l| self.frozen[(l >> 1) as usize] != 0)
+                            .unwrap_or(scc_buf[0]);
+                        for &l in &scc_buf {
+                            assigned_scc[l as usize] = true;
+                            assigned_scc[(l ^ 1) as usize] = true;
+                            if l == rep {
+                                continue;
+                            }
+                            let lv = (l >> 1) as usize;
+                            // Do not substitute away another frozen variable; keep binary equivalence.
+                            if self.frozen[lv] != 0 {
+                                continue;
+                            }
+                            local_rep[l as usize] = rep;
+                            local_rep[(l ^ 1) as usize] = rep ^ 1;
+                            self.rep_map[l as usize] = rep;
+                            self.rep_map[(l ^ 1) as usize] = rep ^ 1;
+                            self.eliminated[lv] = true;
+                            self.has_eliminated = true;
+                            self.recon_stack.push(ReconEntry::Equiv { lit: l, rep });
+                            merged_vars += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if merged_vars == 0 {
+            return 0;
+        }
+
+        self.scc_merged += merged_vars as u64;
+
+        // Clear level-0 reasons before rewriting clauses.
+        for &lit in &self.trail {
+            self.vardata[(lit >> 1) as usize].reason = Reason::DECISION;
+        }
+
+        // Rewrite binary watches under `local_rep`.
+        let mut new_bin: Vec<Vec<u32>> = vec![Vec::new(); n_lits];
+        let mut new_bin_cnt = 0usize;
+        for p in 0..n_lits as u32 {
+            let bw = std::mem::take(&mut self.bin_watches[p as usize]);
+            let a = local_rep[(p ^ 1) as usize];
+            for other in bw {
+                let b = local_rep[other as usize];
+                // Process each undirected binary clause `(a, b)` once using `a <= b`?
+                // Wait: original `p` -> `other` corresponds to clause `(p^1, other)`.
+                // Its twin is `other^1` -> `p^1`. After mapping, both map to `(a, b)`.
+                if a == b {
+                    match self.eval(a) {
+                        -1 => {
+                            self.ok = false;
+                            return merged_vars;
+                        }
+                        0 => self.enqueue(a, Reason::DECISION),
+                        _ => {}
+                    }
+                    continue;
+                }
+                if a == (b ^ 1) {
+                    continue; // tautology
+                }
+                let va = self.eval(a);
+                let vb = self.eval(b);
+                if va == 1 || vb == 1 {
+                    continue;
+                }
+                if va == -1 && vb == -1 {
+                    self.ok = false;
+                    return merged_vars;
+                }
+                if va == -1 {
+                    self.enqueue(b, Reason::DECISION);
+                    continue;
+                }
+                if vb == -1 {
+                    self.enqueue(a, Reason::DECISION);
+                    continue;
+                }
+                let wa = &mut new_bin[(a ^ 1) as usize];
+                if !wa.contains(&b) {
+                    wa.push(b);
+                    new_bin[(b ^ 1) as usize].push(a);
+                    new_bin_cnt += 1;
+                }
+            }
+        }
+        self.bin_watches = new_bin;
+        self.bin_clause_count = new_bin_cnt;
+
+        // Rewrite all long clauses in-place into a compacted arena.
+        let mut new_arena = Vec::with_capacity(self.arena.len());
+        let mut new_refs = Vec::with_capacity(self.clause_refs.len());
+        for ws in &mut self.watches {
+            ws.clear();
+        }
+        let mut tmp = Vec::with_capacity(64);
+        let mut live_learnt = 0usize;
+
+        for idx in 0..self.clause_refs.len() {
+            let base = self.clause_refs[idx] as usize;
+            let meta = self.arena[base + 1];
+            if meta_is_deleted(meta) {
+                continue;
+            }
+            let len = self.arena[base] as usize;
+            let start = base + CLAUSE_HDR_WORDS;
+            tmp.clear();
+            for k in 0..len {
+                tmp.push(local_rep[self.arena[start + k] as usize]);
+            }
+            tmp.sort_unstable();
+            tmp.dedup();
+            if tmp.windows(2).any(|w| w[0] == (w[1] ^ 1)) {
+                continue; // tautology
+            }
+            let mut w = 0usize;
+            let mut sat = false;
+            for r in 0..tmp.len() {
+                let l = tmp[r];
+                match self.eval(l) {
+                    1 => {
+                        sat = true;
+                        break;
+                    }
+                    -1 => continue,
+                    _ => {
+                        tmp[w] = l;
+                        w += 1;
+                    }
+                }
+            }
+            if sat {
+                continue;
+            }
+            tmp.truncate(w);
+            match tmp.len() {
+                0 => {
+                    self.ok = false;
+                    return merged_vars;
+                }
+                1 => {
+                    if self.eval(tmp[0]) == 0 {
+                        self.enqueue(tmp[0], Reason::DECISION);
+                    }
+                }
+                2 => self.attach_binary_dedup(tmp[0], tmp[1]),
+                _ => {
+                    let new_cref = new_arena.len() as u32;
+                    let new_lbd = meta_lbd(meta).min(tmp.len() as u16);
+                    let new_meta = pack_meta(new_lbd, meta_used(meta), meta_flags(meta));
+                    new_arena.push(tmp.len() as u32);
+                    new_arena.push(new_meta);
+                    new_arena.extend_from_slice(&tmp);
+                    new_refs.push(new_cref);
+                    if meta_is_learnt(meta) {
+                        live_learnt += 1;
+                    }
+                    self.attach_clause(new_cref, tmp[0], tmp[1]);
+                }
+            }
+        }
+
+        self.arena = new_arena;
+        self.clause_refs = new_refs;
+        self.learnt_live = live_learnt;
+        merged_vars
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Transitive Reduction on Binary Implication Graph (DAG after SCC)
+    // -------------------------------------------------------------------------
+
+    /// Remove redundant binary edges `u -> w` whenever a 2-hop path `u -> v -> w` exists
+    /// in the cycle-free BIG (must run after Tarjan SCC).
+    pub(crate) fn inproc_transitive_reduction(&mut self) -> usize {
+        let n_lits = 2 * self.n_vars;
+        let mut mark = vec![0u32; n_lits];
+        let mut stamp = 0u32;
+        let mut removed = 0usize;
+        let mut work = 0usize;
+        let budget = 200_000usize;
+        let mut to_remove: Vec<u32> = Vec::with_capacity(16);
+
+        for u in 0..n_lits as u32 {
+            if work >= budget {
+                break;
+            }
+            let ui = u as usize;
+            if self.eliminated[ui >> 1]
+                || self.values[ui] != 0
+                || self.bin_watches[ui].len() < 2
+            {
+                continue;
+            }
+
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                mark.fill(0);
+                stamp = 1;
+            }
+            for &v in &self.bin_watches[ui] {
+                mark[v as usize] = stamp;
+            }
+
+            to_remove.clear();
+            let deg = self.bin_watches[ui].len();
+            for i in 0..deg {
+                let v = self.bin_watches[ui][i];
+                let vi = v as usize;
+                if self.eliminated[vi >> 1] || self.values[vi] != 0 {
+                    continue;
+                }
+                let bw_v = &self.bin_watches[vi];
+                work += bw_v.len() + 1;
+                for &w in bw_v {
+                    if w != v && mark[w as usize] == stamp {
+                        // Mark `w` as transitively implied; clear mark so we don't duplicate.
+                        mark[w as usize] = 0;
+                        to_remove.push(w);
+                    }
+                }
+            }
+
+            for &w in &to_remove {
+                // Remove directed edge `u -> w` AND contrapositive `w^1 -> u^1`.
+                let wu = &mut self.bin_watches[ui];
+                if let Some(pos) = wu.iter().position(|&x| x == w) {
+                    wu.swap_remove(pos);
+                    let wneg = &mut self.bin_watches[(w ^ 1) as usize];
+                    if let Some(p2) = wneg.iter().position(|&x| x == (u ^ 1)) {
+                        wneg.swap_remove(p2);
+                    }
+                    removed += 1;
+                    self.bin_clause_count = self.bin_clause_count.saturating_sub(1);
+                }
+            }
+        }
+
+        self.trans_red_removed += removed as u64;
+        removed
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Budget-Capped Failed-Literal Probing & Hyper-Binary Resolution (HBR)
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn inproc_probe_hbr(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.ok || self.propagate().is_some() {
+            self.ok = false;
+            return;
+        }
+
+        // Collect high-activity unassigned variables that have binary or long watches.
+        let mut cands: Vec<u32> = (0..self.n_vars as u32)
+            .filter(|&v| {
+                let vi = v as usize;
+                !self.eliminated[vi]
+                    && self.values[vi << 1] == 0
+                    && (!self.bin_watches[vi << 1].is_empty()
+                        || !self.bin_watches[(vi << 1) | 1].is_empty())
+            })
+            .collect();
+
+        // Sort by descending VSIDS activity (warm in both Focused and Stable modes).
+        cands.sort_unstable_by(|&a, &b| {
+            self.heap.activity[b as usize].total_cmp(&self.heap.activity[a as usize])
+        });
+        cands.truncate(128);
+
+        let prop_budget = (self.propagations / 16).clamp(20_000, 80_000);
+        let start_props = self.propagations;
+        let mut hbr_added = 0usize;
+        let max_hbr = 64usize;
+        let mut probe_stamp = vec![0u32; 2 * self.n_vars];
+        let mut cur_stamp = 0u32;
+        let mut common_units: Vec<u32> = Vec::with_capacity(16);
+        let mut hbr_pairs: Vec<(u32, u32)> = Vec::with_capacity(32);
+
+        for v in cands {
+            if !self.ok || self.propagations - start_props >= prop_budget {
+                break;
+            }
+            if self.values[(v as usize) << 1] != 0 || self.eliminated[v as usize] {
+                continue;
+            }
+
+            let pos_lit = v << 1;
+            let neg_lit = pos_lit | 1;
+
+            // Probe `pos_lit`.
+            let t0 = self.trail.len();
+            self.trail_lim.push(t0);
+            self.enqueue(pos_lit, Reason::DECISION);
+            let confl_pos = self.propagate().is_some();
+
+            cur_stamp = cur_stamp.wrapping_add(1);
+            if cur_stamp == 0 {
+                probe_stamp.fill(0);
+                cur_stamp = 1;
+            }
+            hbr_pairs.clear();
+            if !confl_pos {
+                for &q in &self.trail[(t0 + 1)..] {
+                    probe_stamp[q as usize] = cur_stamp;
+                    if hbr_added < max_hbr {
+                        let r = self.vardata[(q >> 1) as usize].reason;
+                        if !r.is_decision() && !r.is_binary() {
+                            hbr_pairs.push((pos_lit ^ 1, q));
+                        }
+                    }
+                }
+            }
+            self.backtrack_no_phase(0);
+
+            if confl_pos {
+                self.probe_units += 1;
+                if self.eval(neg_lit) == 0 {
+                    self.enqueue(neg_lit, Reason::DECISION);
+                    if self.propagate().is_some() {
+                        self.ok = false;
+                        return;
+                    }
+                }
+                continue;
+            }
+            for &(a, b) in &hbr_pairs {
+                if hbr_added >= max_hbr {
+                    break;
+                }
+                let before = self.bin_clause_count;
+                self.attach_binary_dedup(a, b);
+                if self.bin_clause_count > before {
+                    hbr_added += 1;
+                    self.probe_hbr += 1;
+                }
+            }
+
+            if self.values[(v as usize) << 1] != 0 {
+                continue;
+            }
+
+            // Probe `neg_lit` and intersect consequences for double-lookahead units.
+            let t1 = self.trail.len();
+            self.trail_lim.push(t1);
+            self.enqueue(neg_lit, Reason::DECISION);
+            let confl_neg = self.propagate().is_some();
+
+            common_units.clear();
+            hbr_pairs.clear();
+            if !confl_neg {
+                for &q in &self.trail[(t1 + 1)..] {
+                    if probe_stamp[q as usize] == cur_stamp {
+                        common_units.push(q);
+                    }
+                    if hbr_added < max_hbr {
+                        let r = self.vardata[(q >> 1) as usize].reason;
+                        if !r.is_decision() && !r.is_binary() {
+                            hbr_pairs.push((neg_lit ^ 1, q));
+                        }
+                    }
+                }
+            }
+            self.backtrack_no_phase(0);
+
+            if confl_neg {
+                self.probe_units += 1;
+                if self.eval(pos_lit) == 0 {
+                    self.enqueue(pos_lit, Reason::DECISION);
+                    if self.propagate().is_some() {
+                        self.ok = false;
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            for &(a, b) in &hbr_pairs {
+                if hbr_added >= max_hbr {
+                    break;
+                }
+                let before = self.bin_clause_count;
+                self.attach_binary_dedup(a, b);
+                if self.bin_clause_count > before {
+                    hbr_added += 1;
+                    self.probe_hbr += 1;
+                }
+            }
+
+            for &u in &common_units {
+                match self.eval(u) {
+                    -1 => {
+                        self.ok = false;
+                        return;
+                    }
+                    0 => {
+                        self.probe_units += 1;
+                        self.enqueue(u, Reason::DECISION);
+                        if self.propagate().is_some() {
+                            self.ok = false;
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Backtrack cleanly to `target_level` without perturbing `saved_phase`.
+    pub(crate) fn backtrack_no_phase(&mut self, target_level: u32) {
+        if self.decision_level() <= target_level {
+            return;
+        }
+        let limit = self.trail_lim[target_level as usize];
+        let stable = self.stable;
+        for &lit in self.trail[limit..].iter().rev() {
+            let v = (lit >> 1) as usize;
+            self.values[v << 1] = 0;
+            self.values[(v << 1) | 1] = 0;
+            self.vmtf.on_unassign(v);
+            if stable {
+                self.heap.insert(v as u32);
+            }
+        }
+        self.trail.truncate(limit);
+        self.trail_lim.truncate(target_level as usize);
+        self.qhead = limit;
+        self.qhead_bin = limit;
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Tiered Vivification (Learnt @ >= 2000, Irredundant @ >= 8000)
+    // -------------------------------------------------------------------------
+
+    fn trace_decisions(&mut self, seeds: &[u32], extra_lit: Option<u32>) -> Vec<u32> {
+        self.seen_list.clear();
+        let mut stack: Vec<usize> = Vec::with_capacity(32);
+        for &lit in seeds {
+            let v = (lit >> 1) as usize;
+            if self.vardata[v].level > 0 && self.seen[v] == 0 {
+                self.seen[v] = 1;
+                self.seen_list.push(v);
+                stack.push(v);
+            }
+        }
+        let mut out = Vec::with_capacity(16);
+        if let Some(l) = extra_lit {
+            out.push(l);
+        }
+        while let Some(v) = stack.pop() {
+            let r = self.vardata[v].reason;
+            if r.is_decision() {
+                let dec_lit = if self.values[v << 1] > 0 {
+                    (v as u32) << 1
+                } else {
+                    ((v as u32) << 1) | 1
+                };
+                out.push(dec_lit ^ 1);
+            } else if r.is_binary() {
+                let u = (r.payload() >> 1) as usize;
+                if self.vardata[u].level > 0 && self.seen[u] == 0 {
+                    self.seen[u] = 1;
+                    self.seen_list.push(u);
+                    stack.push(u);
+                }
+            } else {
+                let base = r.payload() as usize;
+                let len = self.arena[base] as usize;
+                let start = base + CLAUSE_HDR_WORDS;
+                for k in 0..len {
+                    let u = (self.arena[start + k] >> 1) as usize;
+                    if self.vardata[u].level > 0 && self.seen[u] == 0 {
+                        self.seen[u] = 1;
+                        self.seen_list.push(u);
+                        stack.push(u);
+                    }
+                }
+            }
+        }
+        for &v in &self.seen_list {
+            self.seen[v] = 0;
+        }
+        self.seen_list.clear();
+        out
+    }
+
+    /// Run tiered vivification:
+    /// - Tier A (`learnt`, `lbd <= 6`): active when `conflicts >= 2000`.
+    /// - Tier B (`irredundant`, strictly shorter replacement only): active when `conflicts >= 8000`.
+    pub(crate) fn run_vivify(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.ok || self.propagate().is_some() {
+            self.ok = false;
+            return;
+        }
+
+        let allow_irred = self.conflicts >= 8000;
+        let mut cands: Vec<(u8, u16, u32, u32)> = Vec::new();
+        for &cref in &self.clause_refs {
+            let base = cref as usize;
+            let meta = self.arena[base + 1];
+            let len = self.arena[base];
+            if meta_is_deleted(meta) || len < 3 || meta_is_vivified(meta) {
+                continue;
+            }
+            let learnt = meta_is_learnt(meta);
+            if learnt {
+                if meta_lbd(meta) > 6 {
+                    continue;
+                }
+                cands.push((0, meta_lbd(meta), len, cref));
+            } else if allow_irred {
+                cands.push((1, 0, len, cref));
+            }
+        }
+
+        if cands.is_empty() {
+            // Reset vivified bit on core/irredundant clauses for next cycle.
+            for &cref in &self.clause_refs {
+                let base = cref as usize;
+                let meta = self.arena[base + 1];
+                if !meta_is_deleted(meta) && (!meta_is_learnt(meta) || meta_lbd(meta) <= 4) {
+                    self.arena[base + 1] = meta & !FLAG_VIVIFIED;
+                }
+            }
+            self.vivify_rounds += 1;
+            self.vivify_limit = self.conflicts + 2000 + (self.vivify_rounds * 500).min(4000);
+            return;
+        }
+        cands.sort_unstable();
+
+        let prop_budget = (self.propagations / 8).clamp(50_000, 250_000);
+        let start_props = self.propagations;
+        let mut lits = Vec::with_capacity(64);
+        let mut kept = Vec::with_capacity(64);
+        let mut any_deleted = false;
+
+        for &(_, _, _, cref) in &cands {
+            if !self.ok || self.propagations - start_props >= prop_budget {
+                break;
+            }
+            let base = cref as usize;
+            let meta = self.arena[base + 1];
+            if meta_is_deleted(meta) {
+                continue;
+            }
+            self.arena[base + 1] = meta | FLAG_VIVIFIED;
+            let is_learnt = meta_is_learnt(meta);
+            let old_lbd = meta_lbd(meta);
+            let len = self.arena[base] as usize;
+            let start = base + CLAUSE_HDR_WORDS;
+
+            lits.clear();
+            let mut sat0 = false;
+            for k in 0..len {
+                let l = self.arena[start + k];
+                match self.eval(l) {
+                    1 => {
+                        sat0 = true;
+                        break;
+                    }
+                    -1 => continue,
+                    _ => lits.push(l),
+                }
+            }
+            if sat0 {
+                self.arena[base + 1] |= FLAG_DELETED;
+                if is_learnt {
+                    self.learnt_live -= 1;
+                }
+                self.viv_deleted += 1;
+                any_deleted = true;
+                continue;
+            }
+
+            lits.sort_unstable_by(|&a, &b| {
+                self.heap.activity[(b >> 1) as usize]
+                    .total_cmp(&self.heap.activity[(a >> 1) as usize])
+            });
+
+            kept.clear();
+            let mut implied_clause: Option<Vec<u32>> = None;
+            let mut dropped_any = lits.len() < len;
+
+            for &lit in &lits {
+                match self.eval(lit) {
+                    -1 => {
+                        dropped_any = true;
+                        continue;
+                    }
+                    1 => {
+                        let res = if self.vardata[(lit >> 1) as usize].level == 0 {
+                            vec![lit]
+                        } else {
+                            self.trace_decisions(&[lit], Some(lit))
+                        };
+                        implied_clause = Some(res);
+                        break;
+                    }
+                    _ => {
+                        kept.push(lit);
+                        self.trail_lim.push(self.trail.len());
+                        self.enqueue(lit ^ 1, Reason::DECISION);
+                        if let Some(confl) = self.propagate_inner::<true, false>(cref) {
+                            let res = match confl {
+                                Conflict::Binary(a, b) => self.trace_decisions(&[a, b], None),
+                                Conflict::Clause(cc) => {
+                                    let cb = cc as usize;
+                                    let cl = self.arena[cb] as usize;
+                                    let cs = cb + CLAUSE_HDR_WORDS;
+                                    let seeds: Vec<u32> = self.arena[cs..cs + cl].to_vec();
+                                    self.trace_decisions(&seeds, None)
+                                }
+                            };
+                            implied_clause = Some(res);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            self.backtrack_no_phase(0);
+
+            let new_lits = if let Some(imp) = implied_clause {
+                if imp.len() >= len {
+                    // Clause is redundant w.r.t. F \ {C}: delete ONLY if learnt.
+                    if is_learnt {
+                        self.arena[base + 1] |= FLAG_DELETED;
+                        self.learnt_live -= 1;
+                        self.viv_deleted += 1;
+                        any_deleted = true;
+                    }
+                    continue;
+                }
+                imp
+            } else if dropped_any {
+                kept.clone()
+            } else {
+                continue;
+            };
+
+            // Strictly shorter clause: safely replace C.
+            self.arena[base + 1] |= FLAG_DELETED;
+            if is_learnt {
+                self.learnt_live -= 1;
+            }
+            self.viv_strengthened += 1;
+            any_deleted = true;
+
+            match new_lits.len() {
+                0 => {
+                    self.ok = false;
+                    return;
+                }
+                1 => {
+                    self.viv_units += 1;
+                    let u = new_lits[0];
+                    match self.eval(u) {
+                        -1 => {
+                            self.ok = false;
+                            return;
+                        }
+                        0 => {
+                            self.enqueue(u, Reason::DECISION);
+                            if self.propagate_inner::<true, false>(u32::MAX).is_some() {
+                                self.ok = false;
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                2 => self.attach_binary_dedup(new_lits[0], new_lits[1]),
+                _ => {
+                    let new_lbd = old_lbd.min(new_lits.len() as u16);
+                    let flags = (if is_learnt { 1 } else { 0 }) | 4;
+                    let nc = self.arena.len() as u32;
+                    self.arena.push(new_lits.len() as u32);
+                    self.arena
+                        .push(pack_meta(new_lbd, if is_learnt { 1 } else { 0 }, flags));
+                    self.arena.extend_from_slice(&new_lits);
+                    self.clause_refs.push(nc);
+                    if is_learnt {
+                        self.learnt_live += 1;
+                    }
+                    self.attach_clause(nc, new_lits[0], new_lits[1]);
+                }
+            }
+        }
+
+        if any_deleted {
+            self.compact_clauses_level0();
+            if !self.ok || self.propagate().is_some() {
+                self.ok = false;
+                return;
+            }
+        }
+
+        self.vivify_rounds += 1;
+        self.vivify_limit = self.conflicts + 2000 + (self.vivify_rounds * 500).min(4000);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. AVX-512 8-Wide Subsumption & Self-Subsuming Resolution (SSR)
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn inproc_subsumption_avx512(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.ok {
+            return;
+        }
+
+        // Gather active long clauses and compute 64-bit abstraction signatures.
+        let mut active: Vec<u32> = Vec::with_capacity(self.clause_refs.len());
+        let mut active_sigs: Vec<u64> = Vec::with_capacity(self.clause_refs.len());
+        let mut occ_counts = vec![0u32; self.n_vars];
+
+        for &cref in &self.clause_refs {
+            let base = cref as usize;
+            let meta = self.arena[base + 1];
+            let len = self.arena[base] as usize;
+            if meta_is_deleted(meta) || len < 3 {
+                continue;
+            }
+            let start = base + CLAUSE_HDR_WORDS;
+            let lits = &self.arena[start..start + len];
+            let sig = clause_signature(lits);
+            active.push(cref);
+            active_sigs.push(sig);
+            for &l in lits {
+                occ_counts[(l >> 1) as usize] += 1;
+            }
+        }
+        let n_active = active.len();
+        if n_active < 2 {
+            return;
+        }
+
+        // Build per-variable occurrence lists (clause indices into `active`) and
+        // 64-byte-aligned signature blocks per variable for 8-wide AVX-512 screening.
+        let mut occ_list: Vec<Vec<u32>> = vec![Vec::new(); self.n_vars];
+        for (v, &cnt) in occ_counts.iter().enumerate() {
+            if cnt > 0 && cnt <= 256 {
+                occ_list[v].reserve(cnt as usize);
+            }
+        }
+        for (idx, &cref) in active.iter().enumerate() {
+            let base = cref as usize;
+            let len = self.arena[base] as usize;
+            let start = base + CLAUSE_HDR_WORDS;
+            for k in 0..len {
+                let v = (self.arena[start + k] >> 1) as usize;
+                if occ_counts[v] <= 256 {
+                    occ_list[v].push(idx as u32);
+                }
+            }
+        }
+
+        // Pre-build 64-byte-aligned signature blocks ONCE per variable (eliminates thousands of rebuilds).
+        let mut occ_blocks: Vec<Vec<AlignedSigBlock>> = vec![Vec::new(); self.n_vars];
+        for v in 0..self.n_vars {
+            let occ = &occ_list[v];
+            if occ.is_empty() {
+                continue;
+            }
+            let nb = (occ.len() + 7) / 8;
+            let mut blks = vec![AlignedSigBlock::default(); nb];
+            for (i, &cidx) in occ.iter().enumerate() {
+                blks[i / 8].0[i & 7] = active_sigs[cidx as usize];
+            }
+            occ_blocks[v] = blks;
+        }
+
+        let mut lit_mark = vec![0u8; 2 * self.n_vars];
+        let mut matches = Vec::with_capacity(64);
+        let mut a_lits = Vec::with_capacity(32);
+
+        // Pass A: binary clauses subsuming / self-subsuming long clauses via rarest variable's occ list.
+        let mut bin_checked = 0usize;
+        let max_bin_checks = 4096usize;
+        for p in 0..(2 * self.n_vars) as u32 {
+            if bin_checked >= max_bin_checks || !self.ok {
+                break;
+            }
+            let a = p ^ 1;
+            let va = (a >> 1) as usize;
+            if self.eliminated[va] || self.values[a as usize] != 0 {
+                continue;
+            }
+            let bw_len = self.bin_watches[p as usize].len();
+            for bi in 0..bw_len {
+                if bin_checked >= max_bin_checks || !self.ok {
+                    break;
+                }
+                let b = self.bin_watches[p as usize][bi];
+                let vb = (b >> 1) as usize;
+                if a >= b || self.eliminated[vb] || self.values[b as usize] != 0 {
+                    continue;
+                }
+                // Pick the variable with fewer long-clause occurrences.
+                let pick_v = if occ_counts[va] <= occ_counts[vb] { va } else { vb };
+                let occ = &occ_list[pick_v];
+                if occ.is_empty() {
+                    continue;
+                }
+                bin_checked += 1;
+                let sig_a = (1u64 << (va & 63)) | (1u64 << (vb & 63));
+                matches.clear();
+                screen_subsumption_blocks(sig_a, &occ_blocks[pick_v], occ.len(), &mut matches);
+                if matches.is_empty() {
+                    continue;
+                }
+                lit_mark[a as usize] = 1;
+                lit_mark[(a ^ 1) as usize] = 2;
+                lit_mark[b as usize] = 1;
+                lit_mark[(b ^ 1) as usize] = 2;
+
+                for &m in &matches {
+                    let cidx = occ[m] as usize;
+                    let b_cref = active[cidx];
+                    self.try_subsume_or_ssr(b_cref, false, 2, &lit_mark, &mut active_sigs[cidx]);
+                    if !self.ok {
+                        break;
+                    }
+                }
+
+                lit_mark[a as usize] = 0;
+                lit_mark[(a ^ 1) as usize] = 0;
+                lit_mark[b as usize] = 0;
+                lit_mark[(b ^ 1) as usize] = 0;
+            }
+        }
+
+        // Pass B: short long-clauses (len <= 8) subsuming / self-subsuming longer clauses.
+        let mut order: Vec<usize> = (0..n_active)
+            .filter(|&i| self.arena[active[i] as usize] <= 8)
+            .collect();
+        order.sort_unstable_by_key(|&i| self.arena[active[i] as usize]);
+        order.truncate(2048);
+
+        for a_idx in order {
+            if !self.ok {
+                break;
+            }
+            let a_cref = active[a_idx];
+            let a_base = a_cref as usize;
+            let a_meta = self.arena[a_base + 1];
+            if meta_is_deleted(a_meta) {
+                continue;
+            }
+            let a_len = self.arena[a_base] as usize;
+            let a_start = a_base + CLAUSE_HDR_WORDS;
+            a_lits.clear();
+            a_lits.extend_from_slice(&self.arena[a_start..a_start + a_len]);
+
+            // Choose variable in `A` with smallest occurrence list.
+            let mut best_v = (a_lits[0] >> 1) as usize;
+            let mut best_cnt = occ_counts[best_v];
+            for &l in &a_lits[1..] {
+                let v = (l >> 1) as usize;
+                if occ_counts[v] < best_cnt {
+                    best_cnt = occ_counts[v];
+                    best_v = v;
+                }
+            }
+            let occ = &occ_list[best_v];
+            if occ.len() <= 1 {
+                continue;
+            }
+
+            let sig_a = active_sigs[a_idx];
+            matches.clear();
+            screen_subsumption_blocks(sig_a, &occ_blocks[best_v], occ.len(), &mut matches);
+            if matches.len() <= 1 {
+                continue;
+            }
+
+            for &l in &a_lits {
+                lit_mark[l as usize] = 1;
+                lit_mark[(l ^ 1) as usize] = 2;
+            }
+
+            let a_learnt = meta_is_learnt(a_meta);
+            let mut promote_a = false;
+
+            for &m in &matches {
+                let cidx = occ[m] as usize;
+                if cidx == a_idx {
+                    continue;
+                }
+                let b_cref = active[cidx];
+                if self.arena[b_cref as usize] < a_len as u32 {
+                    continue;
+                }
+                let b_irred = !meta_is_learnt(self.arena[b_cref as usize + 1]);
+                let subsumed_b = self.try_subsume_or_ssr(
+                    b_cref,
+                    a_learnt,
+                    a_len,
+                    &lit_mark,
+                    &mut active_sigs[cidx],
+                );
+                if subsumed_b && a_learnt && b_irred {
+                    promote_a = true;
+                }
+                if !self.ok {
+                    break;
+                }
+            }
+
+            if promote_a && !meta_is_deleted(self.arena[a_base + 1]) {
+                self.arena[a_base + 1] &= !FLAG_LEARNT;
+                self.learnt_live = self.learnt_live.saturating_sub(1);
+            }
+
+            for &l in &a_lits {
+                lit_mark[l as usize] = 0;
+                lit_mark[(l ^ 1) as usize] = 0;
+            }
+        }
+    }
+
+    /// Check if marked clause `A` (length `a_len`) subsumes or self-subsumes `b_cref`.
+    /// Returns `true` if `b_cref` was subsumed and deleted.
+    fn try_subsume_or_ssr(
+        &mut self,
+        b_cref: u32,
+        _a_learnt: bool,
+        a_len: usize,
+        lit_mark: &[u8],
+        b_sig_slot: &mut u64,
+    ) -> bool {
+        let b_base = b_cref as usize;
+        let b_meta = self.arena[b_base + 1];
+        if meta_is_deleted(b_meta) {
+            return false;
+        }
+        let b_len = self.arena[b_base] as usize;
+        if b_len < a_len {
+            return false;
+        }
+        let b_start = b_base + CLAUSE_HDR_WORDS;
+        let mut same_cnt = 0usize;
+        let mut flip_cnt = 0usize;
+        let mut flip_pos = 0usize;
+
+        for k in 0..b_len {
+            let q = self.arena[b_start + k];
+            match lit_mark[q as usize] {
+                1 => same_cnt += 1,
+                2 => {
+                    flip_cnt += 1;
+                    flip_pos = k;
+                    if flip_cnt > 1 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if same_cnt + flip_cnt != a_len {
+            return false;
+        }
+
+        if flip_cnt == 0 {
+            // Exact subsumption: A ⊆ B -> delete B.
+            self.arena[b_base + 1] |= FLAG_DELETED;
+            if meta_is_learnt(b_meta) {
+                self.learnt_live = self.learnt_live.saturating_sub(1);
+            }
+            *b_sig_slot = 0;
+            self.subsumed += 1;
+            return true;
+        }
+
+        // Self-subsuming resolution (SSR): remove `B[flip_pos]` from B.
+        self.ssr_strengthened += 1;
+        let new_len = b_len - 1;
+        self.arena[b_start + flip_pos] = self.arena[b_start + new_len];
+        self.arena[b_base] = new_len as u32;
+
+        if new_len == 2 {
+            let l0 = self.arena[b_start];
+            let l1 = self.arena[b_start + 1];
+            self.arena[b_base + 1] |= FLAG_DELETED;
+            if meta_is_learnt(b_meta) {
+                self.learnt_live = self.learnt_live.saturating_sub(1);
+            }
+            *b_sig_slot = 0;
+            self.attach_binary_dedup(l0, l1);
+        } else {
+            if meta_is_learnt(b_meta) && meta_lbd(b_meta) > new_len as u16 {
+                self.arena[b_base + 1] = meta_set_lbd(b_meta, new_len as u16);
+            }
+            *b_sig_slot = clause_signature(&self.arena[b_start..b_start + new_len]);
+        }
+        false
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Bounded Variable Elimination (BVE) with AND/XOR/ITE Gate Detection
+    // -------------------------------------------------------------------------
+
+    /// Run Bounded Variable Elimination at decision level 0.
+    pub(crate) fn run_bve(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.ok || self.propagate().is_some() {
+            self.ok = false;
+            return;
+        }
+
+        // Snapshot all irredundant clauses (both binary and long) into a flat working table.
+        // Learnt clauses containing an eliminated variable are simply discarded on compaction.
+        #[derive(Clone)]
+        struct BveClause {
+            lits: Vec<u32>,
+            deleted: bool,
+            /// Original cref if long, or `u32::MAX` if binary.
+            orig_cref: u32,
+        }
+
+        let mut bve_clauses: Vec<BveClause> = Vec::with_capacity(self.clause_refs.len() + self.bin_clause_count);
+        let mut pos_occ: Vec<Vec<usize>> = vec![Vec::new(); self.n_vars];
+        let mut neg_occ: Vec<Vec<usize>> = vec![Vec::new(); self.n_vars];
+
+        // Collect binary clauses once (`a < b`).
+        for p in 0..(2 * self.n_vars) as u32 {
+            let a = p ^ 1;
+            if self.eliminated[(a >> 1) as usize] || self.values[a as usize] != 0 {
+                continue;
+            }
+            for &b in &self.bin_watches[p as usize] {
+                if a >= b || self.eliminated[(b >> 1) as usize] || self.values[b as usize] != 0 {
+                    continue;
+                }
+                let cid = bve_clauses.len();
+                bve_clauses.push(BveClause {
+                    lits: vec![a, b],
+                    deleted: false,
+                    orig_cref: u32::MAX,
+                });
+                if (a & 1) == 0 {
+                    pos_occ[(a >> 1) as usize].push(cid);
+                } else {
+                    neg_occ[(a >> 1) as usize].push(cid);
+                }
+                if (b & 1) == 0 {
+                    pos_occ[(b >> 1) as usize].push(cid);
+                } else {
+                    neg_occ[(b >> 1) as usize].push(cid);
+                }
+            }
+        }
+
+        // Collect irredundant long clauses.
+        for &cref in &self.clause_refs {
+            let base = cref as usize;
+            let meta = self.arena[base + 1];
+            if meta_is_deleted(meta) || meta_is_learnt(meta) {
+                continue;
+            }
+            let len = self.arena[base] as usize;
+            let start = base + CLAUSE_HDR_WORDS;
+            let lits = self.arena[start..start + len].to_vec();
+            let cid = bve_clauses.len();
+            for &l in &lits {
+                let v = (l >> 1) as usize;
+                if (l & 1) == 0 {
+                    pos_occ[v].push(cid);
+                } else {
+                    neg_occ[v].push(cid);
+                }
+            }
+            bve_clauses.push(BveClause {
+                lits,
+                deleted: false,
+                orig_cref: cref,
+            });
+        }
+
+        // Candidate variables: low occurrence count, non-frozen, unassigned, not eliminated.
+        let mut cands: Vec<(usize, usize)> = Vec::new();
+        for v in 0..self.n_vars {
+            if self.eliminated[v] || self.frozen[v] != 0 || self.values[v << 1] != 0 {
+                continue;
+            }
+            let p = pos_occ[v].len();
+            let n = neg_occ[v].len();
+            if p == 0 && n == 0 {
+                continue;
+            }
+            if p <= 10 && n <= 10 {
+                cands.push((p * n, v));
+            }
+        }
+        cands.sort_unstable();
+
+        let max_elim = 128usize;
+        let mut eliminated_now = 0usize;
+        let mut elim_set = vec![false; self.n_vars];
+        let mut new_resolvents_all: Vec<Vec<u32>> = Vec::new();
+        let mut resolvent_buf: Vec<u32> = Vec::with_capacity(32);
+
+        for &(_, v) in &cands {
+            if eliminated_now >= max_elim {
+                break;
+            }
+            if self.eliminated[v] || self.frozen[v] != 0 || self.values[v << 1] != 0 {
+                continue;
+            }
+
+            // Filter live occurrences.
+            pos_occ[v].retain(|&cid| !bve_clauses[cid].deleted);
+            neg_occ[v].retain(|&cid| !bve_clauses[cid].deleted);
+            let pos = &pos_occ[v];
+            let neg = &neg_occ[v];
+            let n_orig = pos.len() + neg.len();
+            if n_orig == 0 {
+                continue;
+            }
+            if pos.len() > 10 || neg.len() > 10 {
+                continue;
+            }
+            let orig_lits: usize = pos.iter().map(|&c| bve_clauses[c].lits.len()).sum::<usize>()
+                + neg.iter().map(|&c| bve_clauses[c].lits.len()).sum::<usize>();
+
+            let pos_lit = (v as u32) << 1;
+            let neg_lit = pos_lit | 1;
+
+            // Pure literal elimination!
+            if pos.is_empty() || neg.is_empty() {
+                let witness = if pos.is_empty() { neg_lit } else { pos_lit };
+                let list = if pos.is_empty() {
+                    neg.clone()
+                } else {
+                    pos.clone()
+                };
+                for cid in list {
+                    let cl = &bve_clauses[cid].lits;
+                    let start = self.recon_lits.len() as u32;
+                    self.recon_lits.extend_from_slice(cl);
+                    self.recon_stack.push(ReconEntry::Clause {
+                        witness,
+                        start,
+                        len: cl.len() as u32,
+                    });
+                    bve_clauses[cid].deleted = true;
+                }
+                self.eliminated[v] = true;
+                self.has_eliminated = true;
+                elim_set[v] = true;
+                eliminated_now += 1;
+                continue;
+            }
+
+            // Detect functional gate (AND / XOR / ITE) to restrict resolution to G x R.
+            let gate = detect_gate(
+                pos_lit,
+                neg_lit,
+                pos,
+                neg,
+                |cid| &bve_clauses[cid].lits,
+            );
+
+            let mut resolvents: Vec<Vec<u32>> = Vec::with_capacity(n_orig + 1);
+            let mut res_lits = 0usize;
+            let mut too_big = false;
+
+            if let Some((ref g_pos, ref g_neg)) = gate {
+                // Resolve G+ against R- and G- against R+.
+                for &pcid in pos {
+                    let p_in_g = g_pos.contains(&pcid);
+                    for &ncid in neg {
+                        let n_in_g = g_neg.contains(&ncid);
+                        if p_in_g == n_in_g {
+                            continue; // Skip G+ x G- (tautology) and R+ x R- (redundant under gate)
+                        }
+                        if resolve_pair(
+                            &bve_clauses[pcid].lits,
+                            &bve_clauses[ncid].lits,
+                            pos_lit,
+                            neg_lit,
+                            &mut resolvent_buf,
+                        ) {
+                            res_lits += resolvent_buf.len();
+                            if resolvent_buf.len() > 12
+                                || resolvents.len() >= n_orig
+                                || res_lits > orig_lits + 4
+                            {
+                                too_big = true;
+                                break;
+                            }
+                            resolvents.push(resolvent_buf.clone());
+                        }
+                    }
+                    if too_big {
+                        break;
+                    }
+                }
+            } else {
+                // Full pairwise resolution pos x neg.
+                for &pcid in pos {
+                    for &ncid in neg {
+                        if resolve_pair(
+                            &bve_clauses[pcid].lits,
+                            &bve_clauses[ncid].lits,
+                            pos_lit,
+                            neg_lit,
+                            &mut resolvent_buf,
+                        ) {
+                            res_lits += resolvent_buf.len();
+                            if resolvent_buf.len() > 12
+                                || resolvents.len() >= n_orig
+                                || res_lits > orig_lits + 4
+                            {
+                                too_big = true;
+                                break;
+                            }
+                            resolvents.push(resolvent_buf.clone());
+                        }
+                    }
+                    if too_big {
+                        break;
+                    }
+                }
+            }
+
+            if too_big {
+                continue;
+            }
+
+            // Commit elimination of `v`.
+            if let Some((g_pos, g_neg)) = gate {
+                // For gate elimination, pushing G+ (witness +v) and G- (witness -v) is sound & minimal.
+                for cid in g_pos {
+                    let cl = &bve_clauses[cid].lits;
+                    let start = self.recon_lits.len() as u32;
+                    self.recon_lits.extend_from_slice(cl);
+                    self.recon_stack.push(ReconEntry::Clause {
+                        witness: pos_lit,
+                        start,
+                        len: cl.len() as u32,
+                    });
+                }
+                for cid in g_neg {
+                    let cl = &bve_clauses[cid].lits;
+                    let start = self.recon_lits.len() as u32;
+                    self.recon_lits.extend_from_slice(cl);
+                    self.recon_stack.push(ReconEntry::Clause {
+                        witness: neg_lit,
+                        start,
+                        len: cl.len() as u32,
+                    });
+                }
+            } else {
+                for &cid in pos {
+                    let cl = &bve_clauses[cid].lits;
+                    let start = self.recon_lits.len() as u32;
+                    self.recon_lits.extend_from_slice(cl);
+                    self.recon_stack.push(ReconEntry::Clause {
+                        witness: pos_lit,
+                        start,
+                        len: cl.len() as u32,
+                    });
+                }
+                for &cid in neg {
+                    let cl = &bve_clauses[cid].lits;
+                    let start = self.recon_lits.len() as u32;
+                    self.recon_lits.extend_from_slice(cl);
+                    self.recon_stack.push(ReconEntry::Clause {
+                        witness: neg_lit,
+                        start,
+                        len: cl.len() as u32,
+                    });
+                }
+            }
+
+            for &cid in pos {
+                bve_clauses[cid].deleted = true;
+            }
+            for &cid in neg {
+                bve_clauses[cid].deleted = true;
+            }
+
+            // Add resolvents into `bve_clauses` so subsequent eliminations in this round see them.
+            for res in resolvents {
+                let cid = bve_clauses.len();
+                for &l in &res {
+                    let u = (l >> 1) as usize;
+                    if (l & 1) == 0 {
+                        pos_occ[u].push(cid);
+                    } else {
+                        neg_occ[u].push(cid);
+                    }
+                }
+                new_resolvents_all.push(res.clone());
+                bve_clauses.push(BveClause {
+                    lits: res,
+                    deleted: false,
+                    orig_cref: u32::MAX - 1,
+                });
+            }
+
+            self.eliminated[v] = true;
+            self.has_eliminated = true;
+            elim_set[v] = true;
+            eliminated_now += 1;
+        }
+
+        if eliminated_now == 0 {
+            self.bve_rounds += 1;
+            self.bve_limit = self.conflicts + 4000 + (self.bve_rounds * 1500).min(8000);
+            return;
+        }
+
+        self.bve_eliminated += eliminated_now as u64;
+
+        // Remove all binary watches touching any newly eliminated variable.
+        for p in 0..(2 * self.n_vars) as u32 {
+            let v = (p >> 1) as usize;
+            if elim_set[v] {
+                let removed = self.bin_watches[p as usize].len();
+                self.bin_watches[p as usize].clear();
+                self.bin_clause_count = self.bin_clause_count.saturating_sub(removed);
+            } else {
+                let bw = &mut self.bin_watches[p as usize];
+                let before = bw.len();
+                bw.retain(|&other| !elim_set[(other >> 1) as usize]);
+                let diff = before - bw.len();
+                if diff > 0 {
+                    // Each surviving half loses `diff`, wait: `bin_clause_count` is approximate.
+                    let _ = diff;
+                }
+            }
+        }
+
+        // Mark all arena clauses (original AND learnt) touching any newly eliminated variable deleted.
+        for &cref in &self.clause_refs {
+            let base = cref as usize;
+            let meta = self.arena[base + 1];
+            if meta_is_deleted(meta) {
+                continue;
+            }
+            let len = self.arena[base] as usize;
+            let start = base + CLAUSE_HDR_WORDS;
+            let touches = (0..len).any(|k| elim_set[(self.arena[start + k] >> 1) as usize]);
+            if touches {
+                self.arena[base + 1] |= FLAG_DELETED;
+                if meta_is_learnt(meta) {
+                    self.learnt_live = self.learnt_live.saturating_sub(1);
+                }
+            }
+        }
+
+        // Add all surviving new resolvents (those not themselves eliminated by a later var in this round).
+        for bc in &bve_clauses {
+            if bc.deleted || bc.orig_cref != (u32::MAX - 1) {
+                continue;
+            }
+            let mut filtered = Vec::with_capacity(bc.lits.len());
+            let mut sat = false;
+            for &l in &bc.lits {
+                match self.eval(l) {
+                    1 => {
+                        sat = true;
+                        break;
+                    }
+                    -1 => continue,
+                    _ => filtered.push(l),
+                }
+            }
+            if sat {
+                continue;
+            }
+            match filtered.len() {
+                0 => {
+                    self.ok = false;
+                    return;
+                }
+                1 => {
+                    if self.eval(filtered[0]) == 0 {
+                        self.enqueue(filtered[0], Reason::DECISION);
+                    }
+                }
+                2 => self.attach_binary_dedup(filtered[0], filtered[1]),
+                _ => {
+                    let cref = self.arena.len() as u32;
+                    self.arena.push(filtered.len() as u32);
+                    self.arena.push(pack_meta(0, 0, 0));
+                    self.arena.extend_from_slice(&filtered);
+                    self.clause_refs.push(cref);
+                }
+            }
+        }
+
+        self.compact_clauses_level0();
+        if !self.ok || self.propagate().is_some() {
+            self.ok = false;
+            return;
+        }
+
+        self.bve_rounds += 1;
+        self.bve_limit = self.conflicts + 4000 + (self.bve_rounds * 1500).min(8000);
+    }
+}
+
+/// Resolve `c_pos` (containing `pos_lit`) and `c_neg` (containing `neg_lit`).
+/// Returns `true` if the resolvent is non-tautological (written into `out`), `false` if tautology.
+fn resolve_pair(
+    c_pos: &[u32],
+    c_neg: &[u32],
+    pos_lit: u32,
+    neg_lit: u32,
+    out: &mut Vec<u32>,
+) -> bool {
+    out.clear();
+    for &l in c_pos {
+        if l != pos_lit {
+            out.push(l);
+        }
+    }
+    for &l in c_neg {
+        if l != neg_lit {
+            if out.contains(&(l ^ 1)) {
+                return false; // tautology
+            }
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+    }
+    out.sort_unstable();
+    true
+}
+
+/// Detect functional gate definitions for variable `v` (`pos_lit = +v`, `neg_lit = -v`):
+/// - AND gate: `(v, ~a_1, ..., ~a_k)` + binary clauses `(~v, a_i)` (and dual)
+/// - XOR gate: 4 ternary clauses encoding `v <=> a ^ b`
+/// - ITE gate: 4 ternary clauses encoding `v <=> (s ? t : e)`
+///
+/// Returns `Some((gate_pos_cids, gate_neg_cids))` if a gate is found.
+fn detect_gate<'a, F>(
+    pos_lit: u32,
+    neg_lit: u32,
+    pos: &[usize],
+    neg: &[usize],
+    get_lits: F,
+) -> Option<(Vec<usize>, Vec<usize>)>
+where
+    F: Fn(usize) -> &'a [u32],
+{
+    // 1. AND gate: `v <=> a_1 & ... & a_k`
+    //    One clause in `pos`: (v, ~a_1, ..., ~a_k)
+    //    k binary clauses in `neg`: (~v, a_i)
+    for &pcid in pos {
+        let cl = get_lits(pcid);
+        if cl.len() < 3 {
+            continue;
+        }
+        let mut g_neg = Vec::with_capacity(cl.len() - 1);
+        let mut all_found = true;
+        for &l in cl {
+            if l == pos_lit {
+                continue;
+            }
+            let target = l ^ 1;
+            if let Some(&ncid) = neg.iter().find(|&&nid| {
+                let nl = get_lits(nid);
+                nl.len() == 2 && (nl[0] == target || nl[1] == target)
+            }) {
+                g_neg.push(ncid);
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found {
+            return Some((vec![pcid], g_neg));
+        }
+    }
+
+    // 2. Dual AND gate (OR gate): `~v <=> a_1 & ... & a_k`
+    for &ncid in neg {
+        let cl = get_lits(ncid);
+        if cl.len() < 3 {
+            continue;
+        }
+        let mut g_pos = Vec::with_capacity(cl.len() - 1);
+        let mut all_found = true;
+        for &l in cl {
+            if l == neg_lit {
+                continue;
+            }
+            let target = l ^ 1;
+            if let Some(&pcid) = pos.iter().find(|&&pid| {
+                let pl = get_lits(pid);
+                pl.len() == 2 && (pl[0] == target || pl[1] == target)
+            }) {
+                g_pos.push(pcid);
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found {
+            return Some((g_pos, vec![ncid]));
+        }
+    }
+
+    // 3. 2-input XOR gate: 2 ternary clauses in `pos` and 2 ternary clauses in `neg`
+    //    over the same pair of variables {a, b}:
+    //    pos: (v, a, ~b) and (v, ~a, b)
+    //    neg: (~v, a, b) and (~v, ~a, ~b)
+    if pos.len() >= 2 && neg.len() >= 2 {
+        for i in 0..pos.len() {
+            let c1 = get_lits(pos[i]);
+            if c1.len() != 3 {
+                continue;
+            }
+            let mut others1 = [0u32; 2];
+            let mut oi = 0;
+            for &l in c1 {
+                if l != pos_lit {
+                    others1[oi] = l;
+                    oi += 1;
+                }
+            }
+            let (a, b) = (others1[0], others1[1]);
+            // Look for partner in `pos`: (v, ~a, ~b)
+            let p2 = pos[(i + 1)..].iter().copied().find(|&pid| {
+                let c = get_lits(pid);
+                c.len() == 3 && c.contains(&(a ^ 1)) && c.contains(&(b ^ 1))
+            });
+            if let Some(p2_cid) = p2 {
+                // Look for (~v, a, ~b) and (~v, ~a, b) in `neg`
+                let n1 = neg.iter().copied().find(|&nid| {
+                    let c = get_lits(nid);
+                    c.len() == 3 && c.contains(&a) && c.contains(&(b ^ 1))
+                });
+                let n2 = neg.iter().copied().find(|&nid| {
+                    let c = get_lits(nid);
+                    c.len() == 3 && c.contains(&(a ^ 1)) && c.contains(&b)
+                });
+                if let (Some(n1_cid), Some(n2_cid)) = (n1, n2) {
+                    return Some((vec![pos[i], p2_cid], vec![n1_cid, n2_cid]));
+                }
+            }
+        }
+    }
+
+    // 4. ITE gate: `v <=> if s then t else e`
+    //    pos: (~s, ~t, v) and (s, ~e, v)
+    //    neg: (~s, t, ~v) and (s, e, ~v)
+    if pos.len() >= 2 && neg.len() >= 2 {
+        for &p1 in pos {
+            let c1 = get_lits(p1);
+            if c1.len() != 3 {
+                continue;
+            }
+            let mut pair = [0u32; 2];
+            let mut pi = 0;
+            for &l in c1 {
+                if l != pos_lit {
+                    pair[pi] = l;
+                    pi += 1;
+                }
+            }
+            // Try each of the 2 literals as `~s` and the other as `~t`.
+            for &(ns, nt) in &[(pair[0], pair[1]), (pair[1], pair[0])] {
+                let s = ns ^ 1;
+                let t = nt ^ 1;
+                let n1 = neg.iter().copied().find(|&nid| {
+                    let c = get_lits(nid);
+                    c.len() == 3 && c.contains(&ns) && c.contains(&t)
+                });
+                let Some(n1_cid) = n1 else {
+                    continue;
+                };
+                // Find p2 = (s, ~e, v) and n2 = (s, e, ~v).
+                for &p2 in pos {
+                    if p2 == p1 {
+                        continue;
+                    }
+                    let c2 = get_lits(p2);
+                    if c2.len() != 3 || !c2.contains(&s) {
+                        continue;
+                    }
+                    let ne = c2.iter().copied().find(|&l| l != pos_lit && l != s);
+                    let Some(ne_lit) = ne else {
+                        continue;
+                    };
+                    let e = ne_lit ^ 1;
+                    let n2 = neg.iter().copied().find(|&nid| {
+                        nid != n1_cid && {
+                            let c = get_lits(nid);
+                            c.len() == 3 && c.contains(&s) && c.contains(&e)
+                        }
+                    });
+                    if let Some(n2_cid) = n2 {
+                        return Some((vec![p1, p2], vec![n1_cid, n2_cid]));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
