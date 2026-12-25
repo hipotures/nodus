@@ -763,41 +763,240 @@ impl Solver {
     }
 
     // -------------------------------------------------------------------------
-    // 3. Budget-Capped Failed-Literal Probing & Hyper-Binary Resolution (HBR)
+    // 3. Failed-Literal Probing & Dominator Hyper-Binary Resolution (HBR)
     // -------------------------------------------------------------------------
 
     pub(crate) fn inproc_probe_hbr(&mut self) {
+        self.run_probe_hbr_impl::<false>();
+    }
+
+    /// Compute LCA of `a` and `b` in the level-1 dominator tree.
+    #[inline]
+    fn probe_dom_lca(dom_parent: &[u32], dom_depth: &[u32], mut a: u32, mut b: u32) -> u32 {
+        while dom_depth[(a >> 1) as usize] > dom_depth[(b >> 1) as usize] {
+            a = dom_parent[(a >> 1) as usize];
+        }
+        while dom_depth[(b >> 1) as usize] > dom_depth[(a >> 1) as usize] {
+            b = dom_parent[(b >> 1) as usize];
+        }
+        while a != b {
+            a = dom_parent[(a >> 1) as usize];
+            b = dom_parent[(b >> 1) as usize];
+        }
+        a
+    }
+
+    /// Build a strictly ordered LRAT RUP hint chain proving `(stop_lit => goal)` at level 1.
+    /// When `final_cid` is `Some(cid)`, `seed_false_lits` are the falsified literals of `cid`
+    /// and `cid` is appended at the end of the chain.
+    #[allow(clippy::too_many_arguments)]
+    fn build_probe_rup_chain(
+        &self,
+        stop_lit: u32,
+        seed_false_lits: &[u32],
+        final_cid: u64,
+        trail_pos: &[usize],
+        cone_mark: &mut [u32],
+        cone_stamp: &mut u32,
+        lvl0_ids: &mut Vec<u64>,
+        cone_pos: &mut Vec<usize>,
+        out_hints: &mut Vec<u64>,
+    ) {
+        *cone_stamp = cone_stamp.wrapping_add(1);
+        if *cone_stamp == 0 {
+            cone_mark.fill(0);
+            *cone_stamp = 1;
+        }
+        let st = *cone_stamp;
+        lvl0_ids.clear();
+        cone_pos.clear();
+        out_hints.clear();
+
+        for &fl in seed_false_lits {
+            let fv = (fl >> 1) as usize;
+            let lv = self.vardata[fv].level;
+            if lv == 0 {
+                let uid = self.unit_id[fv];
+                if uid != 0 && !lvl0_ids.contains(&uid) {
+                    lvl0_ids.push(uid);
+                }
+            } else {
+                let t_lit = fl ^ 1;
+                if t_lit != stop_lit && cone_mark[fv] != st {
+                    cone_mark[fv] = st;
+                    cone_pos.push(trail_pos[fv]);
+                }
+            }
+        }
+
+        let mut qi = 0usize;
+        while qi < cone_pos.len() {
+            let pos = cone_pos[qi];
+            qi += 1;
+            let lit = self.trail[pos];
+            if lit == stop_lit {
+                continue;
+            }
+            let v = (lit >> 1) as usize;
+            let r = self.vardata[v].reason;
+            if r.is_binary() {
+                let other = r.payload();
+                let ov = (other >> 1) as usize;
+                if self.vardata[ov].level == 0 {
+                    let uid = self.unit_id[ov];
+                    if uid != 0 && !lvl0_ids.contains(&uid) {
+                        lvl0_ids.push(uid);
+                    }
+                } else {
+                    let t_other = other ^ 1;
+                    if t_other != stop_lit && cone_mark[ov] != st {
+                        cone_mark[ov] = st;
+                        cone_pos.push(trail_pos[ov]);
+                    }
+                }
+            } else if r.is_clause() {
+                let cref = r.payload();
+                let base = cref as usize;
+                let len = self.arena[base] as usize;
+                let start = base + CLAUSE_HDR_WORDS;
+                for k in 1..len {
+                    let fl = self.arena[start + k];
+                    let fv = (fl >> 1) as usize;
+                    if self.vardata[fv].level == 0 {
+                        let uid = self.unit_id[fv];
+                        if uid != 0 && !lvl0_ids.contains(&uid) {
+                            lvl0_ids.push(uid);
+                        }
+                    } else {
+                        let t_fl = fl ^ 1;
+                        if t_fl != stop_lit && cone_mark[fv] != st {
+                            cone_mark[fv] = st;
+                            cone_pos.push(trail_pos[fv]);
+                        }
+                    }
+                }
+            }
+        }
+
+        out_hints.extend_from_slice(lvl0_ids);
+        cone_pos.sort_unstable();
+        for &pos in cone_pos.iter() {
+            let lit = self.trail[pos];
+            let v = (lit >> 1) as usize;
+            let r = self.vardata[v].reason;
+            let cid = if r.is_binary() {
+                self.find_binary_id(r.payload(), lit)
+            } else if r.is_clause() {
+                self.clause_id(r.payload())
+            } else {
+                continue;
+            };
+            out_hints.push(cid);
+        }
+        out_hints.push(final_cid);
+    }
+
+    /// Failed-literal probing with dominator Hyper-Binary Resolution (HBR) and
+    /// double-lookahead backbone unit discovery.
+    ///
+    /// When `PROOF == true`, every failed-literal unit, HBR binary clause, and
+    /// double-lookahead unit emits a verified LRAT RUP hint chain.
+    pub(crate) fn run_probe_hbr_impl<const PROOF: bool>(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
-        if !self.ok || self.propagate().is_some() {
+        if !self.ok {
+            return;
+        }
+        let pre_len0 = self.trail.len();
+        if let Some(cfl) = self.propagate() {
+            if PROOF {
+                self.log_level0_props_and_conflict(pre_len0, Some(&cfl));
+            }
             self.ok = false;
             return;
         }
+        if PROOF && self.trail.len() > pre_len0 {
+            self.log_level0_props_and_conflict(pre_len0, None);
+        }
 
-        // Collect high-activity unassigned variables that have binary or long watches.
-        let mut cands: Vec<u32> = (0..self.n_vars as u32)
-            .filter(|&v| {
-                let vi = v as usize;
-                !self.eliminated[vi]
-                    && self.values[vi << 1] == 0
-                    && (!self.bin_watches[vi << 1].is_empty()
-                        || !self.bin_watches[(vi << 1) | 1].is_empty())
-            })
-            .collect();
+        // Candidate selection: mix BIG root/backbone candidates (high out-degree, low/zero
+        // in-degree) with high-activity variables so probing cascades cleanly on high-binary
+        // mux/implication circuits as well as hard search cores.
+        let mut root_cands: Vec<(usize, u32)> = Vec::new();
+        let mut act_cands: Vec<u32> = Vec::new();
+        for v in 0..self.n_vars as u32 {
+            let vi = v as usize;
+            if self.eliminated[vi] || self.values[vi << 1] != 0 {
+                continue;
+            }
+            let out_p = self.bin_watches[vi << 1].len();
+            let out_n = self.bin_watches[(vi << 1) | 1].len();
+            let tot = out_p + out_n;
+            if tot == 0 {
+                continue;
+            }
+            // In `bin_watches`, `out_p` is out-degree of `+v` (which equals in-degree of `-v`),
+            // and `out_n` is out-degree of `-v` (which equals in-degree of `+v`).
+            let is_root = (out_p > 0 && out_n == 0) || (out_n > 0 && out_p == 0);
+            let score = (if is_root { 1usize << 20 } else { 0 }) + out_p.max(out_n) * 2 + tot;
+            root_cands.push((score, v));
+            if self.conflicts > 0 {
+                act_cands.push(v);
+            }
+        }
+        if root_cands.is_empty() {
+            return;
+        }
+        root_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-        // Sort by descending VSIDS activity (warm in both Focused and Stable modes).
-        cands.sort_unstable_by(|&a, &b| {
-            self.heap.activity[b as usize].total_cmp(&self.heap.activity[a as usize])
-        });
-        cands.truncate(128);
+        let max_cands = if self.conflicts == 0 { 160 } else { 256 };
+        let mut cands: Vec<u32> = Vec::with_capacity(max_cands);
+        let mut picked = vec![false; self.n_vars];
 
-        let prop_budget = (self.propagations / 16).clamp(20_000, 80_000);
+        if self.conflicts > 0 {
+            act_cands.sort_unstable_by(|&a, &b| {
+                self.heap.activity[b as usize].total_cmp(&self.heap.activity[a as usize])
+            });
+            for &v in act_cands.iter().take(128) {
+                picked[v as usize] = true;
+                cands.push(v);
+            }
+        }
+        for &(_, v) in &root_cands {
+            if cands.len() >= max_cands {
+                break;
+            }
+            if !picked[v as usize] {
+                picked[v as usize] = true;
+                cands.push(v);
+            }
+        }
+
+        let prop_budget = if self.conflicts == 0 {
+            25_000
+        } else {
+            (self.propagations / 16).clamp(20_000, 100_000)
+        };
         let start_props = self.propagations;
+        let max_hbr = if self.conflicts == 0 { 64usize } else { 64usize };
         let mut hbr_added = 0usize;
-        let max_hbr = 64usize;
+
         let mut probe_stamp = vec![0u32; 2 * self.n_vars];
         let mut cur_stamp = 0u32;
+        let mut dom_parent = vec![0u32; self.n_vars];
+        let mut dom_depth = vec![0u32; self.n_vars];
+        let mut trail_pos = vec![0usize; self.n_vars];
+        let mut cone_mark = vec![0u32; self.n_vars];
+        let mut cone_stamp = 0u32;
+        let mut lvl0_ids: Vec<u64> = Vec::with_capacity(16);
+        let mut cone_pos: Vec<usize> = Vec::with_capacity(64);
+        let mut hint_buf: Vec<u64> = Vec::with_capacity(64);
+        let mut seed_buf: Vec<u32> = Vec::with_capacity(32);
+
         let mut common_units: Vec<u32> = Vec::with_capacity(16);
-        let mut hbr_pairs: Vec<(u32, u32)> = Vec::with_capacity(32);
+        // `(neg_dom, implied_lit, optional_lrat_hints)`
+        let mut hbr_items: Vec<(u32, u32, Vec<u64>)> = Vec::with_capacity(64);
+        // `(unit_lit, hints_from_neg_probe)` for double-lookahead under PROOF == true.
+        let mut common_neg_hints: Vec<(u32, Vec<u64>)> = Vec::new();
 
         for v in cands {
             if !self.ok || self.propagations - start_props >= prop_budget {
@@ -810,120 +1009,518 @@ impl Solver {
             let pos_lit = v << 1;
             let neg_lit = pos_lit | 1;
 
-            // Probe `pos_lit`.
+            // --- Probe 1: assume `pos_lit` at level 1 ---
             let t0 = self.trail.len();
             self.trail_lim.push(t0);
             self.enqueue(pos_lit, Reason::DECISION);
-            let confl_pos = self.propagate().is_some();
+            let confl_pos = self.propagate();
 
+            let mut failed_hints: Vec<u64> = Vec::new();
             cur_stamp = cur_stamp.wrapping_add(1);
             if cur_stamp == 0 {
                 probe_stamp.fill(0);
                 cur_stamp = 1;
             }
-            hbr_pairs.clear();
-            if !confl_pos {
-                for &q in &self.trail[(t0 + 1)..] {
-                    probe_stamp[q as usize] = cur_stamp;
-                    if hbr_added < max_hbr {
-                        let r = self.vardata[(q >> 1) as usize].reason;
-                        if r.is_clause() {
-                            hbr_pairs.push((pos_lit ^ 1, q));
+            hbr_items.clear();
+
+            if let Some(ref cfl) = confl_pos {
+                if PROOF {
+                    for idx in t0..self.trail.len() {
+                        trail_pos[(self.trail[idx] >> 1) as usize] = idx;
+                    }
+                    seed_buf.clear();
+                    let final_cid = match *cfl {
+                        Conflict::Binary(a, b) => {
+                            seed_buf.push(a);
+                            seed_buf.push(b);
+                            self.find_binary_id(a, b)
                         }
+                        Conflict::Clause(cref) => {
+                            let base = cref as usize;
+                            let len = self.arena[base] as usize;
+                            let start = base + CLAUSE_HDR_WORDS;
+                            seed_buf.extend_from_slice(&self.arena[start..start + len]);
+                            self.clause_id(cref)
+                        }
+                        Conflict::Xor(_, _) => unreachable!("XOR disabled when PROOF == true"),
+                    };
+                    self.build_probe_rup_chain(
+                        pos_lit,
+                        &seed_buf,
+                        final_cid,
+                        &trail_pos,
+                        &mut cone_mark,
+                        &mut cone_stamp,
+                        &mut lvl0_ids,
+                        &mut cone_pos,
+                        &mut hint_buf,
+                    );
+                    failed_hints = hint_buf.clone();
+                }
+            } else {
+                // Build dominator tree on the level-1 trail and discover hyper-binary resolvents.
+                dom_parent[v as usize] = pos_lit;
+                dom_depth[v as usize] = 0;
+                trail_pos[v as usize] = t0;
+                let t_end = self.trail.len();
+                for idx in (t0 + 1)..t_end {
+                    let q = self.trail[idx];
+                    let qv = (q >> 1) as usize;
+                    trail_pos[qv] = idx;
+                    probe_stamp[q as usize] = cur_stamp;
+                    let r = self.vardata[qv].reason;
+                    if r.is_binary() {
+                        let parent = r.payload() ^ 1;
+                        let pv = (parent >> 1) as usize;
+                        if self.vardata[pv].level == 1 {
+                            dom_parent[qv] = parent;
+                            dom_depth[qv] = dom_depth[pv] + 1;
+                        } else {
+                            dom_parent[qv] = pos_lit;
+                            dom_depth[qv] = 1;
+                        }
+                    } else if r.is_clause() {
+                        let cref = r.payload();
+                        let base = cref as usize;
+                        let len = self.arena[base] as usize;
+                        let start = base + CLAUSE_HDR_WORDS;
+                        let mut dom = u32::MAX;
+                        for k in 1..len {
+                            let fl = self.arena[start + k];
+                            let fv = (fl >> 1) as usize;
+                            if self.vardata[fv].level == 1 {
+                                let ant = fl ^ 1;
+                                dom = if dom == u32::MAX {
+                                    ant
+                                } else {
+                                    Self::probe_dom_lca(&dom_parent, &dom_depth, dom, ant)
+                                };
+                            }
+                        }
+                        if dom == u32::MAX {
+                            dom = pos_lit;
+                        }
+                        dom_parent[qv] = dom;
+                        dom_depth[qv] = dom_depth[(dom >> 1) as usize] + 1;
+
+                        if hbr_added + hbr_items.len() < max_hbr
+                            && len >= 3
+                            && !self.has_binary(dom ^ 1, q)
+                        {
+                            let hints = if PROOF {
+                                seed_buf.clear();
+                                seed_buf.extend_from_slice(&self.arena[start + 1..start + len]);
+                                let cid = self.clause_id(cref);
+                                self.build_probe_rup_chain(
+                                    dom,
+                                    &seed_buf,
+                                    cid,
+                                    &trail_pos,
+                                    &mut cone_mark,
+                                    &mut cone_stamp,
+                                    &mut lvl0_ids,
+                                    &mut cone_pos,
+                                    &mut hint_buf,
+                                );
+                                hint_buf.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            hbr_items.push((dom ^ 1, q, hints));
+                        }
+                    } else {
+                        // XOR or other non-clause reason: conservatively root at `pos_lit`.
+                        dom_parent[qv] = pos_lit;
+                        dom_depth[qv] = 1;
                     }
                 }
             }
             self.backtrack_no_phase(0);
 
-            if confl_pos {
+            if confl_pos.is_some() {
                 self.probe_units += 1;
                 if self.eval(neg_lit) == 0 {
+                    let pre = self.trail.len();
                     self.enqueue(neg_lit, Reason::DECISION);
-                    if self.propagate().is_some() {
+                    if PROOF {
+                        let uid = self.alloc_clause_id();
+                        if let Some(ref mut w) = self.lrat {
+                            w.add_clause(uid, &[neg_lit], &failed_hints);
+                        }
+                        self.unit_id[v as usize] = uid;
+                    }
+                    if let Some(cfl0) = self.propagate() {
+                        if PROOF {
+                            self.log_level0_props_and_conflict(pre, Some(&cfl0));
+                        }
                         self.ok = false;
                         return;
+                    }
+                    if PROOF && self.trail.len() > pre {
+                        self.log_level0_props_and_conflict(pre, None);
                     }
                 }
                 continue;
             }
-            for &(a, b) in &hbr_pairs {
+
+            for (a, b, hints) in hbr_items.drain(..) {
                 if hbr_added >= max_hbr {
                     break;
                 }
-                let before = self.bin_clause_count;
-                self.attach_binary_dedup(a, b);
-                if self.bin_clause_count > before {
-                    hbr_added += 1;
-                    self.probe_hbr += 1;
+                if self.eval(a) != 0 || self.eval(b) != 0 || self.has_binary(a, b) {
+                    continue;
                 }
+                if PROOF {
+                    let bid = self.alloc_clause_id();
+                    if let Some(ref mut w) = self.lrat {
+                        w.add_clause(bid, &[a, b], &hints);
+                    }
+                    self.attach_binary_dedup_proof(a, b, bid);
+                } else {
+                    self.attach_binary_dedup(a, b);
+                }
+                hbr_added += 1;
+                self.probe_hbr += 1;
             }
 
             if self.values[(v as usize) << 1] != 0 {
                 continue;
             }
 
-            // Probe `neg_lit` and intersect consequences for double-lookahead units.
+            // --- Probe 2: assume `neg_lit` and intersect consequences for backbone units ---
             let t1 = self.trail.len();
             self.trail_lim.push(t1);
             self.enqueue(neg_lit, Reason::DECISION);
-            let confl_neg = self.propagate().is_some();
+            let confl_neg = self.propagate();
 
             common_units.clear();
-            hbr_pairs.clear();
-            if !confl_neg {
-                for &q in &self.trail[(t1 + 1)..] {
+            common_neg_hints.clear();
+            hbr_items.clear();
+            failed_hints.clear();
+
+            if let Some(ref cfl) = confl_neg {
+                if PROOF {
+                    for idx in t1..self.trail.len() {
+                        trail_pos[(self.trail[idx] >> 1) as usize] = idx;
+                    }
+                    seed_buf.clear();
+                    let final_cid = match *cfl {
+                        Conflict::Binary(a, b) => {
+                            seed_buf.push(a);
+                            seed_buf.push(b);
+                            self.find_binary_id(a, b)
+                        }
+                        Conflict::Clause(cref) => {
+                            let base = cref as usize;
+                            let len = self.arena[base] as usize;
+                            let start = base + CLAUSE_HDR_WORDS;
+                            seed_buf.extend_from_slice(&self.arena[start..start + len]);
+                            self.clause_id(cref)
+                        }
+                        Conflict::Xor(_, _) => unreachable!("XOR disabled when PROOF == true"),
+                    };
+                    self.build_probe_rup_chain(
+                        neg_lit,
+                        &seed_buf,
+                        final_cid,
+                        &trail_pos,
+                        &mut cone_mark,
+                        &mut cone_stamp,
+                        &mut lvl0_ids,
+                        &mut cone_pos,
+                        &mut hint_buf,
+                    );
+                    failed_hints = hint_buf.clone();
+                }
+            } else {
+                dom_parent[v as usize] = neg_lit;
+                dom_depth[v as usize] = 0;
+                trail_pos[v as usize] = t1;
+                let t_end = self.trail.len();
+                for idx in (t1 + 1)..t_end {
+                    let q = self.trail[idx];
+                    let qv = (q >> 1) as usize;
+                    trail_pos[qv] = idx;
+                    let r = self.vardata[qv].reason;
+                    if r.is_binary() {
+                        let parent = r.payload() ^ 1;
+                        let pv = (parent >> 1) as usize;
+                        if self.vardata[pv].level == 1 {
+                            dom_parent[qv] = parent;
+                            dom_depth[qv] = dom_depth[pv] + 1;
+                        } else {
+                            dom_parent[qv] = neg_lit;
+                            dom_depth[qv] = 1;
+                        }
+                    } else if r.is_clause() {
+                        let cref = r.payload();
+                        let base = cref as usize;
+                        let len = self.arena[base] as usize;
+                        let start = base + CLAUSE_HDR_WORDS;
+                        let mut dom = u32::MAX;
+                        for k in 1..len {
+                            let fl = self.arena[start + k];
+                            let fv = (fl >> 1) as usize;
+                            if self.vardata[fv].level == 1 {
+                                let ant = fl ^ 1;
+                                dom = if dom == u32::MAX {
+                                    ant
+                                } else {
+                                    Self::probe_dom_lca(&dom_parent, &dom_depth, dom, ant)
+                                };
+                            }
+                        }
+                        if dom == u32::MAX {
+                            dom = neg_lit;
+                        }
+                        dom_parent[qv] = dom;
+                        dom_depth[qv] = dom_depth[(dom >> 1) as usize] + 1;
+
+                        if hbr_added + hbr_items.len() < max_hbr
+                            && len >= 3
+                            && !self.has_binary(dom ^ 1, q)
+                        {
+                            let hints = if PROOF {
+                                seed_buf.clear();
+                                seed_buf.extend_from_slice(&self.arena[start + 1..start + len]);
+                                let cid = self.clause_id(cref);
+                                self.build_probe_rup_chain(
+                                    dom,
+                                    &seed_buf,
+                                    cid,
+                                    &trail_pos,
+                                    &mut cone_mark,
+                                    &mut cone_stamp,
+                                    &mut lvl0_ids,
+                                    &mut cone_pos,
+                                    &mut hint_buf,
+                                );
+                                hint_buf.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            hbr_items.push((dom ^ 1, q, hints));
+                        }
+                    } else {
+                        dom_parent[qv] = neg_lit;
+                        dom_depth[qv] = 1;
+                    }
+
                     if probe_stamp[q as usize] == cur_stamp {
                         common_units.push(q);
-                    }
-                    if hbr_added < max_hbr {
-                        let r = self.vardata[(q >> 1) as usize].reason;
-                        if r.is_clause() {
-                            hbr_pairs.push((neg_lit ^ 1, q));
+                        if PROOF {
+                            let final_cid = if r.is_binary() {
+                                seed_buf.clear();
+                                seed_buf.push(r.payload());
+                                self.find_binary_id(r.payload(), q)
+                            } else {
+                                let cref = r.payload();
+                                let base = cref as usize;
+                                let len = self.arena[base] as usize;
+                                let start = base + CLAUSE_HDR_WORDS;
+                                seed_buf.clear();
+                                seed_buf.extend_from_slice(&self.arena[start + 1..start + len]);
+                                self.clause_id(cref)
+                            };
+                            self.build_probe_rup_chain(
+                                neg_lit,
+                                &seed_buf,
+                                final_cid,
+                                &trail_pos,
+                                &mut cone_mark,
+                                &mut cone_stamp,
+                                &mut lvl0_ids,
+                                &mut cone_pos,
+                                &mut hint_buf,
+                            );
+                            common_neg_hints.push((q, hint_buf.clone()));
                         }
                     }
                 }
             }
             self.backtrack_no_phase(0);
 
-            if confl_neg {
+            if confl_neg.is_some() {
                 self.probe_units += 1;
                 if self.eval(pos_lit) == 0 {
+                    let pre = self.trail.len();
                     self.enqueue(pos_lit, Reason::DECISION);
-                    if self.propagate().is_some() {
+                    if PROOF {
+                        let uid = self.alloc_clause_id();
+                        if let Some(ref mut w) = self.lrat {
+                            w.add_clause(uid, &[pos_lit], &failed_hints);
+                        }
+                        self.unit_id[v as usize] = uid;
+                    }
+                    if let Some(cfl0) = self.propagate() {
+                        if PROOF {
+                            self.log_level0_props_and_conflict(pre, Some(&cfl0));
+                        }
                         self.ok = false;
                         return;
+                    }
+                    if PROOF && self.trail.len() > pre {
+                        self.log_level0_props_and_conflict(pre, None);
                     }
                 }
                 continue;
             }
 
-            for &(a, b) in &hbr_pairs {
+            for (a, b, hints) in hbr_items.drain(..) {
                 if hbr_added >= max_hbr {
                     break;
                 }
-                let before = self.bin_clause_count;
-                self.attach_binary_dedup(a, b);
-                if self.bin_clause_count > before {
-                    hbr_added += 1;
-                    self.probe_hbr += 1;
+                if self.eval(a) != 0 || self.eval(b) != 0 || self.has_binary(a, b) {
+                    continue;
                 }
+                if PROOF {
+                    let bid = self.alloc_clause_id();
+                    if let Some(ref mut w) = self.lrat {
+                        w.add_clause(bid, &[a, b], &hints);
+                    }
+                    self.attach_binary_dedup_proof(a, b, bid);
+                } else {
+                    self.attach_binary_dedup(a, b);
+                }
+                hbr_added += 1;
+                self.probe_hbr += 1;
             }
 
-            for &u in &common_units {
-                match self.eval(u) {
-                    -1 => {
-                        self.ok = false;
-                        return;
-                    }
-                    0 => {
-                        self.probe_units += 1;
-                        self.enqueue(u, Reason::DECISION);
-                        if self.propagate().is_some() {
-                            self.ok = false;
-                            return;
+            if !common_units.is_empty() {
+                if PROOF {
+                    // Re-probe `pos_lit` once (only when a double-lookahead unit actually exists)
+                    // to certify `(~pos_lit v u)` and combine with `hints_neg` to derive unit `u`.
+                    let mut pos_proofs: Vec<(u32, Vec<u64>)> = Vec::with_capacity(common_units.len());
+                    let tp = self.trail.len();
+                    self.trail_lim.push(tp);
+                    self.enqueue(pos_lit, Reason::DECISION);
+                    let re_cfl = self.propagate();
+                    if re_cfl.is_none() {
+                        for idx in tp..self.trail.len() {
+                            trail_pos[(self.trail[idx] >> 1) as usize] = idx;
+                        }
+                        for &u in &common_units {
+                            if self.eval(u) == 1 {
+                                let uv = (u >> 1) as usize;
+                                let r = self.vardata[uv].reason;
+                                let final_cid = if r.is_binary() {
+                                    seed_buf.clear();
+                                    seed_buf.push(r.payload());
+                                    self.find_binary_id(r.payload(), u)
+                                } else if r.is_clause() {
+                                    let cref = r.payload();
+                                    let base = cref as usize;
+                                    let len = self.arena[base] as usize;
+                                    let start = base + CLAUSE_HDR_WORDS;
+                                    seed_buf.clear();
+                                    seed_buf.extend_from_slice(&self.arena[start + 1..start + len]);
+                                    self.clause_id(cref)
+                                } else {
+                                    continue;
+                                };
+                                self.build_probe_rup_chain(
+                                    pos_lit,
+                                    &seed_buf,
+                                    final_cid,
+                                    &trail_pos,
+                                    &mut cone_mark,
+                                    &mut cone_stamp,
+                                    &mut lvl0_ids,
+                                    &mut cone_pos,
+                                    &mut hint_buf,
+                                );
+                                pos_proofs.push((u, hint_buf.clone()));
+                            }
                         }
                     }
-                    _ => {}
+                    self.backtrack_no_phase(0);
+
+                    for (u, neg_hints) in common_neg_hints.drain(..) {
+                        match self.eval(u) {
+                            -1 => {
+                                // Emit contradiction proof if needed using pos_proofs.
+                                if let Some((_, pos_h)) = pos_proofs.iter().find(|&&(q, _)| q == u)
+                                {
+                                    let id_pu = if !self.has_binary(neg_lit, u) {
+                                        let bid = self.alloc_clause_id();
+                                        if let Some(ref mut w) = self.lrat {
+                                            w.add_clause(bid, &[neg_lit, u], pos_h);
+                                        }
+                                        self.attach_binary_dedup_proof(neg_lit, u, bid);
+                                        bid
+                                    } else {
+                                        self.find_binary_id(neg_lit, u)
+                                    };
+                                    let u_id = self.unit_id[(u >> 1) as usize];
+                                    let mut uh = Vec::with_capacity(neg_hints.len() + 2);
+                                    uh.push(u_id);
+                                    uh.push(id_pu);
+                                    uh.extend_from_slice(&neg_hints);
+                                    let eid = self.alloc_clause_id();
+                                    if let Some(ref mut w) = self.lrat {
+                                        w.add_clause(eid, &[], &uh);
+                                    }
+                                    self.lrat_empty_emitted = true;
+                                }
+                                self.ok = false;
+                                return;
+                            }
+                            0 => {
+                                let Some((_, pos_h)) = pos_proofs.iter().find(|&&(q, _)| q == u)
+                                else {
+                                    continue;
+                                };
+                                let id_pu = if !self.has_binary(neg_lit, u) {
+                                    let bid = self.alloc_clause_id();
+                                    if let Some(ref mut w) = self.lrat {
+                                        w.add_clause(bid, &[neg_lit, u], pos_h);
+                                    }
+                                    self.attach_binary_dedup_proof(neg_lit, u, bid);
+                                    bid
+                                } else {
+                                    self.find_binary_id(neg_lit, u)
+                                };
+                                let mut uh = Vec::with_capacity(neg_hints.len() + 1);
+                                uh.push(id_pu);
+                                uh.extend_from_slice(&neg_hints);
+                                let uid = self.alloc_clause_id();
+                                if let Some(ref mut w) = self.lrat {
+                                    w.add_clause(uid, &[u], &uh);
+                                }
+                                let pre = self.trail.len();
+                                self.probe_units += 1;
+                                self.enqueue(u, Reason::DECISION);
+                                self.unit_id[(u >> 1) as usize] = uid;
+                                if let Some(cfl0) = self.propagate() {
+                                    self.log_level0_props_and_conflict(pre, Some(&cfl0));
+                                    self.ok = false;
+                                    return;
+                                }
+                                if self.trail.len() > pre {
+                                    self.log_level0_props_and_conflict(pre, None);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    for &u in &common_units {
+                        match self.eval(u) {
+                            -1 => {
+                                self.ok = false;
+                                return;
+                            }
+                            0 => {
+                                self.probe_units += 1;
+                                self.enqueue(u, Reason::DECISION);
+                                if self.propagate().is_some() {
+                                    self.ok = false;
+                                    return;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
         }

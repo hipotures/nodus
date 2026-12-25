@@ -674,3 +674,107 @@ fn test_lrat_certified_congruence_and_factor() {
     cl4.push(vec![Lit::neg(5), Lit::pos(z)]);
     check_proof_case("factor_4x5_search_rat", 15, &cl4, false, true);
 }
+
+#[test]
+fn test_lrat_probe_failed_literals_and_dominator_hbr() {
+    let run_case = |label: &str, n_vars: usize, clauses: &[Vec<Lit>], expect_unit: bool, expect_hbr: bool| {
+        let buf = SharedBuf::default();
+        let writer = LratWriter::new(Box::new(buf.clone()));
+        let mut s = Solver::new(
+            n_vars,
+            SolverConfig {
+                enable_congruence: false,
+                enable_factor: false,
+                ..Default::default()
+            },
+        );
+        s.attach_lrat(writer);
+        for cl in clauses {
+            s.add_clause(cl);
+        }
+        let st = s.solve(SolveBudget::default());
+        assert_eq!(st, SolveStatus::Unsat, "{label}: expected UNSAT");
+        s.flush_lrat().unwrap();
+        let stats = s.stats();
+        if expect_unit {
+            assert!(
+                stats.probe_units > 0,
+                "{label}: expected probe_units > 0, got {}",
+                stats.probe_units
+            );
+        }
+        if expect_hbr {
+            assert!(
+                stats.probe_hbr > 0,
+                "{label}: expected probe_hbr > 0, got {}",
+                stats.probe_hbr
+            );
+        }
+        let proof_text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        verify_lrat_strict(n_vars, clauses, &proof_text)
+            .unwrap_or_else(|e| panic!("{label}: strict LRAT failed: {e}"));
+        let lrat_check = PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/home/user".into()))
+            .join("bin/lrat-check");
+        if lrat_check.exists() {
+            let tmp_dir = env::temp_dir().join(format!("nodus_lrat_probe_{label}"));
+            let _ = fs::create_dir_all(&tmp_dir);
+            let cnf_path = tmp_dir.join("case.cnf");
+            let lrat_path = tmp_dir.join("case.lrat");
+            let mut dimacs = format!("p cnf {n_vars} {}\n", clauses.len());
+            for cl in clauses {
+                for &l in cl {
+                    dimacs.push_str(&format!("{} ", l.to_dimacs()));
+                }
+                dimacs.push_str("0\n");
+            }
+            fs::write(&cnf_path, dimacs).unwrap();
+            fs::write(&lrat_path, &proof_text).unwrap();
+            let out = Command::new(&lrat_check)
+                .arg(&cnf_path)
+                .arg(&lrat_path)
+                .output()
+                .expect("failed to execute lrat-check");
+            let _ = fs::remove_dir_all(&tmp_dir);
+            assert!(
+                out.status.success(),
+                "{label}: lrat-check failed: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    };
+
+    // 1. Failed-literal probing: p -> a, p -> b, (!a | !b) => !p; similarly !p -> c, !p -> d, (!c | !d) => p.
+    //    Together probing derives UNSAT with verified LRAT RUP unit chains.
+    let (p, a, b, c, d) = (0u32, 1u32, 2u32, 3u32, 4u32);
+    let cl_failed = vec![
+        vec![Lit::neg(p), Lit::pos(a)],
+        vec![Lit::neg(p), Lit::pos(b)],
+        vec![Lit::neg(a), Lit::neg(b)],
+        vec![Lit::pos(p), Lit::pos(c)],
+        vec![Lit::pos(p), Lit::pos(d)],
+        vec![Lit::neg(c), Lit::neg(d)],
+    ];
+    run_case("probe_failed_unit", 5, &cl_failed, true, false);
+
+    // 2. Dominator HBR on non-conflicting probe `r`:
+    //    r -> dom -> {x, y}, ternary (!x | !y | q) learns HBR (!dom | q) without conflict.
+    //    Make the formula UNSAT using an independent contradiction on `q` and a 3-SAT core on (a, b, c)
+    //    gated by `!q`, so `q` is forced false only during search (after HBR fires cleanly!).
+    let (r, dom, x, y, q, a, b) = (0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32);
+    let cl_hbr = vec![
+        vec![Lit::neg(r), Lit::pos(dom)],
+        vec![Lit::neg(dom), Lit::pos(x)],
+        vec![Lit::neg(dom), Lit::pos(y)],
+        vec![Lit::neg(x), Lit::neg(y), Lit::pos(q)],
+        // Make !r also non-conflicting yet imply q via ternary clause -> double-lookahead backbone unit q!
+        vec![Lit::pos(r), Lit::pos(a)],
+        vec![Lit::pos(r), Lit::pos(b)],
+        vec![Lit::neg(a), Lit::neg(b), Lit::pos(q)],
+        // Under q=true, a 2-var XOR on (7, 8) is unsatisfiable (no binary contradiction during BCP).
+        vec![Lit::neg(q), Lit::pos(7), Lit::pos(8)],
+        vec![Lit::neg(q), Lit::neg(7), Lit::pos(8)],
+        vec![Lit::neg(q), Lit::pos(7), Lit::neg(8)],
+        vec![Lit::neg(q), Lit::neg(7), Lit::neg(8)],
+    ];
+    run_case("probe_dominator_hbr", 9, &cl_hbr, true, true);
+}

@@ -441,3 +441,162 @@ fn portfolio_4t_8t_16t_matches_1t_on_mixed_circuits() {
         }
     }
 }
+
+#[test]
+fn fuzz_high_binary_mux_implications_probe_hbr_vs_kissat() {
+    use nodus::LratWriter;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct MemBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for MemBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/user".into());
+    let kissat = Path::new(&home).join("bin/kissat");
+    let lrat_check = Path::new(&home).join("bin/lrat-check");
+
+    let mut state = 0xB1A6_9B0B_E55E_0001u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let mut sat_cnt = 0usize;
+    let mut unsat_cnt = 0usize;
+    for trial in 0..60usize {
+        let n_vars = 22 + (next_u64() as usize) % 18;
+        let sat_planted = (trial & 1) == 0;
+        let planted: Vec<bool> = (0..n_vars).map(|_| (next_u64() & 1) != 0).collect();
+        let mut clauses: Vec<Vec<Lit>> = Vec::new();
+        // ~65% binary clauses (mux/implication chains & diamonds matching recta h4+ density).
+        let n_bin = if sat_planted {
+            n_vars * 2 + (next_u64() as usize) % n_vars
+        } else {
+            n_vars * 2 + (next_u64() as usize) % (n_vars * 2)
+        };
+        for _ in 0..n_bin {
+            let v0 = (next_u64() as u32) % (n_vars as u32);
+            let mut v1 = (next_u64() as u32) % (n_vars as u32);
+            while v1 == v0 {
+                v1 = (next_u64() as u32) % (n_vars as u32);
+            }
+            let mut cl = vec![
+                Lit::from_var(v0, (next_u64() & 1) != 0),
+                Lit::from_var(v1, (next_u64() & 1) != 0),
+            ];
+            if sat_planted && !cl.iter().any(|l| planted[l.var_idx()] ^ l.is_neg()) {
+                cl[0] = Lit::from_var(v0, !planted[v0 as usize]);
+            }
+            clauses.push(cl);
+        }
+        // ~35% ternary clauses (XOR-like and HBR-triggering constraints).
+        let n_tri = n_bin / 2;
+        for _ in 0..n_tri {
+            let mut lits = Vec::with_capacity(3);
+            while lits.len() < 3 {
+                let v = (next_u64() as u32) % (n_vars as u32);
+                if !lits.iter().any(|x: &Lit| x.var_idx() == v as usize) {
+                    lits.push(Lit::from_var(v, (next_u64() & 1) != 0));
+                }
+            }
+            if sat_planted && !lits.iter().any(|l| planted[l.var_idx()] ^ l.is_neg()) {
+                let v0 = lits[0].var_idx();
+                lits[0] = Lit::from_var(v0 as u32, !planted[v0]);
+            }
+            clauses.push(lits);
+        }
+
+        let st_1t = solve_and_verify_1t(
+            n_vars,
+            &clauses,
+            SolverConfig {
+                gear2_conflict_threshold: 0,
+                seed: 7000 + trial as u64,
+                ..Default::default()
+            },
+            5000,
+        );
+        let st_pf = solve_and_verify_pf(n_vars, &clauses, 4, false, 5000);
+        assert_eq!(st_1t, st_pf, "trial {trial}: 1T != 4T portfolio");
+
+        if kissat.exists() {
+            let mut dimacs = format!("p cnf {n_vars} {}\n", clauses.len());
+            for cl in &clauses {
+                for &l in cl {
+                    dimacs.push_str(&format!("{} ", l.to_dimacs()));
+                }
+                dimacs.push_str("0\n");
+            }
+            let mut child = Command::new(&kissat)
+                .arg("-q")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(dimacs.as_bytes()).unwrap();
+            let kcode = child.wait().unwrap().code();
+            let k_st = match kcode {
+                Some(10) => SolveStatus::Sat,
+                Some(20) => SolveStatus::Unsat,
+                _ => SolveStatus::Interrupted,
+            };
+            if k_st != SolveStatus::Interrupted {
+                assert_eq!(st_1t, k_st, "trial {trial}: nodus != kissat");
+            }
+        }
+
+        if st_1t == SolveStatus::Sat {
+            sat_cnt += 1;
+        } else if st_1t == SolveStatus::Unsat {
+            unsat_cnt += 1;
+            if lrat_check.exists() {
+                let buf = MemBuf::default();
+                let mut sp = Solver::new(n_vars, SolverConfig::default());
+                sp.attach_lrat(LratWriter::new(Box::new(buf.clone())));
+                for cl in &clauses {
+                    sp.add_clause(cl);
+                }
+                assert_eq!(sp.solve(SolveBudget::default()), SolveStatus::Unsat);
+                sp.flush_lrat().unwrap();
+                let tmp = std::env::temp_dir().join(format!("nodus_reg_hbr_{trial}"));
+                let _ = std::fs::create_dir_all(&tmp);
+                let cnf_p = tmp.join("t.cnf");
+                let lrat_p = tmp.join("t.lrat");
+                let mut dimacs = format!("p cnf {n_vars} {}\n", clauses.len());
+                for cl in &clauses {
+                    for &l in cl {
+                        dimacs.push_str(&format!("{} ", l.to_dimacs()));
+                    }
+                    dimacs.push_str("0\n");
+                }
+                std::fs::write(&cnf_p, dimacs).unwrap();
+                std::fs::write(&lrat_p, buf.0.lock().unwrap().as_slice()).unwrap();
+                let out = Command::new(&lrat_check)
+                    .arg(&cnf_p)
+                    .arg(&lrat_p)
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_dir_all(&tmp);
+                assert!(
+                    out.status.success(),
+                    "trial {trial}: lrat-check failed: {}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+        }
+    }
+    assert!(sat_cnt > 0 && unsat_cnt > 0, "sat={sat_cnt}, unsat={unsat_cnt}");
+}

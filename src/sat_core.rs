@@ -1539,6 +1539,11 @@ impl Solver {
     }
 
     #[inline]
+    pub(crate) fn has_binary(&self, a: u32, b: u32) -> bool {
+        self.bin_watches[(a ^ 1) as usize].contains(&b)
+    }
+
+    #[inline]
     pub(crate) fn find_binary_id(&self, a: u32, b: u32) -> ClauseId {
         let wa = &self.bin_watches[(a ^ 1) as usize];
         if let Some(pos) = wa.iter().position(|&x| x == b) {
@@ -1761,8 +1766,9 @@ impl Solver {
         if PROOF && self.trail.len() > pre_len {
             self.log_level0_props_and_conflict(pre_len, None);
         }
-        // In LRAT proof mode, run certified level-0 congruence closure (RUP) and
-        // biclique factoring (RAT with fresh extension vars) once before search.
+        // In LRAT proof mode, run certified level-0 congruence closure (RUP),
+        // biclique factoring (RAT), and failed-literal probing + dominator HBR (RUP)
+        // once before search.
         if PROOF && !self.proof_inproc_done && self.conflicts == 0 {
             self.proof_inproc_done = true;
             if self.cfg.enable_congruence {
@@ -1776,6 +1782,10 @@ impl Solver {
                 if !self.ok {
                     return SolveStatus::Unsat;
                 }
+            }
+            self.run_probe_hbr_impl::<true>();
+            if !self.ok {
+                return SolveStatus::Unsat;
             }
         }
         // If explicit `add_xor` constraints were supplied, initialize AVX-512 Gauss-Jordan
