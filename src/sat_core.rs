@@ -15,7 +15,7 @@
 
 use crate::sat_inproc::ReconEntry;
 use crate::sat_parallel::{
-    ClauseHub, EPOCH_IMPORT_LIMIT, EPOCH_LITERAL_BUDGET, ExportBuffer, SharedClause,
+    ClauseHub, EPOCH_IMPORT_LIMIT, ExportBuffer, SharedClause,
 };
 use crate::sat_proof::{ClauseId, LratWriter};
 use crate::sat_telemetry::VisualisPublisher;
@@ -1763,10 +1763,17 @@ impl Solver {
                 self.slow_lbd += a_slow * (lbd as f64 - self.slow_lbd);
 
                 // Stage short learnt clauses locally (zero mutex during conflict analysis).
-                if !PROOF && self.clause_hub.is_some() {
-                    if self.learnt.len() <= 2 || (lbd <= 3 && self.learnt.len() <= 8) {
-                        self.export_buf
-                            .stage(&self.learnt, lbd, &mut self.local_export_seen);
+                if !PROOF {
+                    if let Some(ref hub) = self.clause_hub {
+                        let max_lbd = hub.max_export_lbd;
+                        if self.learnt.len() <= 2 || (lbd <= max_lbd && self.learnt.len() <= 6) {
+                            self.export_buf.stage(
+                                &self.learnt,
+                                lbd,
+                                max_lbd,
+                                &mut self.local_export_seen,
+                            );
+                        }
                     }
                 }
 
@@ -1904,9 +1911,13 @@ impl Solver {
                                 && (self.conflicts.saturating_sub(self.last_export_confs) >= 2000
                                     || self.last_export_time.elapsed().as_millis() >= 100));
                         if export_due {
+                            let budget_lits = self
+                                .clause_hub
+                                .as_ref()
+                                .map_or(600, |h| h.epoch_literal_budget);
                             let has_unit = self.export_buf.drain_budgeted(
                                 self.worker_id,
-                                EPOCH_LITERAL_BUDGET,
+                                budget_lits,
                                 &mut self.export_batch_scratch,
                             );
                             if let Some(ref hub) = self.clause_hub {

@@ -1566,6 +1566,8 @@ impl Solver {
         }
 
         // Candidate variables: low occurrence count, non-frozen, not in XOR matrix, unassigned, not eliminated.
+        // Kissat-style asymmetric bound: allow up to (min <= 10, max <= 20, sum <= 28) so
+        // 1-to-N / 2-to-N AND/MUX gates are captured instead of skipped at `occ > 10`.
         let mut cands: Vec<(usize, usize)> = Vec::new();
         for v in 0..self.n_vars {
             if self.eliminated[v]
@@ -1580,13 +1582,23 @@ impl Solver {
             if p == 0 && n == 0 {
                 continue;
             }
-            if p <= 10 && n <= 10 {
+            let mn = p.min(n);
+            let mx = p.max(n);
+            if mn <= 10 && mx <= 20 && (p + n) <= 28 {
                 cands.push((p * n, v));
             }
         }
         cands.sort_unstable();
 
-        let max_elim = 128usize;
+        // Scale per-round elimination cap with conflict depth (keep round 0 light for short CNFs,
+        // ramp up to 512 on hard searches to match Kissat's ~70% variable elimination rate).
+        let max_elim = if self.conflicts >= 12_000 {
+            512usize
+        } else if self.conflicts >= 6_000 {
+            256usize
+        } else {
+            128usize
+        };
         let mut eliminated_now = 0usize;
         let mut elim_set = vec![false; self.n_vars];
         let mut new_resolvents_all: Vec<Vec<u32>> = Vec::new();
@@ -1613,7 +1625,9 @@ impl Solver {
             if n_orig == 0 {
                 continue;
             }
-            if pos.len() > 10 || neg.len() > 10 {
+            let mn = pos.len().min(neg.len());
+            let mx = pos.len().max(neg.len());
+            if mn > 10 || mx > 20 || n_orig > 28 {
                 continue;
             }
             let orig_lits: usize = pos.iter().map(|&c| bve_clauses[c].lits.len()).sum::<usize>()
@@ -1663,6 +1677,7 @@ impl Solver {
 
             if let Some((ref g_pos, ref g_neg)) = gate {
                 // Resolve G+ against R- and G- against R+.
+                let max_res_lits = orig_lits + 12;
                 for &pcid in pos {
                     let p_in_g = g_pos.contains(&pcid);
                     for &ncid in neg {
@@ -1678,9 +1693,9 @@ impl Solver {
                             &mut resolvent_buf,
                         ) {
                             res_lits += resolvent_buf.len();
-                            if resolvent_buf.len() > 12
-                                || resolvents.len() >= n_orig
-                                || res_lits > orig_lits + 4
+                            if resolvent_buf.len() > 14
+                                || resolvents.len() > n_orig
+                                || res_lits > max_res_lits
                             {
                                 too_big = true;
                                 break;
@@ -1693,7 +1708,8 @@ impl Solver {
                     }
                 }
             } else {
-                // Full pairwise resolution pos x neg.
+                // Full pairwise resolution pos x neg (allow zero-clause-growth `<= n_orig`).
+                let max_res_lits = orig_lits + 8;
                 for &pcid in pos {
                     for &ncid in neg {
                         if resolve_pair(
@@ -1704,9 +1720,9 @@ impl Solver {
                             &mut resolvent_buf,
                         ) {
                             res_lits += resolvent_buf.len();
-                            if resolvent_buf.len() > 12
-                                || resolvents.len() >= n_orig
-                                || res_lits > orig_lits + 4
+                            if resolvent_buf.len() > 14
+                                || resolvents.len() > n_orig
+                                || res_lits > max_res_lits
                             {
                                 too_big = true;
                                 break;

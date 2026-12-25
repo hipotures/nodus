@@ -111,13 +111,14 @@ impl ExportBuffer {
         &mut self,
         lits: &[u32],
         lbd: u16,
+        max_lbd: u16,
         local_seen: &mut HashSet<u64>,
     ) {
         let len = lits.len();
         if len == 0 || len > 6 {
             return;
         }
-        if len > 2 && lbd > 3 {
+        if len > 2 && lbd > max_lbd {
             return;
         }
         let h = ClauseHub::hash_lits(lits);
@@ -218,6 +219,8 @@ impl ExportBuffer {
 /// Low-contention batched clause sharing hub and cancellation coordinator.
 pub(crate) struct ClauseHub {
     pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) epoch_literal_budget: usize,
+    pub(crate) max_export_lbd: u16,
     pub(crate) total_seq: AtomicU64,
     pub(crate) unit_seq: AtomicU64,
     pub(crate) live_conflicts: AtomicU64,
@@ -231,9 +234,20 @@ pub(crate) struct ClauseHub {
 }
 
 impl ClauseHub {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(n_threads: usize) -> Self {
+        let nt = n_threads.max(1);
+        // Scale per-worker export budget inversely with thread count above 8T and tighten
+        // to LBD <= 2 so 16T workers don't drown each other's watch lists.
+        let epoch_literal_budget = if nt <= 8 {
+            EPOCH_LITERAL_BUDGET
+        } else {
+            (4800 / nt).clamp(200, 350)
+        };
+        let max_export_lbd = if nt <= 8 { 3 } else { 2 };
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
+            epoch_literal_budget,
+            max_export_lbd,
             total_seq: AtomicU64::new(0),
             unit_seq: AtomicU64::new(0),
             live_conflicts: AtomicU64::new(0),
@@ -416,88 +430,103 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.gear2_conflict_threshold = 1000;
             cfg.inproc_scale = 0.85;
         }
-        // ---- Workers 8..15 (CCD1): exotic / exploratory profiles ----
+        // ---- Workers 8..15 (CCD1): strong, balanced Kissat-like profiles (all BVE + inproc + shrink + chrono) ----
         8 => {
-            // Pure Stable, ultra-fast Luby (32), decay 0.96, seeded phase, aggressive chrono.
-            cfg.initial_stable = true;
-            cfg.stable_only = true;
-            cfg.initial_phase = 0;
-            cfg.luby_base = 32;
-            cfg.vsids_decay_stable = 0.96;
-            cfg.chrono_threshold = 25;
-            cfg.enable_reason_bump = true;
-            cfg.rephase_offset = 1;
-        }
-        9 => {
-            // Pure Focused, ultra-fast Glucose (20/0.88), positive phase, BVE off.
-            cfg.initial_stable = false;
-            cfg.focused_only = true;
-            cfg.initial_phase = 1;
-            cfg.restart_min_confs = 20;
-            cfg.restart_lbd_factor = 0.88;
-            cfg.enable_bve = false;
-            cfg.inproc_scale = 1.3;
-        }
-        10 => {
-            // Slow mode switching (2500), patient Glucose (100/0.74), non-chrono.
-            cfg.initial_stable = false;
-            cfg.initial_phase = -1;
-            cfg.mode_span_init = 2500;
-            cfg.restart_min_confs = 100;
-            cfg.restart_lbd_factor = 0.74;
-            cfg.vsids_decay_stable = 0.992;
-            cfg.chrono_threshold = u32::MAX;
-            cfg.gear2_conflict_threshold = 1800;
-        }
-        11 => {
-            // Stable-first, Luby 100, decay 0.975, aggressive inproc (0.7x), rephase 2.
-            cfg.initial_stable = true;
-            cfg.initial_phase = -1;
-            cfg.luby_base = 100;
-            cfg.vsids_decay_stable = 0.975;
-            cfg.rephase_offset = 2;
-            cfg.inproc_scale = 0.7;
-            cfg.gear2_conflict_threshold = 900;
-        }
-        12 => {
-            // Focused-first, seeded phase, very patient Glucose (120/0.72), pure BCP (no inproc).
+            // Focused-first, faster Glucose (30/0.85), Luby 48, decay 0.955, seeded phase.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
-            cfg.restart_min_confs = 120;
-            cfg.restart_lbd_factor = 0.72;
-            cfg.enable_inproc = false;
-        }
-        13 => {
-            // Pure Stable, very slow Luby (300), decay 0.995, positive phase, BVE off.
-            cfg.initial_stable = true;
-            cfg.stable_only = true;
-            cfg.initial_phase = 1;
-            cfg.luby_base = 300;
-            cfg.vsids_decay_stable = 0.995;
-            cfg.enable_bve = false;
-            cfg.gear2_conflict_threshold = 2500;
-        }
-        14 => {
-            // Fast mode switching (500), fast Glucose (30/0.85), Luby 48, decay 0.95, XOR off.
-            cfg.initial_stable = false;
-            cfg.initial_phase = -1;
-            cfg.mode_span_init = 500;
             cfg.restart_min_confs = 30;
             cfg.restart_lbd_factor = 0.85;
             cfg.luby_base = 48;
-            cfg.vsids_decay_stable = 0.95;
-            cfg.vsids_decay_focused = 0.93;
-            cfg.enable_xor = false;
+            cfg.vsids_decay_stable = 0.955;
+            cfg.vsids_decay_focused = 0.935;
+            cfg.rephase_offset = 2;
+            cfg.mode_span_init = 700;
+            cfg.inproc_scale = 0.9;
+        }
+        9 => {
+            // Stable-first, positive phase, Luby 90, decay 0.988, patient Glucose (65/0.77).
+            cfg.initial_stable = true;
+            cfg.initial_phase = 1;
+            cfg.restart_min_confs = 65;
+            cfg.restart_lbd_factor = 0.77;
+            cfg.luby_base = 90;
+            cfg.vsids_decay_stable = 0.988;
+            cfg.rephase_offset = 1;
+            cfg.gear2_conflict_threshold = 1400;
+            cfg.inproc_scale = 1.1;
+        }
+        10 => {
+            // Focused-first, negative phase, slow mode switching (1800), decay 0.982, Glucose 85/0.75.
+            cfg.initial_stable = false;
+            cfg.initial_phase = -1;
+            cfg.mode_span_init = 1800;
+            cfg.restart_min_confs = 85;
+            cfg.restart_lbd_factor = 0.75;
+            cfg.luby_base = 120;
+            cfg.vsids_decay_stable = 0.982;
+            cfg.gear2_conflict_threshold = 1700;
+            cfg.inproc_scale = 1.05;
+        }
+        11 => {
+            // Stable-first, negative phase, Luby 72, decay 0.968, tight inproc (0.85x), rephase 2.
+            cfg.initial_stable = true;
+            cfg.initial_phase = -1;
+            cfg.luby_base = 72;
+            cfg.restart_min_confs = 45;
+            cfg.restart_lbd_factor = 0.81;
+            cfg.vsids_decay_stable = 0.968;
+            cfg.vsids_decay_focused = 0.945;
+            cfg.rephase_offset = 2;
+            cfg.inproc_scale = 0.85;
+            cfg.gear2_conflict_threshold = 1100;
+        }
+        12 => {
+            // Focused-first, seeded phase, Luby 110, decay 0.978, Glucose 55/0.79, slightly lighter inproc.
+            cfg.initial_stable = false;
+            cfg.initial_phase = 0;
+            cfg.restart_min_confs = 55;
+            cfg.restart_lbd_factor = 0.79;
+            cfg.luby_base = 110;
+            cfg.vsids_decay_stable = 0.978;
             cfg.rephase_offset = 3;
+            cfg.inproc_scale = 1.25;
+            cfg.gear2_conflict_threshold = 1900;
+        }
+        13 => {
+            // Stable-first, positive phase, Luby 140, decay 0.99, Glucose 70/0.76, rephase 0.
+            cfg.initial_stable = true;
+            cfg.initial_phase = 1;
+            cfg.restart_min_confs = 70;
+            cfg.restart_lbd_factor = 0.76;
+            cfg.luby_base = 140;
+            cfg.vsids_decay_stable = 0.99;
+            cfg.mode_span_init = 1500;
+            cfg.inproc_scale = 1.15;
+            cfg.gear2_conflict_threshold = 1600;
+        }
+        14 => {
+            // Fast mode switching (650), negative phase, Glucose 38/0.83, Luby 56, decay 0.945.
+            cfg.initial_stable = false;
+            cfg.initial_phase = -1;
+            cfg.mode_span_init = 650;
+            cfg.restart_min_confs = 38;
+            cfg.restart_lbd_factor = 0.83;
+            cfg.luby_base = 56;
+            cfg.vsids_decay_stable = 0.945;
+            cfg.vsids_decay_focused = 0.93;
+            cfg.rephase_offset = 3;
+            cfg.inproc_scale = 0.95;
+            cfg.gear2_conflict_threshold = 1300;
         }
         _ => {
-            // Stable-first, seeded phase, Luby 80, decay 0.98, late Gear 2 (3500), light inproc.
+            // Stable-first, seeded phase, Luby 96, decay 0.972, Glucose 50/0.80, inproc 1.35x.
             cfg.initial_stable = true;
             cfg.initial_phase = 0;
-            cfg.luby_base = 80;
-            cfg.vsids_decay_stable = 0.98;
-            cfg.gear2_conflict_threshold = 3500;
-            cfg.inproc_scale = 1.5;
+            cfg.luby_base = 96;
+            cfg.vsids_decay_stable = 0.972;
+            cfg.gear2_conflict_threshold = 2100;
+            cfg.inproc_scale = 1.35;
             cfg.rephase_offset = 1;
         }
     }
@@ -757,7 +786,7 @@ impl PortfolioSolver {
         }
 
         let cpus = discover_cpus(self.cfg.pin);
-        let hub = Arc::new(ClauseHub::new());
+        let hub = Arc::new(ClauseHub::new(n_threads));
         let clauses = Arc::new(self.clauses.clone());
         let xors = Arc::new(self.xors.clone());
         let n_vars = self.n_vars;
