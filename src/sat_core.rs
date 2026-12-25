@@ -133,6 +133,7 @@ pub struct SolveBudget {
 pub struct SolverConfig {
     pub enable_inproc: bool,
     pub enable_bve: bool,
+    pub enable_factor: bool,
     pub enable_xor: bool,
     pub gear2_conflict_threshold: u64,
     pub seed: u64,
@@ -162,6 +163,7 @@ impl Default for SolverConfig {
         Self {
             enable_inproc: true,
             enable_bve: true,
+            enable_factor: true,
             enable_xor: true,
             gear2_conflict_threshold: 1500,
             seed: 0x9E37_79B9_7F4A_7C15,
@@ -213,6 +215,7 @@ pub struct SolverStats {
     pub subsumed: u64,
     pub ssr_strengthened: u64,
     pub bve_eliminated: u64,
+    pub factored_vars: u64,
     pub xor_extracted_eqs: u64,
     pub xor_components: u64,
     pub xor_props: u64,
@@ -700,6 +703,12 @@ impl VarHeap {
 pub struct Solver {
     pub(crate) cfg: SolverConfig,
     pub(crate) n_vars: usize,
+    pub(crate) orig_n_vars: usize,
+    /// External -> internal variable map. Empty until factoring allocates its first fresh
+    /// internal extension variable (identity fast-path, zero boundary overhead otherwise).
+    pub(crate) ext_to_int: Vec<u32>,
+    pub(crate) is_ext_var: Vec<bool>,
+    pub(crate) has_ext_vars: bool,
     pub(crate) ok: bool,
 
     // Clause storage (inline headers in flat arena for single-cache-line BCP)
@@ -781,6 +790,8 @@ pub struct Solver {
     pub(crate) last_viv_props: u64,
     pub(crate) bve_limit: u64,
     pub(crate) bve_rounds: u64,
+    pub(crate) factor_limit: u64,
+    pub(crate) factor_rounds: u64,
     pub(crate) scc_merged: u64,
     pub(crate) trans_red_removed: u64,
     pub(crate) probe_units: u64,
@@ -791,6 +802,7 @@ pub struct Solver {
     pub(crate) subsumed: u64,
     pub(crate) ssr_strengthened: u64,
     pub(crate) bve_eliminated: u64,
+    pub(crate) factored_vars: u64,
 
     // Phase 3 XOR Gauss-Jordan state & stats
     pub(crate) explicit_xors: Vec<XorEq>,
@@ -872,6 +884,10 @@ impl Solver {
         let mut s = Self {
             cfg,
             n_vars,
+            orig_n_vars: n_vars,
+            ext_to_int: Vec::new(),
+            is_ext_var: vec![false; n_vars],
+            has_ext_vars: false,
             ok: true,
             arena: Vec::with_capacity(65536),
             clause_refs: Vec::with_capacity(8192),
@@ -945,6 +961,8 @@ impl Solver {
             last_viv_props: 0,
             bve_limit: g2.max(3500),
             bve_rounds: 0,
+            factor_limit: g2.max(5000),
+            factor_rounds: 0,
             scc_merged: 0,
             trans_red_removed: 0,
             probe_units: 0,
@@ -955,6 +973,7 @@ impl Solver {
             subsumed: 0,
             ssr_strengthened: 0,
             bve_eliminated: 0,
+            factored_vars: 0,
             explicit_xors: Vec::new(),
             xor_matrices: Vec::new(),
             xor_watches: vec![Vec::new(); n_vars],
@@ -1034,6 +1053,7 @@ impl Solver {
         self.lrat = Some(writer);
         self.cfg.enable_inproc = false;
         self.cfg.enable_bve = false;
+        self.cfg.enable_factor = false;
         self.cfg.enable_xor = false;
         self.unit_id.resize(self.n_vars, 0);
         self.bin_ids.resize_with(2 * self.n_vars, Vec::new);
@@ -1068,18 +1088,64 @@ impl Solver {
         self.worker_id = worker_id;
     }
 
-    /// Number of allocated variables.
+    /// Number of allocated external (user) variables.
     #[inline]
     pub fn num_vars(&self) -> usize {
-        self.n_vars
+        self.orig_n_vars
     }
 
-    /// Mark variable `var` (0-indexed) as frozen so inprocessing (BVE / ELS) will not eliminate it.
-    pub fn freeze_var(&mut self, var: u32) {
-        let idx = var as usize;
-        if idx >= self.n_vars {
-            self.reserve_vars(idx + 1);
+    #[inline]
+    fn map_ext_var_unchecked(&self, ext_v: usize) -> usize {
+        if self.ext_to_int.is_empty() {
+            ext_v
+        } else {
+            self.ext_to_int[ext_v] as usize
         }
+    }
+
+    #[inline]
+    fn map_ext_lit_unchecked(&self, lit: Lit) -> Lit {
+        if self.ext_to_int.is_empty() {
+            lit
+        } else {
+            Lit((self.ext_to_int[lit.var_idx()] << 1) | (lit.0 & 1))
+        }
+    }
+
+    #[inline]
+    fn map_ext_lit_read(&self, lit: Lit) -> Option<Lit> {
+        let ev = lit.var_idx();
+        if self.ext_to_int.is_empty() {
+            if ev < self.n_vars { Some(lit) } else { None }
+        } else {
+            self.ext_to_int
+                .get(ev)
+                .map(|&iv| Lit((iv << 1) | (lit.0 & 1)))
+        }
+    }
+
+    /// Allocate a fresh internal extension variable (used exclusively by bounded clause factoring).
+    /// Materializes `ext_to_int` lazily on the first allocation so user variables added later
+    /// can never collide with internal extension variables.
+    pub(crate) fn alloc_fresh_ext_var(&mut self) -> u32 {
+        if self.ext_to_int.is_empty() {
+            self.ext_to_int = (0..self.n_vars as u32).collect();
+            self.orig_n_vars = self.n_vars;
+        }
+        self.has_ext_vars = true;
+        let int_v = self.n_vars as u32;
+        self.reserve_internal_vars(self.n_vars + 1);
+        self.is_ext_var[int_v as usize] = true;
+        int_v
+    }
+
+    /// Mark variable `var` (0-indexed external ID) as frozen so inprocessing (BVE / ELS) will not eliminate it.
+    pub fn freeze_var(&mut self, var: u32) {
+        let ev = var as usize;
+        if ev >= self.orig_n_vars {
+            self.reserve_vars(ev + 1);
+        }
+        let idx = self.map_ext_var_unchecked(ev);
         self.frozen[idx] = 1;
         if self.eliminated[idx] {
             self.restore_eliminated_var(idx);
@@ -1124,8 +1190,26 @@ impl Solver {
         }
     }
 
-    /// Ensure at least `n_vars` variables are allocated.
+    /// Ensure at least `n_vars` external (user) variables are allocated.
     pub fn reserve_vars(&mut self, n_vars: usize) {
+        if self.ext_to_int.is_empty() {
+            if n_vars <= self.n_vars {
+                return;
+            }
+            self.reserve_internal_vars(n_vars);
+            self.orig_n_vars = self.n_vars;
+            return;
+        }
+        while self.ext_to_int.len() < n_vars {
+            let iv = self.n_vars as u32;
+            self.reserve_internal_vars(self.n_vars + 1);
+            self.ext_to_int.push(iv);
+        }
+        self.orig_n_vars = self.ext_to_int.len();
+    }
+
+    /// Grow internal variable storage to `n_vars`.
+    pub(crate) fn reserve_internal_vars(&mut self, n_vars: usize) {
         if n_vars <= self.n_vars {
             return;
         }
@@ -1151,6 +1235,7 @@ impl Solver {
         self.shrink_mark.resize(n_vars, 0);
         self.frozen.resize(n_vars, 0);
         self.eliminated.resize(n_vars, false);
+        self.is_ext_var.resize(n_vars, false);
         self.xor_watches.resize_with(n_vars, Vec::new);
         self.in_xor.resize(n_vars, false);
         if self.lrat.is_some() {
@@ -1179,16 +1264,34 @@ impl Solver {
         if self.decision_level() > 0 {
             self.backtrack(0);
         }
-        let mut max_var = self.n_vars;
-        for &l in lits {
-            let need = l.var_idx() + 1;
-            if need > max_var {
-                max_var = need;
+        let mapped_storage: Vec<Lit>;
+        let lits: &[Lit] = if self.ext_to_int.is_empty() {
+            let mut max_var = self.n_vars;
+            for &l in lits {
+                let need = l.var_idx() + 1;
+                if need > max_var {
+                    max_var = need;
+                }
             }
-        }
-        if max_var > self.n_vars {
-            self.reserve_vars(max_var);
-        }
+            if max_var > self.n_vars {
+                self.reserve_internal_vars(max_var);
+                self.orig_n_vars = self.n_vars;
+            }
+            lits
+        } else {
+            let mut max_ext = self.orig_n_vars;
+            for &l in lits {
+                let need = l.var_idx() + 1;
+                if need > max_ext {
+                    max_ext = need;
+                }
+            }
+            if max_ext > self.orig_n_vars {
+                self.reserve_vars(max_ext);
+            }
+            mapped_storage = lits.iter().map(|&l| self.map_ext_lit_unchecked(l)).collect();
+            &mapped_storage
+        };
 
         if self.has_eliminated {
             for &l in lits {
@@ -1302,7 +1405,7 @@ impl Solver {
         }
         if let Some(&max_v) = vars.iter().max() {
             let need = max_v as usize + 1;
-            if need > self.n_vars {
+            if need > self.orig_n_vars {
                 self.reserve_vars(need);
             }
         }
@@ -1320,8 +1423,12 @@ impl Solver {
             }
         }
         if self.cfg.enable_xor && reduced.len() >= 2 {
+            let int_vars: Vec<u32> = reduced
+                .iter()
+                .map(|&ev| self.map_ext_var_unchecked(ev as usize) as u32)
+                .collect();
             self.explicit_xors.push(XorEq {
-                vars: reduced.clone(),
+                vars: int_vars,
                 rhs,
             });
             // Allow re-initialization if new explicit XORs were added incrementally.
@@ -1360,8 +1467,8 @@ impl Solver {
             }
             _ => {
                 // Split: vars[0] ^ vars[1] ^ vars[2] ^ aux = 0, aux ^ vars[3..] = rhs
-                let aux = self.n_vars as u32;
-                self.reserve_vars(self.n_vars + 1);
+                let aux = self.orig_n_vars as u32;
+                self.reserve_vars(self.orig_n_vars + 1);
                 self.encode_xor_cnf(&[vars[0], vars[1], vars[2], aux], false);
                 let mut rest = Vec::with_capacity(vars.len() - 2);
                 rest.push(aux);
@@ -1639,24 +1746,25 @@ impl Solver {
             }
         }
 
-        // Ensure all assumption variables exist and are frozen (and restored if BVE-eliminated).
-        let mut max_var = self.n_vars;
+        // Ensure all assumption variables exist (in external space) and are frozen.
+        let mut max_ext = self.orig_n_vars;
         for &a in assumps {
             let need = a.var_idx() + 1;
-            if need > max_var {
-                max_var = need;
+            if need > max_ext {
+                max_ext = need;
             }
         }
-        if max_var > self.n_vars {
-            self.reserve_vars(max_var);
+        if max_ext > self.orig_n_vars {
+            self.reserve_vars(max_ext);
         }
 
         let mut mapped_assumps: Vec<Lit> = Vec::with_capacity(assumps.len());
         for &a in assumps {
-            let v = a.var_idx();
+            let ma = self.map_ext_lit_unchecked(a);
+            let v = ma.var_idx();
             self.frozen[v] = 1;
             if self.has_eliminated {
-                let r = self.resolve_rep(a.0);
+                let r = self.resolve_rep(ma.0);
                 let rv = (r >> 1) as usize;
                 self.frozen[rv] = 1;
                 if self.eliminated[rv] {
@@ -1664,7 +1772,7 @@ impl Solver {
                 }
                 mapped_assumps.push(Lit(r));
             } else {
-                mapped_assumps.push(a);
+                mapped_assumps.push(ma);
             }
         }
         let eff_assumps: &[Lit] = &mapped_assumps;
@@ -1763,10 +1871,17 @@ impl Solver {
                 self.slow_lbd += a_slow * (lbd as f64 - self.slow_lbd);
 
                 // Stage short learnt clauses locally (zero mutex during conflict analysis).
+                // Never export clauses containing local factoring extension variables.
                 if !PROOF {
                     if let Some(ref hub) = self.clause_hub {
                         let max_lbd = hub.max_export_lbd;
-                        if self.learnt.len() <= 2 || (lbd <= max_lbd && self.learnt.len() <= 6) {
+                        if (self.learnt.len() <= 2 || (lbd <= max_lbd && self.learnt.len() <= 6))
+                            && (!self.has_ext_vars
+                                || self
+                                    .learnt
+                                    .iter()
+                                    .all(|&l| !self.is_ext_var[(l >> 1) as usize]))
+                        {
                             self.export_buf.stage(
                                 &self.learnt,
                                 lbd,
@@ -1834,6 +1949,7 @@ impl Solver {
                         && self.conflicts >= self.cfg.gear2_conflict_threshold
                         && (self.conflicts >= self.inproc_limit
                             || self.conflicts >= self.vivify_limit
+                            || (self.cfg.enable_factor && self.conflicts >= self.factor_limit)
                             || (self.cfg.enable_bve && self.conflicts >= self.bve_limit)));
 
                 let should_restart = if self.conflicts >= self.reduce_limit || inproc_due {
@@ -1997,6 +2113,19 @@ impl Solver {
                                     return SolveStatus::Unsat;
                                 }
                             }
+                            if self.cfg.enable_factor && self.conflicts >= self.factor_limit {
+                                let newly_factored = self.run_factor();
+                                if !self.ok {
+                                    return SolveStatus::Unsat;
+                                }
+                                // Immediately follow productive factoring with BVE (Kissat pipeline).
+                                if newly_factored > 0 && self.cfg.enable_bve {
+                                    self.run_bve();
+                                    if !self.ok {
+                                        return SolveStatus::Unsat;
+                                    }
+                                }
+                            }
                             if self.cfg.enable_bve && self.conflicts >= self.bve_limit {
                                 self.run_bve();
                                 if !self.ok {
@@ -2037,7 +2166,8 @@ impl Solver {
                             if self.has_eliminated {
                                 let mut orig_failed = Vec::with_capacity(self.failed_assumps.len());
                                 for &orig_a in assumps {
-                                    let mapped = Lit(self.resolve_rep(orig_a.0));
+                                    let mapped_ext = self.map_ext_lit_unchecked(orig_a);
+                                    let mapped = Lit(self.resolve_rep(mapped_ext.0));
                                     if self.failed_assumps.contains(&mapped)
                                         && !orig_failed.contains(&orig_a)
                                     {
@@ -2112,10 +2242,14 @@ impl Solver {
             self.add_buf.clear();
             let mut skip = false;
             for &raw in raw_lits {
+                let Some(mapped_ext) = self.map_ext_lit_read(Lit(raw)) else {
+                    skip = true;
+                    break;
+                };
                 let l = if self.has_eliminated {
-                    self.resolve_rep(raw)
+                    self.resolve_rep(mapped_ext.0)
                 } else {
-                    raw
+                    mapped_ext.0
                 };
                 let v = (l >> 1) as usize;
                 if v >= self.n_vars || self.eliminated[v] {
@@ -2189,10 +2323,11 @@ impl Solver {
         self.import_buf = buf;
     }
 
-    /// Value of `lit` in the current assignment (valid after [`SolveStatus::Sat`]).
+    /// Value of `lit` (external literal) in the current assignment (valid after [`SolveStatus::Sat`]).
     #[inline]
     pub fn value(&self, lit: Lit) -> Option<bool> {
-        let v = lit.var_idx();
+        let int_lit = self.map_ext_lit_read(lit)?;
+        let v = int_lit.var_idx();
         if v >= self.n_vars {
             return None;
         }
@@ -2201,9 +2336,9 @@ impl Solver {
             if mv == 0 {
                 return None;
             }
-            return Some(if lit.is_neg() { mv < 0 } else { mv > 0 });
+            return Some(if int_lit.is_neg() { mv < 0 } else { mv > 0 });
         }
-        match self.eval(lit.0) {
+        match self.eval(int_lit.0) {
             1 => Some(true),
             -1 => Some(false),
             _ => None,
@@ -2260,6 +2395,7 @@ impl Solver {
             subsumed: self.subsumed,
             ssr_strengthened: self.ssr_strengthened,
             bve_eliminated: self.bve_eliminated,
+            factored_vars: self.factored_vars,
             xor_extracted_eqs: self.xor_extracted_eqs,
             xor_components: self.xor_components,
             xor_props: self.xor_props,
@@ -3521,6 +3657,8 @@ impl Solver {
             self.lrat_del_ids.clear();
         }
         const CORE_BUDGET: usize = 6000;
+        // Align Tier-2 glue bound with Kissat 4.x: 10 in Stable mode, 6 in Focused mode.
+        let tier2_lbd: u16 = if self.stable { 10 } else { 6 };
         let mut core_cands: Vec<(u8, u32, usize)> = Vec::new();
         let mut cands: Vec<(u16, u32, usize)> = Vec::new();
         for &cref in &self.clause_refs {
@@ -3542,7 +3680,7 @@ impl Solver {
                 core_cands.push((used, len, base));
                 continue;
             }
-            if lbd <= 6 && used > 0 {
+            if lbd <= tier2_lbd && used > 0 {
                 self.arena[base + 1] = meta_set_used(meta, used - 1); // Tier-2 survival
                 continue;
             }

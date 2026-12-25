@@ -1489,6 +1489,10 @@ impl Solver {
     // -------------------------------------------------------------------------
 
     /// Run Bounded Variable Elimination at decision level 0.
+    /// Round 0 (`bve_rounds == 0` or `conflicts < 4500`) uses conservative Phase-5A bounds
+    /// to preserve fast 24-CNF SAT times; deeper rounds use gate-prioritized ordering,
+    /// wider gate-only occurrence/resolvent bounds, resolvent deduplication, and multi-pass
+    /// elimination with backoff on unproductive rounds.
     pub(crate) fn run_bve(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
         if !self.ok || self.propagate().is_some() {
@@ -1496,17 +1500,21 @@ impl Solver {
             return;
         }
 
+        let deep_bve = self.bve_rounds >= 1 && self.conflicts >= 4500;
+        let trace_bve = std::env::var_os("NODUS_TRACE_BVE").is_some();
+
         // Snapshot all irredundant clauses (both binary and long) into a flat working table.
         // Learnt clauses containing an eliminated variable are simply discarded on compaction.
         #[derive(Clone)]
         struct BveClause {
             lits: Vec<u32>,
             deleted: bool,
-            /// Original cref if long, or `u32::MAX` if binary.
+            /// Original cref if long, `u32::MAX` if binary, `u32::MAX - 1` if new resolvent.
             orig_cref: u32,
         }
 
-        let mut bve_clauses: Vec<BveClause> = Vec::with_capacity(self.clause_refs.len() + self.bin_clause_count);
+        let mut bve_clauses: Vec<BveClause> =
+            Vec::with_capacity(self.clause_refs.len() + self.bin_clause_count);
         let mut pos_occ: Vec<Vec<usize>> = vec![Vec::new(); self.n_vars];
         let mut neg_occ: Vec<Vec<usize>> = vec![Vec::new(); self.n_vars];
 
@@ -1565,263 +1573,405 @@ impl Solver {
             });
         }
 
-        // Candidate variables: low occurrence count, non-frozen, not in XOR matrix, unassigned, not eliminated.
-        // Kissat-style asymmetric bound: allow up to (min <= 10, max <= 20, sum <= 28) so
-        // 1-to-N / 2-to-N AND/MUX gates are captured instead of skipped at `occ > 10`.
-        let mut cands: Vec<(usize, usize)> = Vec::new();
-        for v in 0..self.n_vars {
-            if self.eliminated[v]
-                || self.frozen[v] != 0
-                || self.in_xor[v]
-                || self.values[v << 1] != 0
-            {
-                continue;
-            }
-            let p = pos_occ[v].len();
-            let n = neg_occ[v].len();
-            if p == 0 && n == 0 {
-                continue;
-            }
-            let mn = p.min(n);
-            let mx = p.max(n);
-            if mn <= 10 && mx <= 20 && (p + n) <= 28 {
-                cands.push((p * n, v));
-            }
-        }
-        cands.sort_unstable();
-
-        // Scale per-round elimination cap with conflict depth (keep round 0 light for short CNFs,
-        // ramp up to 512 on hard searches to match Kissat's ~70% variable elimination rate).
-        let max_elim = if self.conflicts >= 12_000 {
-            512usize
-        } else if self.conflicts >= 6_000 {
-            256usize
+        let (occ_mn_cap, occ_mx_cap, occ_sum_cap, max_elim) = if deep_bve {
+            let cap = if self.bve_rounds == 1 { 256usize } else { 512usize };
+            (12usize, 24usize, 32usize, cap)
         } else {
-            128usize
+            // Conservative Phase-5A round-0 limits so short 24-CNF SAT stays <= 0.35x Kissat.
+            (10usize, 10usize, 20usize, 128usize)
         };
+        let max_passes = if deep_bve { 2usize } else { 1usize };
+
         let mut eliminated_now = 0usize;
         let mut elim_set = vec![false; self.n_vars];
-        let mut new_resolvents_all: Vec<Vec<u32>> = Vec::new();
-        let mut resolvent_buf: Vec<u32> = Vec::with_capacity(32);
+        let mut resolvent_buf: Vec<u32> = Vec::with_capacity(64);
+        let mut derived_empty = false;
 
-        for &(_, v) in &cands {
-            if eliminated_now >= max_elim {
+        let mut t_rej_occ = 0usize;
+        let mut t_rej_len = 0usize;
+        let mut t_rej_cnt = 0usize;
+        let mut t_rej_lits = 0usize;
+        let mut t_gates = 0usize;
+        let mut t_pure = 0usize;
+        let mut t_elim_gate = 0usize;
+        let mut t_elim_nongate = 0usize;
+
+        for _pass in 0..max_passes {
+            if eliminated_now >= max_elim || derived_empty {
                 break;
             }
-            if self.eliminated[v]
-                || self.frozen[v] != 0
-                || self.in_xor[v]
-                || self.values[v << 1] != 0
-            {
-                continue;
+            let pass_start_elim = eliminated_now;
+            let mut cands: Vec<(usize, usize)> = Vec::new();
+            for v in 0..self.n_vars {
+                if self.eliminated[v]
+                    || self.frozen[v] != 0
+                    || self.in_xor[v]
+                    || self.values[v << 1] != 0
+                {
+                    continue;
+                }
+                pos_occ[v].retain(|&cid| !bve_clauses[cid].deleted);
+                neg_occ[v].retain(|&cid| !bve_clauses[cid].deleted);
+                let p = pos_occ[v].len();
+                let n = neg_occ[v].len();
+                if p == 0 && n == 0 {
+                    continue;
+                }
+                let mn = p.min(n);
+                let mx = p.max(n);
+                if mn <= occ_mn_cap && mx <= occ_mx_cap && (p + n) <= occ_sum_cap {
+                    cands.push((p * n, v));
+                } else if trace_bve {
+                    t_rej_occ += 1;
+                }
+            }
+            // Prioritize pure literals and detected functional gates before non-gate variables
+            // so non-gate BVE doesn't destroy gate structures before they can collapse cheaply.
+            if deep_bve && _pass == 0 {
+                let mut prioritized: Vec<(u8, usize, usize)> = Vec::with_capacity(cands.len());
+                for &(score, v) in &cands {
+                    let pos_lit = (v as u32) << 1;
+                    let neg_lit = pos_lit | 1;
+                    let pos = &pos_occ[v];
+                    let neg = &neg_occ[v];
+                    let prio = if pos.is_empty() || neg.is_empty() {
+                        0
+                    } else if detect_gate(pos_lit, neg_lit, pos, neg, |cid| &bve_clauses[cid].lits)
+                        .is_some()
+                    {
+                        1
+                    } else {
+                        2
+                    };
+                    prioritized.push((prio, score, v));
+                }
+                prioritized.sort_unstable();
+                cands.clear();
+                for (_, score, v) in prioritized {
+                    cands.push((score, v));
+                }
+            } else {
+                cands.sort_unstable();
             }
 
-            // Filter live occurrences.
-            pos_occ[v].retain(|&cid| !bve_clauses[cid].deleted);
-            neg_occ[v].retain(|&cid| !bve_clauses[cid].deleted);
-            let pos = &pos_occ[v];
-            let neg = &neg_occ[v];
-            let n_orig = pos.len() + neg.len();
-            if n_orig == 0 {
-                continue;
-            }
-            let mn = pos.len().min(neg.len());
-            let mx = pos.len().max(neg.len());
-            if mn > 10 || mx > 20 || n_orig > 28 {
-                continue;
-            }
-            let orig_lits: usize = pos.iter().map(|&c| bve_clauses[c].lits.len()).sum::<usize>()
-                + neg.iter().map(|&c| bve_clauses[c].lits.len()).sum::<usize>();
+            for &(_, v) in &cands {
+                if eliminated_now >= max_elim || derived_empty {
+                    break;
+                }
+                if self.eliminated[v]
+                    || self.frozen[v] != 0
+                    || self.in_xor[v]
+                    || self.values[v << 1] != 0
+                {
+                    continue;
+                }
 
-            let pos_lit = (v as u32) << 1;
-            let neg_lit = pos_lit | 1;
+                pos_occ[v].retain(|&cid| !bve_clauses[cid].deleted);
+                neg_occ[v].retain(|&cid| !bve_clauses[cid].deleted);
+                let pos = &pos_occ[v];
+                let neg = &neg_occ[v];
+                let n_orig = pos.len() + neg.len();
+                if n_orig == 0 {
+                    continue;
+                }
+                let mn = pos.len().min(neg.len());
+                let mx = pos.len().max(neg.len());
+                if mn > occ_mn_cap || mx > occ_mx_cap || n_orig > occ_sum_cap {
+                    if trace_bve {
+                        t_rej_occ += 1;
+                    }
+                    continue;
+                }
+                let orig_lits: usize = pos
+                    .iter()
+                    .map(|&c| bve_clauses[c].lits.len())
+                    .sum::<usize>()
+                    + neg
+                        .iter()
+                        .map(|&c| bve_clauses[c].lits.len())
+                        .sum::<usize>();
 
-            // Pure literal elimination!
-            if pos.is_empty() || neg.is_empty() {
-                let witness = if pos.is_empty() { neg_lit } else { pos_lit };
-                let list = if pos.is_empty() {
-                    neg.clone()
+                let pos_lit = (v as u32) << 1;
+                let neg_lit = pos_lit | 1;
+
+                // Pure literal elimination!
+                if pos.is_empty() || neg.is_empty() {
+                    t_pure += 1;
+                    let witness = if pos.is_empty() { neg_lit } else { pos_lit };
+                    let list = if pos.is_empty() {
+                        neg.clone()
+                    } else {
+                        pos.clone()
+                    };
+                    for cid in list {
+                        let cl = &bve_clauses[cid].lits;
+                        let start = self.recon_lits.len() as u32;
+                        self.recon_lits.extend_from_slice(cl);
+                        self.recon_stack.push(ReconEntry::Clause {
+                            witness,
+                            start,
+                            len: cl.len() as u32,
+                        });
+                        bve_clauses[cid].deleted = true;
+                    }
+                    self.eliminated[v] = true;
+                    self.has_eliminated = true;
+                    elim_set[v] = true;
+                    eliminated_now += 1;
+                    continue;
+                }
+
+                // Detect functional gate (Equiv / AND / OR / 3-var XOR / 4-var XOR / ITE)
+                // to restrict resolution to (G+ x O-) U (G- x O+).
+                let gate = detect_gate(pos_lit, neg_lit, pos, neg, |cid| &bve_clauses[cid].lits);
+                let is_gate = gate.is_some();
+                if is_gate {
+                    t_gates += 1;
+                }
+
+                // Non-gate BVE keeps conservative occurrence cap even in deep rounds to avoid
+                // dense clause blowup; wide caps are reserved for functional gates.
+                if !is_gate && deep_bve && (mn > 10 || mx > 20 || n_orig > 28) {
+                    if trace_bve {
+                        t_rej_occ += 1;
+                    }
+                    continue;
+                }
+
+                let (max_res_len, max_res_cnt, max_res_lits) = if !deep_bve {
+                    // Exact Phase-5A conservative round-0 bounds.
+                    (12usize, n_orig.saturating_sub(1), orig_lits + 4)
+                } else if is_gate {
+                    // Tight gate elimination: keep clauses short (<= 14) with at most +1 clause
+                    // growth (matching Phase 5B's `<= n_orig + 1` rule) so gates collapse cleanly.
+                    (14usize, n_orig + 1, orig_lits + 16)
                 } else {
-                    pos.clone()
+                    (14usize, n_orig + 1, orig_lits + 10)
                 };
-                for cid in list {
-                    let cl = &bve_clauses[cid].lits;
-                    let start = self.recon_lits.len() as u32;
-                    self.recon_lits.extend_from_slice(cl);
-                    self.recon_stack.push(ReconEntry::Clause {
-                        witness,
-                        start,
-                        len: cl.len() as u32,
-                    });
+
+                let mut resolvents: Vec<Vec<u32>> = Vec::with_capacity(n_orig + 1);
+                let mut res_lits = 0usize;
+                let mut too_big = false;
+
+                if let Some((ref g_pos, ref g_neg)) = gate {
+                    // Resolve ONLY (G+ x O-) U (G- x O+); skip both G+ x G- and O+ x O-.
+                    for &pcid in pos {
+                        let p_in_g = g_pos.contains(&pcid);
+                        for &ncid in neg {
+                            let n_in_g = g_neg.contains(&ncid);
+                            if p_in_g == n_in_g {
+                                continue;
+                            }
+                            if resolve_pair(
+                                &bve_clauses[pcid].lits,
+                                &bve_clauses[ncid].lits,
+                                pos_lit,
+                                neg_lit,
+                                &mut resolvent_buf,
+                            ) {
+                                if resolvent_buf.is_empty() {
+                                    derived_empty = true;
+                                    break;
+                                }
+                                if resolvents.iter().any(|r| r == &resolvent_buf) {
+                                    continue;
+                                }
+                                res_lits += resolvent_buf.len();
+                                if resolvent_buf.len() > max_res_len {
+                                    if trace_bve {
+                                        t_rej_len += 1;
+                                    }
+                                    too_big = true;
+                                    break;
+                                }
+                                if resolvents.len() >= max_res_cnt {
+                                    if trace_bve {
+                                        t_rej_cnt += 1;
+                                    }
+                                    too_big = true;
+                                    break;
+                                }
+                                if res_lits > max_res_lits {
+                                    if trace_bve {
+                                        t_rej_lits += 1;
+                                    }
+                                    too_big = true;
+                                    break;
+                                }
+                                resolvents.push(resolvent_buf.clone());
+                            }
+                        }
+                        if too_big || derived_empty {
+                            break;
+                        }
+                    }
+                } else {
+                    for &pcid in pos {
+                        for &ncid in neg {
+                            if resolve_pair(
+                                &bve_clauses[pcid].lits,
+                                &bve_clauses[ncid].lits,
+                                pos_lit,
+                                neg_lit,
+                                &mut resolvent_buf,
+                            ) {
+                                if resolvent_buf.is_empty() {
+                                    derived_empty = true;
+                                    break;
+                                }
+                                if resolvents.iter().any(|r| r == &resolvent_buf) {
+                                    continue;
+                                }
+                                res_lits += resolvent_buf.len();
+                                if resolvent_buf.len() > max_res_len {
+                                    if trace_bve {
+                                        t_rej_len += 1;
+                                    }
+                                    too_big = true;
+                                    break;
+                                }
+                                if resolvents.len() >= max_res_cnt {
+                                    if trace_bve {
+                                        t_rej_cnt += 1;
+                                    }
+                                    too_big = true;
+                                    break;
+                                }
+                                if res_lits > max_res_lits {
+                                    if trace_bve {
+                                        t_rej_lits += 1;
+                                    }
+                                    too_big = true;
+                                    break;
+                                }
+                                resolvents.push(resolvent_buf.clone());
+                            }
+                        }
+                        if too_big || derived_empty {
+                            break;
+                        }
+                    }
+                }
+
+                if derived_empty {
+                    self.ok = false;
+                    return;
+                }
+                if too_big {
+                    continue;
+                }
+                if is_gate {
+                    t_elim_gate += 1;
+                } else {
+                    t_elim_nongate += 1;
+                }
+
+                // Commit elimination of `v`: push G+ (witness +v) and G- (witness -v) onto
+                // the reconstruction stack (or full pos/neg when non-gate).
+                if let Some((g_pos, g_neg)) = gate {
+                    for cid in g_pos {
+                        let cl = &bve_clauses[cid].lits;
+                        let start = self.recon_lits.len() as u32;
+                        self.recon_lits.extend_from_slice(cl);
+                        self.recon_stack.push(ReconEntry::Clause {
+                            witness: pos_lit,
+                            start,
+                            len: cl.len() as u32,
+                        });
+                    }
+                    for cid in g_neg {
+                        let cl = &bve_clauses[cid].lits;
+                        let start = self.recon_lits.len() as u32;
+                        self.recon_lits.extend_from_slice(cl);
+                        self.recon_stack.push(ReconEntry::Clause {
+                            witness: neg_lit,
+                            start,
+                            len: cl.len() as u32,
+                        });
+                    }
+                } else {
+                    for &cid in pos {
+                        let cl = &bve_clauses[cid].lits;
+                        let start = self.recon_lits.len() as u32;
+                        self.recon_lits.extend_from_slice(cl);
+                        self.recon_stack.push(ReconEntry::Clause {
+                            witness: pos_lit,
+                            start,
+                            len: cl.len() as u32,
+                        });
+                    }
+                    for &cid in neg {
+                        let cl = &bve_clauses[cid].lits;
+                        let start = self.recon_lits.len() as u32;
+                        self.recon_lits.extend_from_slice(cl);
+                        self.recon_stack.push(ReconEntry::Clause {
+                            witness: neg_lit,
+                            start,
+                            len: cl.len() as u32,
+                        });
+                    }
+                }
+
+                for &cid in pos {
                     bve_clauses[cid].deleted = true;
                 }
+                for &cid in neg {
+                    bve_clauses[cid].deleted = true;
+                }
+
+                // Add surviving resolvents into `bve_clauses` so subsequent eliminations see them.
+                for res in resolvents {
+                    let cid = bve_clauses.len();
+                    for &l in &res {
+                        let u = (l >> 1) as usize;
+                        if (l & 1) == 0 {
+                            pos_occ[u].push(cid);
+                        } else {
+                            neg_occ[u].push(cid);
+                        }
+                    }
+                    bve_clauses.push(BveClause {
+                        lits: res,
+                        deleted: false,
+                        orig_cref: u32::MAX - 1,
+                    });
+                }
+
                 self.eliminated[v] = true;
                 self.has_eliminated = true;
                 elim_set[v] = true;
                 eliminated_now += 1;
-                continue;
             }
 
-            // Detect functional gate (AND / XOR / ITE) to restrict resolution to G x R.
-            let gate = detect_gate(
-                pos_lit,
-                neg_lit,
-                pos,
-                neg,
-                |cid| &bve_clauses[cid].lits,
+            if eliminated_now - pass_start_elim < 8 {
+                break;
+            }
+        }
+
+        if trace_bve {
+            eprintln!(
+                "  [bve r{} @{} deep={}] elim={}(pure={},gate={},ng={}) gates_found={} rej(occ={},len={},cnt={},lits={})",
+                self.bve_rounds,
+                self.conflicts,
+                deep_bve,
+                eliminated_now,
+                t_pure,
+                t_elim_gate,
+                t_elim_nongate,
+                t_gates,
+                t_rej_occ,
+                t_rej_len,
+                t_rej_cnt,
+                t_rej_lits,
             );
-
-            let mut resolvents: Vec<Vec<u32>> = Vec::with_capacity(n_orig + 1);
-            let mut res_lits = 0usize;
-            let mut too_big = false;
-
-            if let Some((ref g_pos, ref g_neg)) = gate {
-                // Resolve G+ against R- and G- against R+.
-                let max_res_lits = orig_lits + 12;
-                for &pcid in pos {
-                    let p_in_g = g_pos.contains(&pcid);
-                    for &ncid in neg {
-                        let n_in_g = g_neg.contains(&ncid);
-                        if p_in_g == n_in_g {
-                            continue; // Skip G+ x G- (tautology) and R+ x R- (redundant under gate)
-                        }
-                        if resolve_pair(
-                            &bve_clauses[pcid].lits,
-                            &bve_clauses[ncid].lits,
-                            pos_lit,
-                            neg_lit,
-                            &mut resolvent_buf,
-                        ) {
-                            res_lits += resolvent_buf.len();
-                            if resolvent_buf.len() > 14
-                                || resolvents.len() > n_orig
-                                || res_lits > max_res_lits
-                            {
-                                too_big = true;
-                                break;
-                            }
-                            resolvents.push(resolvent_buf.clone());
-                        }
-                    }
-                    if too_big {
-                        break;
-                    }
-                }
-            } else {
-                // Full pairwise resolution pos x neg (allow zero-clause-growth `<= n_orig`).
-                let max_res_lits = orig_lits + 8;
-                for &pcid in pos {
-                    for &ncid in neg {
-                        if resolve_pair(
-                            &bve_clauses[pcid].lits,
-                            &bve_clauses[ncid].lits,
-                            pos_lit,
-                            neg_lit,
-                            &mut resolvent_buf,
-                        ) {
-                            res_lits += resolvent_buf.len();
-                            if resolvent_buf.len() > 14
-                                || resolvents.len() > n_orig
-                                || res_lits > max_res_lits
-                            {
-                                too_big = true;
-                                break;
-                            }
-                            resolvents.push(resolvent_buf.clone());
-                        }
-                    }
-                    if too_big {
-                        break;
-                    }
-                }
-            }
-
-            if too_big {
-                continue;
-            }
-
-            // Commit elimination of `v`.
-            if let Some((g_pos, g_neg)) = gate {
-                // For gate elimination, pushing G+ (witness +v) and G- (witness -v) is sound & minimal.
-                for cid in g_pos {
-                    let cl = &bve_clauses[cid].lits;
-                    let start = self.recon_lits.len() as u32;
-                    self.recon_lits.extend_from_slice(cl);
-                    self.recon_stack.push(ReconEntry::Clause {
-                        witness: pos_lit,
-                        start,
-                        len: cl.len() as u32,
-                    });
-                }
-                for cid in g_neg {
-                    let cl = &bve_clauses[cid].lits;
-                    let start = self.recon_lits.len() as u32;
-                    self.recon_lits.extend_from_slice(cl);
-                    self.recon_stack.push(ReconEntry::Clause {
-                        witness: neg_lit,
-                        start,
-                        len: cl.len() as u32,
-                    });
-                }
-            } else {
-                for &cid in pos {
-                    let cl = &bve_clauses[cid].lits;
-                    let start = self.recon_lits.len() as u32;
-                    self.recon_lits.extend_from_slice(cl);
-                    self.recon_stack.push(ReconEntry::Clause {
-                        witness: pos_lit,
-                        start,
-                        len: cl.len() as u32,
-                    });
-                }
-                for &cid in neg {
-                    let cl = &bve_clauses[cid].lits;
-                    let start = self.recon_lits.len() as u32;
-                    self.recon_lits.extend_from_slice(cl);
-                    self.recon_stack.push(ReconEntry::Clause {
-                        witness: neg_lit,
-                        start,
-                        len: cl.len() as u32,
-                    });
-                }
-            }
-
-            for &cid in pos {
-                bve_clauses[cid].deleted = true;
-            }
-            for &cid in neg {
-                bve_clauses[cid].deleted = true;
-            }
-
-            // Add resolvents into `bve_clauses` so subsequent eliminations in this round see them.
-            for res in resolvents {
-                let cid = bve_clauses.len();
-                for &l in &res {
-                    let u = (l >> 1) as usize;
-                    if (l & 1) == 0 {
-                        pos_occ[u].push(cid);
-                    } else {
-                        neg_occ[u].push(cid);
-                    }
-                }
-                new_resolvents_all.push(res.clone());
-                bve_clauses.push(BveClause {
-                    lits: res,
-                    deleted: false,
-                    orig_cref: u32::MAX - 1,
-                });
-            }
-
-            self.eliminated[v] = true;
-            self.has_eliminated = true;
-            elim_set[v] = true;
-            eliminated_now += 1;
         }
 
         if eliminated_now == 0 {
             self.bve_rounds += 1;
-            let delta = ((4000 + (self.bve_rounds * 1500).min(8000)) as f64 * self.cfg.inproc_scale) as u64;
-        self.bve_limit = self.conflicts + delta.max(1000);
+            // Geometric backoff on unproductive BVE rounds (Kissat-style ~4-6 rounds).
+            let base_delta = (25_000u64 << (self.bve_rounds.min(4) as u32)).min(150_000);
+            let delta = (base_delta as f64 * self.cfg.inproc_scale) as u64;
+            self.bve_limit = self.conflicts + delta.max(1000);
             return;
         }
 
@@ -1912,8 +2062,628 @@ impl Solver {
         }
 
         self.bve_rounds += 1;
-        let delta = ((4000 + (self.bve_rounds * 1500).min(8000)) as f64 * self.cfg.inproc_scale) as u64;
+        let base_delta = if eliminated_now < 8 {
+            (20_000u64 << (self.bve_rounds.min(4) as u32)).min(120_000)
+        } else {
+            (10_000u64 << (self.bve_rounds.min(4) as u32)).min(80_000)
+        };
+        let delta = (base_delta as f64 * self.cfg.inproc_scale) as u64;
         self.bve_limit = self.conflicts + delta.max(1000);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Bounded Clause Factoring (Kissat 4.0 / BVA Quotient-Matrix Compression)
+    // -------------------------------------------------------------------------
+
+    /// Run Bounded Clause Factoring at decision level 0.
+    ///
+    /// Finds bicliques of irredundant clauses `{(l | Q) : l in L, Q in Q}` (`|L| >= 2, |Q| >= 2`,
+    /// net reduction `|L| * |Q| - (|L| + |Q|) >= 1`) and replaces them with `|L|` binary clauses
+    /// `(x | l)` and `|Q|` clauses `(~x | Q)` for a fresh internal extension variable `x`.
+    ///
+    /// Equisatisfiable without any reconstruction-stack entries: every satisfying assignment
+    /// restricted to original variables satisfies all original clauses.
+    /// Returns the number of fresh extension variables introduced in this round.
+    pub(crate) fn run_factor(&mut self) -> usize {
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.ok || self.propagate().is_some() {
+            self.ok = false;
+            return 0;
+        }
+
+        let max_total_ext = self.orig_n_vars;
+        let already_ext = self.factored_vars as usize;
+        if already_ext >= max_total_ext || max_total_ext == 0 {
+            self.factor_rounds += 1;
+            let base_delta = (40_000u64 << (self.factor_rounds.min(4) as u32)).min(250_000);
+            let delta = (base_delta as f64 * self.cfg.inproc_scale) as u64;
+            self.factor_limit = self.conflicts + delta.max(2000);
+            return 0;
+        }
+        let round_var_cap = 2000usize.min(max_total_ext - already_ext);
+        let tick_limit: u64 = 1_500_000;
+        let trace_factor = std::env::var_os("NODUS_TRACE_FACTOR").is_some();
+
+        struct FactorClause {
+            lits: Vec<u32>,
+            sig: u64,
+            deleted: bool,
+            /// Original arena cref, `u32::MAX` if binary, `u32::MAX - 1` if newly created.
+            orig_cref: u32,
+        }
+
+        let mut f_clauses: Vec<FactorClause> =
+            Vec::with_capacity(self.clause_refs.len() + self.bin_clause_count);
+        let mut occ: Vec<Vec<usize>> = vec![Vec::new(); 2 * self.n_vars];
+
+        // Snapshot live binary clauses (`a < b`) touching only unassigned, non-eliminated vars.
+        for p in 0..(2 * self.n_vars) as u32 {
+            let a = p ^ 1;
+            if self.eliminated[(a >> 1) as usize] || self.values[a as usize] != 0 {
+                continue;
+            }
+            for &b in &self.bin_watches[p as usize] {
+                if a >= b || self.eliminated[(b >> 1) as usize] || self.values[b as usize] != 0 {
+                    continue;
+                }
+                let lits = vec![a, b];
+                let sig = clause_signature(&lits);
+                let cid = f_clauses.len();
+                occ[a as usize].push(cid);
+                occ[b as usize].push(cid);
+                f_clauses.push(FactorClause {
+                    lits,
+                    sig,
+                    deleted: false,
+                    orig_cref: u32::MAX,
+                });
+            }
+        }
+
+        // Snapshot live irredundant long clauses (skipping any touching assigned/eliminated vars).
+        for &cref in &self.clause_refs {
+            let base = cref as usize;
+            let meta = self.arena[base + 1];
+            if meta_is_deleted(meta) || meta_is_learnt(meta) {
+                continue;
+            }
+            let len = self.arena[base] as usize;
+            if len < 2 {
+                continue;
+            }
+            let start = base + CLAUSE_HDR_WORDS;
+            let mut skip = false;
+            for k in 0..len {
+                let l = self.arena[start + k];
+                if self.eliminated[(l >> 1) as usize] || self.values[l as usize] != 0 {
+                    skip = true;
+                    break;
+                }
+            }
+            if skip {
+                continue;
+            }
+            let mut lits = self.arena[start..start + len].to_vec();
+            lits.sort_unstable();
+            let sig = clause_signature(&lits);
+            let cid = f_clauses.len();
+            for &l in &lits {
+                occ[l as usize].push(cid);
+            }
+            f_clauses.push(FactorClause {
+                lits,
+                sig,
+                deleted: false,
+                orig_cref: cref,
+            });
+        }
+
+        // Build seed queue ordered by occurrence count descending.
+        let mut seeds: Vec<(usize, u32)> = Vec::new();
+        for l in 0..(2 * self.n_vars) as u32 {
+            if self.eliminated[(l >> 1) as usize] || self.values[l as usize] != 0 {
+                continue;
+            }
+            let cnt = occ[l as usize].len();
+            if cnt >= 3 {
+                seeds.push((cnt, l));
+            }
+        }
+        seeds.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut seed_queue: std::collections::VecDeque<u32> =
+            seeds.into_iter().map(|(_, l)| l).collect();
+
+        // Reusable scratch buffers for zero-alloc inner matching.
+        let mut partner_stamp: Vec<u32> = vec![0; 2 * self.n_vars];
+        let mut partner_bucket: Vec<usize> = vec![usize::MAX; 2 * self.n_vars];
+        let mut cur_stamp: u32 = 0;
+        let mut seen_partners: Vec<u32> = Vec::with_capacity(64);
+        let mut buckets: Vec<Vec<(usize, usize)>> = Vec::with_capacity(64);
+        let mut base_rows: Vec<usize> = Vec::with_capacity(256);
+        let mut active_rows: Vec<bool> = Vec::with_capacity(256);
+        let mut row_cids: Vec<(usize, Vec<usize>)> = Vec::with_capacity(64);
+        let mut cid_stamp: Vec<u32> = vec![0; f_clauses.len()];
+        let mut cur_cid_stamp: u32 = 0;
+
+        let mut factored_now = 0usize;
+        let mut clauses_saved: usize = 0;
+        let mut ticks: u64 = 0;
+
+        while let Some(l0) = seed_queue.pop_front() {
+            if factored_now >= round_var_cap || ticks >= tick_limit {
+                break;
+            }
+            let l0_idx = l0 as usize;
+            if l0_idx >= occ.len()
+                || self.eliminated[(l0 >> 1) as usize]
+                || self.values[l0_idx] != 0
+            {
+                continue;
+            }
+            occ[l0_idx].retain(|&cid| !f_clauses[cid].deleted);
+            if occ[l0_idx].len() < 3 {
+                continue;
+            }
+
+            // Limit rows scanned per seed to stay fast on high-degree literals.
+            base_rows.clear();
+            base_rows.extend_from_slice(&occ[l0_idx]);
+            if base_rows.len() > 256 {
+                base_rows.sort_unstable_by_key(|&cid| f_clauses[cid].lits.len());
+                base_rows.truncate(256);
+            }
+
+            cur_stamp = cur_stamp.wrapping_add(1);
+            if cur_stamp == 0 {
+                partner_stamp.fill(0);
+                cur_stamp = 1;
+            }
+            seen_partners.clear();
+            buckets.clear();
+
+            for (row_idx, &c_idx) in base_rows.iter().enumerate() {
+                if ticks >= tick_limit {
+                    break;
+                }
+                let d_len = f_clauses[c_idx].lits.len();
+                if !(2..=16).contains(&d_len) {
+                    continue;
+                }
+                // Pick the least-occurring literal != l0 in D.
+                let mut l_min = u32::MAX;
+                let mut min_occ = usize::MAX;
+                for &l in &f_clauses[c_idx].lits {
+                    if l == l0 {
+                        continue;
+                    }
+                    let o = occ[l as usize].len();
+                    if o < min_occ {
+                        min_occ = o;
+                        l_min = l;
+                    }
+                }
+                if l_min == u32::MAX || min_occ > 256 {
+                    continue;
+                }
+                let d_sig = f_clauses[c_idx].sig;
+                ticks += 1;
+                for &c2_idx in &occ[l_min as usize] {
+                    ticks += 1;
+                    if c2_idx == c_idx {
+                        continue;
+                    }
+                    let c2 = &f_clauses[c2_idx];
+                    if c2.deleted || c2.lits.len() != d_len {
+                        continue;
+                    }
+                    if (d_sig ^ c2.sig).count_ones() > 2 {
+                        continue;
+                    }
+                    let Some(lp) = single_diff_lit(&f_clauses[c_idx].lits, l0, &c2.lits) else {
+                        continue;
+                    };
+                    if lp == l0 || lp == (l0 ^ 1) {
+                        continue;
+                    }
+                    let lp_idx = lp as usize;
+                    if self.values[lp_idx] != 0 || self.eliminated[(lp >> 1) as usize] {
+                        continue;
+                    }
+                    if partner_stamp[lp_idx] != cur_stamp {
+                        partner_stamp[lp_idx] = cur_stamp;
+                        let b_idx = buckets.len();
+                        partner_bucket[lp_idx] = b_idx;
+                        seen_partners.push(lp);
+                        buckets.push(vec![(row_idx, c2_idx)]);
+                    } else {
+                        let b = &mut buckets[partner_bucket[lp_idx]];
+                        if b.last().is_none_or(|&(r, _)| r != row_idx) {
+                            b.push((row_idx, c2_idx));
+                        }
+                    }
+                }
+            }
+
+            if seen_partners.is_empty() {
+                continue;
+            }
+
+            // Step 1 (m = 1 -> 2): pick partner maximizing matched row count (require >= 4 => delta >= 2).
+            let mut best_idx = usize::MAX;
+            let mut best_cnt = 3usize; // strictly > 3 => n >= 4 => delta >= 2
+            for (bi, b) in buckets.iter().enumerate() {
+                if b.len() > best_cnt {
+                    best_cnt = b.len();
+                    best_idx = bi;
+                }
+            }
+            if best_idx == usize::MAX {
+                continue;
+            }
+
+            let mut used_partner = vec![false; seen_partners.len()];
+            used_partner[best_idx] = true;
+            let mut l_set: Vec<u32> = vec![l0, seen_partners[best_idx]];
+            active_rows.clear();
+            active_rows.resize(base_rows.len(), false);
+            row_cids.clear();
+            for &(r, c2) in &buckets[best_idx] {
+                active_rows[r] = true;
+                row_cids.push((r, vec![base_rows[r], c2]));
+            }
+
+            // Step 2 (m >= 2 -> m + 1): greedily grow L while net clause reduction strictly rises.
+            loop {
+                let m = l_set.len();
+                let n_cur = row_cids.len();
+                let delta_cur = (m * n_cur) as isize - (m + n_cur) as isize;
+                let mut next_bi = usize::MAX;
+                let mut next_cnt = 1usize; // need >= 2
+                let mut next_delta = delta_cur;
+                for (bi, b) in buckets.iter().enumerate() {
+                    if used_partner[bi] || b.len() < 2 {
+                        continue;
+                    }
+                    let mut cnt = 0usize;
+                    for &(r, _) in b {
+                        if active_rows[r] {
+                            cnt += 1;
+                        }
+                    }
+                    if cnt >= 2 {
+                        let d = ((m + 1) * cnt) as isize - (m + 1 + cnt) as isize;
+                        if d > next_delta || (d == next_delta && next_bi != usize::MAX && cnt > next_cnt) {
+                            next_delta = d;
+                            next_cnt = cnt;
+                            next_bi = bi;
+                        }
+                    }
+                }
+                if next_bi == usize::MAX {
+                    break;
+                }
+                used_partner[next_bi] = true;
+                l_set.push(seen_partners[next_bi]);
+                // Intersect surviving rows with `buckets[next_bi]`.
+                let b = &buckets[next_bi];
+                let mut b_pos = 0usize;
+                let mut keep_w = 0usize;
+                for r_i in 0..row_cids.len() {
+                    let target_r = row_cids[r_i].0;
+                    while b_pos < b.len() && b[b_pos].0 < target_r {
+                        b_pos += 1;
+                    }
+                    if b_pos < b.len() && b[b_pos].0 == target_r {
+                        let c2 = b[b_pos].1;
+                        row_cids[r_i].1.push(c2);
+                        if keep_w != r_i {
+                            row_cids.swap(keep_w, r_i);
+                        }
+                        keep_w += 1;
+                    } else {
+                        active_rows[target_r] = false;
+                    }
+                }
+                row_cids.truncate(keep_w);
+            }
+
+            let m = l_set.len();
+            let n_rows = row_cids.len();
+            if m < 2 || n_rows < 2 || m * n_rows < m + n_rows + 2 {
+                continue;
+            }
+
+            // Safety check: verify all m*n matched clauses are distinct and still live.
+            cur_cid_stamp = cur_cid_stamp.wrapping_add(1);
+            if cur_cid_stamp == 0 {
+                cid_stamp.fill(0);
+                cur_cid_stamp = 1;
+            }
+            let mut valid = true;
+            'check: for &(_, ref cids) in &row_cids {
+                for &cid in cids {
+                    if f_clauses[cid].deleted || cid_stamp[cid] == cur_cid_stamp {
+                        valid = false;
+                        break 'check;
+                    }
+                    cid_stamp[cid] = cur_cid_stamp;
+                }
+            }
+            if !valid {
+                continue;
+            }
+
+            // Commit factor: allocate fresh internal extension variable `x`.
+            let x = self.alloc_fresh_ext_var();
+            let pos_x = x << 1;
+            let neg_x = pos_x | 1;
+            occ.push(Vec::new());
+            occ.push(Vec::new());
+            partner_stamp.push(0);
+            partner_stamp.push(0);
+            partner_bucket.push(usize::MAX);
+            partner_bucket.push(usize::MAX);
+
+            // Mark all m*n matched clauses deleted.
+            for &(_, ref cids) in &row_cids {
+                for &cid in cids {
+                    f_clauses[cid].deleted = true;
+                }
+            }
+
+            // Add m binary clauses: (x | l) for each l in L.
+            for &l in &l_set {
+                let (a, b) = if pos_x < l { (pos_x, l) } else { (l, pos_x) };
+                let lits = vec![a, b];
+                let sig = clause_signature(&lits);
+                let new_cid = f_clauses.len();
+                occ[a as usize].push(new_cid);
+                occ[b as usize].push(new_cid);
+                f_clauses.push(FactorClause {
+                    lits,
+                    sig,
+                    deleted: false,
+                    orig_cref: u32::MAX - 1,
+                });
+                cid_stamp.push(0);
+            }
+
+            // Add n quotient clauses: (~x | Q_j) for each Q_j in Q.
+            for &(r, _) in &row_cids {
+                let base_cid = base_rows[r];
+                let mut q_lits = Vec::with_capacity(f_clauses[base_cid].lits.len());
+                q_lits.push(neg_x);
+                for &l in &f_clauses[base_cid].lits {
+                    if l != l0 {
+                        q_lits.push(l);
+                    }
+                }
+                q_lits.sort_unstable();
+                let sig = clause_signature(&q_lits);
+                let new_cid = f_clauses.len();
+                for &l in &q_lits {
+                    occ[l as usize].push(new_cid);
+                }
+                f_clauses.push(FactorClause {
+                    lits: q_lits,
+                    sig,
+                    deleted: false,
+                    orig_cref: u32::MAX - 1,
+                });
+                cid_stamp.push(0);
+            }
+
+            clauses_saved += m * n_rows - (m + n_rows);
+            factored_now += 1;
+
+            // Queue fresh literals and remaining l0 for cascading factoring.
+            if occ[neg_x as usize].len() >= 3 {
+                seed_queue.push_back(neg_x);
+            }
+            if occ[l0_idx].iter().filter(|&&cid| !f_clauses[cid].deleted).count() >= 3 {
+                seed_queue.push_back(l0);
+            }
+        }
+
+        if trace_factor {
+            eprintln!(
+                "  [factor r{} @{}] new_ext={} saved_clauses={} ticks={}",
+                self.factor_rounds, self.conflicts, factored_now, clauses_saved, ticks
+            );
+        }
+
+        if factored_now == 0 {
+            self.factor_rounds += 1;
+            let base_delta = (25_000u64 << (self.factor_rounds.min(4) as u32)).min(250_000);
+            let delta = (base_delta as f64 * self.cfg.inproc_scale) as u64;
+            self.factor_limit = self.conflicts + delta.max(2000);
+            return 0;
+        }
+
+        // Flush deletions back to arena and binary watches.
+        let mut del_bins: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        for fc in &f_clauses {
+            if !fc.deleted {
+                continue;
+            }
+            if fc.orig_cref == u32::MAX {
+                debug_assert_eq!(fc.lits.len(), 2);
+                del_bins.insert((fc.lits[0], fc.lits[1]));
+            } else if fc.orig_cref < u32::MAX - 1 {
+                self.arena[fc.orig_cref as usize + 1] |= FLAG_DELETED;
+            }
+        }
+        if !del_bins.is_empty() {
+            let mut total_entries = 0usize;
+            for p in 0..(2 * self.n_vars) as u32 {
+                let a = p ^ 1;
+                let bw = &mut self.bin_watches[p as usize];
+                bw.retain(|&b| {
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    !del_bins.contains(&key)
+                });
+                total_entries += bw.len();
+            }
+            self.bin_clause_count = total_entries / 2;
+        }
+
+        // Insert surviving newly created factor clauses.
+        for fc in &f_clauses {
+            if fc.deleted || fc.orig_cref != (u32::MAX - 1) {
+                continue;
+            }
+            match fc.lits.len() {
+                0 => {
+                    self.ok = false;
+                    return factored_now;
+                }
+                1 => {
+                    if self.eval(fc.lits[0]) == 0 {
+                        self.enqueue(fc.lits[0], Reason::DECISION);
+                    }
+                }
+                2 => self.attach_binary_dedup(fc.lits[0], fc.lits[1]),
+                _ => {
+                    let cref = self.arena.len() as u32;
+                    self.arena.push(fc.lits.len() as u32);
+                    self.arena.push(pack_meta(0, 0, 0));
+                    self.arena.extend_from_slice(&fc.lits);
+                    self.clause_refs.push(cref);
+                }
+            }
+        }
+
+        self.factored_vars += factored_now as u64;
+        self.compact_clauses_level0();
+        if !self.ok || self.propagate().is_some() {
+            self.ok = false;
+            return factored_now;
+        }
+
+        self.factor_rounds += 1;
+        let base_delta = (12_000u64 << (self.factor_rounds.min(4) as u32)).min(200_000);
+        let delta = (base_delta as f64 * self.cfg.inproc_scale) as u64;
+        self.factor_limit = self.conflicts + delta.max(2000);
+        factored_now
+    }
+}
+
+/// Given two sorted slices `d1` and `d2` of equal length where `l0` appears in `d1`,
+/// returns `Some(l')` iff `d1 \ {l0} == d2 \ {l'}` (exact single-literal difference).
+#[inline]
+fn single_diff_lit(d1: &[u32], l0: u32, d2: &[u32]) -> Option<u32> {
+    let n = d1.len();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut skipped_l0 = false;
+    let mut found: Option<u32> = None;
+    while i < n && j < n {
+        let a = d1[i];
+        if a == l0 {
+            skipped_l0 = true;
+            i += 1;
+            continue;
+        }
+        let b = d2[j];
+        if a == b {
+            i += 1;
+            j += 1;
+        } else if a > b {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(b);
+            j += 1;
+        } else {
+            return None;
+        }
+    }
+    if !skipped_l0 {
+        if i < n && d1[i] == l0 {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    if i != n {
+        return None;
+    }
+    while j < n {
+        if found.is_some() {
+            return None;
+        }
+        found = Some(d2[j]);
+        j += 1;
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sat_core::{Lit, SolveBudget, SolveStatus, SolverConfig};
+
+    #[test]
+    fn test_run_factor_explicit_4x5_biclique() {
+        let mut cfg = SolverConfig::default();
+        cfg.enable_factor = true;
+        let mut s = Solver::new(14, cfg);
+        let mut orig_clauses: Vec<Vec<Lit>> = Vec::new();
+        // L = {0, 1, 2, 3}, Q = {(4, ~5), (6, ~7), (8, ~9), (10, ~11), (12, ~13)}
+        for i in 0..4u32 {
+            for j in 0..5u32 {
+                let cl = vec![
+                    Lit::from_var(i, false),
+                    Lit::from_var(4 + 2 * j, false),
+                    Lit::from_var(5 + 2 * j, true),
+                ];
+                s.add_clause(&cl);
+                orig_clauses.push(cl);
+            }
+        }
+        assert_eq!(s.clause_refs.len(), 20);
+        let factored = s.run_factor();
+        assert_eq!(factored, 1, "expected exactly 1 factored extension variable");
+        assert_eq!(s.stats().factored_vars, 1);
+        assert_eq!(s.num_vars(), 14, "external num_vars() must remain 14");
+        assert_eq!(s.n_vars, 15, "internal n_vars must include the 1 fresh ext var");
+        assert_eq!(s.bin_clause_count, 4, "expected 4 binary clauses (x | l)");
+        assert_eq!(s.clause_refs.len(), 5, "expected 5 quotient clauses (~x | Q_j)");
+
+        // Adding a new external variable ID 14 must NOT collide with internal ext var 14!
+        let new_ext_cl = vec![Lit::from_var(14, false)];
+        s.add_clause(&new_ext_cl);
+        orig_clauses.push(new_ext_cl);
+        assert_eq!(s.num_vars(), 15);
+        assert_eq!(s.n_vars, 16);
+
+        let st = s.solve(SolveBudget::default());
+        assert_eq!(st, SolveStatus::Sat);
+        for cl in &orig_clauses {
+            assert!(cl.iter().any(|&l| s.value(l) == Some(true)), "clause violated");
+        }
+    }
+
+    #[test]
+    fn test_run_factor_unsat_biclique() {
+        let mut s = Solver::new(10, SolverConfig::default());
+        // L = {0, 1, 2}, Q = {3, 4, 5, 6}: 3x4 = 12 binary clauses -> 3 + 4 = 7
+        for i in 0..3u32 {
+            for j in 3..7u32 {
+                s.add_clause(&[Lit::from_var(i, false), Lit::from_var(j, false)]);
+            }
+        }
+        assert_eq!(s.bin_clause_count, 12);
+        let factored = s.run_factor();
+        assert_eq!(factored, 1);
+        assert_eq!(s.bin_clause_count, 7);
+
+        // Negate all L and one Q -> UNSAT!
+        for i in 0..3u32 {
+            s.add_clause(&[Lit::from_var(i, true)]);
+        }
+        s.add_clause(&[Lit::from_var(3, true)]);
+        assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
     }
 }
 
@@ -1962,6 +2732,23 @@ fn detect_gate<'a, F>(
 where
     F: Fn(usize) -> &'a [u32],
 {
+    // 0. Equivalence gate: `v <=> a`
+    //    pos: (v, ~a), neg: (~v, a)
+    for &pcid in pos {
+        let pl = get_lits(pcid);
+        if pl.len() != 2 {
+            continue;
+        }
+        let other = if pl[0] == pos_lit { pl[1] } else { pl[0] };
+        let target = other ^ 1;
+        if let Some(&ncid) = neg.iter().find(|&&nid| {
+            let nl = get_lits(nid);
+            nl.len() == 2 && (nl[0] == target || nl[1] == target)
+        }) {
+            return Some((vec![pcid], vec![ncid]));
+        }
+    }
+
     // 1. AND gate: `v <=> a_1 & ... & a_k`
     //    One clause in `pos`: (v, ~a_1, ..., ~a_k)
     //    k binary clauses in `neg`: (~v, a_i)
@@ -2113,6 +2900,89 @@ where
                         return Some((vec![p1, p2], vec![n1_cid, n2_cid]));
                     }
                 }
+            }
+        }
+    }
+
+    // 5. 3-input XOR gate: `v <=> a ^ b ^ c` (4 clauses of len 4 in `pos` and 4 in `neg`)
+    if pos.len() >= 4 && neg.len() >= 4 {
+        for &p0 in pos {
+            let c0 = get_lits(p0);
+            if c0.len() != 4 {
+                continue;
+            }
+            let mut vars = [0u32; 3];
+            let mut vi = 0;
+            let mut base_pol = 0u32;
+            for &l in c0 {
+                if l != pos_lit {
+                    vars[vi] = l >> 1;
+                    base_pol ^= l & 1;
+                    vi += 1;
+                }
+            }
+            if vars[0] == vars[1] || vars[0] == vars[2] || vars[1] == vars[2] {
+                continue;
+            }
+            let mut g_pos = Vec::with_capacity(4);
+            let mut g_neg = Vec::with_capacity(4);
+            let mut pos_mask = 0u8;
+            let mut neg_mask = 0u8;
+            for &pid in pos {
+                let c = get_lits(pid);
+                if c.len() != 4 {
+                    continue;
+                }
+                let mut cnt = 0;
+                let mut pol = 0u32;
+                let mut bits = 0u8;
+                for &l in c {
+                    if l != pos_lit {
+                        if let Some(pos_idx) = vars.iter().position(|&vv| vv == (l >> 1)) {
+                            cnt += 1;
+                            pol ^= l & 1;
+                            bits |= ((l & 1) as u8) << pos_idx;
+                        }
+                    }
+                }
+                if cnt == 3 && pol == base_pol && (pos_mask & (1u8 << bits)) == 0 {
+                    pos_mask |= 1u8 << bits;
+                    g_pos.push(pid);
+                    if g_pos.len() == 4 {
+                        break;
+                    }
+                }
+            }
+            if g_pos.len() != 4 {
+                continue;
+            }
+            for &nid in neg {
+                let c = get_lits(nid);
+                if c.len() != 4 {
+                    continue;
+                }
+                let mut cnt = 0;
+                let mut pol = 0u32;
+                let mut bits = 0u8;
+                for &l in c {
+                    if l != neg_lit {
+                        if let Some(pos_idx) = vars.iter().position(|&vv| vv == (l >> 1)) {
+                            cnt += 1;
+                            pol ^= l & 1;
+                            bits |= ((l & 1) as u8) << pos_idx;
+                        }
+                    }
+                }
+                if cnt == 3 && pol == (base_pol ^ 1) && (neg_mask & (1u8 << bits)) == 0 {
+                    neg_mask |= 1u8 << bits;
+                    g_neg.push(nid);
+                    if g_neg.len() == 4 {
+                        break;
+                    }
+                }
+            }
+            if g_neg.len() == 4 && (pos_mask | neg_mask) == 0xFF {
+                return Some((g_pos, g_neg));
             }
         }
     }
