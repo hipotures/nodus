@@ -150,6 +150,11 @@ pub struct SolverConfig {
     pub activity_jitter: f64,
     pub inproc_scale: f64,
     pub mode_span_init: u64,
+    pub enable_shrink: bool,
+    pub enable_reason_bump: bool,
+    /// Chronological backtracking threshold (`conflict_lvl - jump_lvl > chrono_threshold`).
+    /// Set to `u32::MAX` to disable chronological backtracking.
+    pub chrono_threshold: u32,
 }
 
 impl Default for SolverConfig {
@@ -173,6 +178,9 @@ impl Default for SolverConfig {
             activity_jitter: 0.0,
             inproc_scale: 1.0,
             mode_span_init: 1000,
+            enable_shrink: true,
+            enable_reason_bump: false,
+            chrono_threshold: 100,
         }
     }
 }
@@ -214,7 +222,13 @@ pub struct SolverStats {
     pub shared_exported: u64,
     pub agg_propagations: u64,
     pub agg_conflicts: u64,
+    pub agg_decisions: u64,
+    pub agg_restarts: u64,
+    pub agg_viv_strengthened: u64,
+    pub agg_xor_props: u64,
     pub active_threads: usize,
+    pub shrink_removed: u64,
+    pub chrono_backtracks: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -624,7 +638,12 @@ impl VarHeap {
 
     #[inline]
     fn bump(&mut self, v: usize, sift: bool) {
-        self.activity[v] += self.var_inc;
+        self.bump_scaled(v, 1.0, sift);
+    }
+
+    #[inline]
+    fn bump_scaled(&mut self, v: usize, scale: f64, sift: bool) {
+        self.activity[v] += self.var_inc * scale;
         if self.activity[v] > 1e100 {
             for a in &mut self.activity {
                 *a *= 1e-100;
@@ -716,6 +735,12 @@ pub struct Solver {
     add_buf: Vec<u32>,
     lbd_stamp: Vec<u32>,
     stamp_id: u32,
+    shrink_mark: Vec<u32>,
+    shrink_stamp: u32,
+    shrink_buf: Vec<u32>,
+    has_out_of_order_levels: bool,
+    shrink_removed: u64,
+    chrono_backtracks: u64,
     failed_assumps: Vec<Lit>,
 
     // Inprocessing state & model reconstruction
@@ -813,6 +838,10 @@ pub struct Solver {
     shared_exported: u64,
     hub_reported_confs: u64,
     hub_reported_props: u64,
+    hub_reported_decisions: u64,
+    hub_reported_restarts: u64,
+    hub_reported_viv: u64,
+    hub_reported_xor: u64,
     hub_reported_shared: u64,
 
     // Phase 4 Visualis v1 telemetry publisher (None when disabled)
@@ -876,6 +905,12 @@ impl Solver {
             add_buf: Vec::with_capacity(64),
             lbd_stamp: vec![0; n_vars + 1],
             stamp_id: 0,
+            shrink_mark: vec![0; n_vars],
+            shrink_stamp: 0,
+            shrink_buf: Vec::with_capacity(64),
+            has_out_of_order_levels: false,
+            shrink_removed: 0,
+            chrono_backtracks: 0,
             failed_assumps: Vec::new(),
             frozen: vec![0; n_vars],
             eliminated: vec![false; n_vars],
@@ -961,6 +996,10 @@ impl Solver {
             shared_exported: 0,
             hub_reported_confs: 0,
             hub_reported_props: 0,
+            hub_reported_decisions: 0,
+            hub_reported_restarts: 0,
+            hub_reported_viv: 0,
+            hub_reported_xor: 0,
             hub_reported_shared: 0,
             telemetry: None,
         };
@@ -1109,6 +1148,7 @@ impl Solver {
         }
         self.seen.resize(n_vars, 0);
         self.lbd_stamp.resize(n_vars + 1, 0);
+        self.shrink_mark.resize(n_vars, 0);
         self.frozen.resize(n_vars, 0);
         self.eliminated.resize(n_vars, false);
         self.xor_watches.resize_with(n_vars, Vec::new);
@@ -1645,12 +1685,25 @@ impl Solver {
                 self.conflicts += 1;
                 self.confs_since_restart += 1;
 
-                if self.decision_level() == 0 {
+                // Under chronological backtracking, a conflict clause may be falsified
+                // entirely at a level strictly below `decision_level()`.
+                let confl_lvl = if self.has_out_of_order_levels {
+                    self.conflict_level(&confl)
+                } else {
+                    self.decision_level()
+                };
+                if confl_lvl == 0 {
+                    if self.decision_level() > 0 {
+                        self.backtrack(0);
+                    }
                     if PROOF {
                         self.log_level0_props_and_conflict(pre_prop_len, Some(&confl));
                     }
                     self.ok = false;
                     return SolveStatus::Unsat;
+                }
+                if confl_lvl < self.decision_level() {
+                    self.backtrack(confl_lvl);
                 }
 
                 // Check resource budgets and portfolio cancellation.
@@ -1682,8 +1735,27 @@ impl Solver {
                 }
 
                 self.snapshot_phases();
-                let (bt_level, lbd) = self.analyze::<PROOF>(confl);
+                let (jump_level, lbd) = self.analyze::<PROOF>(confl);
+
+                // Chronological backtracking (Nadel & Ryvchin / Kissat):
+                // when `confl_lvl - jump_level > chrono_threshold`, backtrack to `confl_lvl - 1`
+                // while assigning the asserting literal at its true logical level `jump_level`.
+                let use_chrono = !PROOF
+                    && eff_assumps.is_empty()
+                    && !self.has_xor_matrices
+                    && self.cfg.chrono_threshold < u32::MAX
+                    && confl_lvl > jump_level
+                    && (confl_lvl - jump_level) > self.cfg.chrono_threshold;
+                let bt_level = if use_chrono {
+                    self.chrono_backtracks += 1;
+                    confl_lvl - 1
+                } else {
+                    jump_level
+                };
                 self.backtrack(bt_level);
+                if use_chrono {
+                    self.has_out_of_order_levels = true;
+                }
 
                 let a_fast = 1.0 / (self.conflicts.min(33) as f64);
                 let a_slow = 1.0 / (self.conflicts.min(10_000) as f64);
@@ -1712,7 +1784,7 @@ impl Solver {
                 match self.learnt.len() {
                     1 => {
                         let u = self.learnt[0];
-                        self.enqueue(u, Reason::DECISION);
+                        self.enqueue_at_level(u, Reason::DECISION, 0);
                         if PROOF {
                             self.unit_id[(u >> 1) as usize] = learnt_id;
                         }
@@ -1724,14 +1796,14 @@ impl Solver {
                         } else {
                             self.attach_binary_dedup(l0, l1);
                         }
-                        self.enqueue(l0, Reason::binary(l1));
+                        self.enqueue_at_level(l0, Reason::binary(l1), jump_level);
                     }
                     _ => {
                         let l0 = self.learnt[0];
                         let l1 = self.learnt[1];
                         let cref = self.add_clause_arena_from_learnt::<PROOF>(lbd, learnt_id);
                         self.attach_clause(cref, l0, l1);
-                        self.enqueue(l0, Reason::clause(cref));
+                        self.enqueue_at_level(l0, Reason::clause(cref), jump_level);
                     }
                 }
 
@@ -1787,18 +1859,13 @@ impl Solver {
                     if self.telemetry.is_some() {
                         let mut st = self.stats();
                         if let Some(ref hub) = self.clause_hub {
-                            let lc = hub.live_conflicts.load(Ordering::Relaxed);
-                            let lp = hub.live_props.load(Ordering::Relaxed);
-                            let ls = hub.live_shared_imported.load(Ordering::Relaxed);
-                            if lc > st.conflicts {
-                                st.conflicts = lc;
-                            }
-                            if lp > st.propagations {
-                                st.propagations = lp;
-                            }
-                            if ls > st.shared_imported {
-                                st.shared_imported = ls;
-                            }
+                            st.conflicts = st.conflicts.max(hub.live_conflicts.load(Ordering::Relaxed));
+                            st.propagations = st.propagations.max(hub.live_props.load(Ordering::Relaxed));
+                            st.decisions = st.decisions.max(hub.live_decisions.load(Ordering::Relaxed));
+                            st.restarts = st.restarts.max(hub.live_restarts.load(Ordering::Relaxed));
+                            st.viv_strengthened = st.viv_strengthened.max(hub.live_viv_strengthened.load(Ordering::Relaxed));
+                            st.xor_props = st.xor_props.max(hub.live_xor_props.load(Ordering::Relaxed));
+                            st.shared_imported = st.shared_imported.max(hub.live_shared_imported.load(Ordering::Relaxed));
                         }
                         if let Some(ref mut pub_) = self.telemetry {
                             let _ = pub_.maybe_emit_running(&st);
@@ -1810,13 +1877,25 @@ impl Solver {
                         if let Some(ref hub) = self.clause_hub {
                             let dc = self.conflicts.saturating_sub(self.hub_reported_confs);
                             let dp = self.propagations.saturating_sub(self.hub_reported_props);
-                            let ds = self.shared_imported.saturating_sub(self.hub_reported_shared);
                             if dc >= 1000 || dp >= 100_000 {
+                                let dd = self.decisions.saturating_sub(self.hub_reported_decisions);
+                                let dr = self.restarts.saturating_sub(self.hub_reported_restarts);
+                                let dv = self.viv_strengthened.saturating_sub(self.hub_reported_viv);
+                                let dx = self.xor_props.saturating_sub(self.hub_reported_xor);
+                                let ds = self.shared_imported.saturating_sub(self.hub_reported_shared);
                                 hub.live_conflicts.fetch_add(dc, Ordering::Relaxed);
                                 hub.live_props.fetch_add(dp, Ordering::Relaxed);
+                                hub.live_decisions.fetch_add(dd, Ordering::Relaxed);
+                                hub.live_restarts.fetch_add(dr, Ordering::Relaxed);
+                                hub.live_viv_strengthened.fetch_add(dv, Ordering::Relaxed);
+                                hub.live_xor_props.fetch_add(dx, Ordering::Relaxed);
                                 hub.live_shared_imported.fetch_add(ds, Ordering::Relaxed);
                                 self.hub_reported_confs = self.conflicts;
                                 self.hub_reported_props = self.propagations;
+                                self.hub_reported_decisions = self.decisions;
+                                self.hub_reported_restarts = self.restarts;
+                                self.hub_reported_viv = self.viv_strengthened;
+                                self.hub_reported_xor = self.xor_props;
                                 self.hub_reported_shared = self.shared_imported;
                             }
                         }
@@ -2179,7 +2258,13 @@ impl Solver {
             shared_exported: self.shared_exported,
             agg_propagations: self.propagations,
             agg_conflicts: self.conflicts,
+            agg_decisions: self.decisions,
+            agg_restarts: self.restarts,
+            agg_viv_strengthened: self.viv_strengthened,
+            agg_xor_props: self.xor_props,
             active_threads: 1,
+            shrink_removed: self.shrink_removed,
+            chrono_backtracks: self.chrono_backtracks,
         }
     }
 
@@ -2203,14 +2288,39 @@ impl Solver {
 
     #[inline]
     pub(crate) fn enqueue(&mut self, lit: u32, reason: Reason) {
+        let lvl = self.decision_level();
+        self.enqueue_at_level(lit, reason, lvl);
+    }
+
+    #[inline]
+    fn enqueue_at_level(&mut self, lit: u32, reason: Reason, level: u32) {
         let v = (lit >> 1) as usize;
         self.values[lit as usize] = 1;
         self.values[(lit ^ 1) as usize] = -1;
-        self.vardata[v] = VarData {
-            level: self.decision_level(),
-            reason,
-        };
+        self.vardata[v] = VarData { level, reason };
         self.trail.push(lit);
+    }
+
+    fn conflict_level(&self, confl: &Conflict) -> u32 {
+        match *confl {
+            Conflict::Binary(a, b) => self.vardata[(a >> 1) as usize]
+                .level
+                .max(self.vardata[(b >> 1) as usize].level),
+            Conflict::Clause(cref) => {
+                let base = cref as usize;
+                let len = self.arena[base] as usize;
+                let start = base + CLAUSE_HDR_WORDS;
+                let mut mx = 0u32;
+                for k in 0..len {
+                    let lv = self.vardata[(self.arena[start + k] >> 1) as usize].level;
+                    if lv > mx {
+                        mx = lv;
+                    }
+                }
+                mx
+            }
+            Conflict::Xor(_, _) => self.decision_level(),
+        }
     }
 
     #[allow(dead_code)]
@@ -2465,7 +2575,7 @@ impl Solver {
 
     fn compute_reuse_level(&mut self) -> u32 {
         let cur_lvl = self.decision_level();
-        if cur_lvl == 0 {
+        if cur_lvl == 0 || self.has_out_of_order_levels {
             return 0;
         }
         if self.stable {
@@ -2496,6 +2606,35 @@ impl Solver {
             return;
         }
         let limit = self.trail_lim[target_level as usize];
+        if self.has_out_of_order_levels {
+            let mut keep_w = limit;
+            for i in limit..self.trail.len() {
+                let lit = self.trail[i];
+                let v = (lit >> 1) as usize;
+                if self.vardata[v].level <= target_level {
+                    self.trail[keep_w] = lit;
+                    keep_w += 1;
+                } else {
+                    self.saved_phase[v] = if (lit & 1) == 0 { 1 } else { -1 };
+                    self.values[v << 1] = 0;
+                    self.values[(v << 1) | 1] = 0;
+                    self.vmtf.on_unassign(v);
+                    if self.stable {
+                        self.heap.insert(v as u32);
+                    }
+                }
+            }
+            self.trail.truncate(keep_w);
+            self.trail_lim.truncate(target_level as usize);
+            // Re-propagate any kept literals that moved into `limit..keep_w`.
+            self.qhead = limit;
+            self.qhead_bin = limit;
+            self.qhead_xor = limit;
+            if target_level == 0 {
+                self.has_out_of_order_levels = false;
+            }
+            return;
+        }
         let trail = &self.trail[limit..];
         if self.stable {
             for &lit in trail.iter().rev() {
@@ -2817,6 +2956,197 @@ impl Solver {
         }
     }
 
+    #[inline]
+    fn next_shrink_stamp(&mut self) -> u32 {
+        self.shrink_stamp = self.shrink_stamp.wrapping_add(1);
+        if self.shrink_stamp == 0 {
+            self.shrink_mark.fill(0);
+            self.shrink_stamp = 1;
+        }
+        self.shrink_stamp
+    }
+
+    /// CaDiCaL/Kissat block-wise clause shrinking: for each decision level `lvl`
+    /// containing `>= 2` literals in `self.learnt[1..]`, resolve them backward along
+    /// `self.trail` within level `lvl` down to a single level-local UIP whenever all
+    /// off-level dependencies are already covered by `self.learnt` or level 0.
+    fn shrink_learnt_clause(&mut self) {
+        if self.learnt.len() <= 2 {
+            return;
+        }
+        // Sort a scratch copy of `learnt[1..]` by level descending so we NEVER disturb
+        // `self.learnt` order (and VMTF bump order) unless at least one block shrinks.
+        let mut sorted: Vec<u32> = self.learnt[1..].to_vec();
+        let vardata = &self.vardata;
+        sorted.sort_unstable_by(|&a, &b| {
+            vardata[(b >> 1) as usize]
+                .level
+                .cmp(&vardata[(a >> 1) as usize].level)
+        });
+
+        let keep_stamp = self.next_shrink_stamp();
+        for &l in &self.learnt {
+            self.shrink_mark[(l >> 1) as usize] = keep_stamp;
+        }
+
+        self.shrink_buf.clear();
+        self.shrink_buf.push(self.learnt[0]);
+
+        let mut i = 0usize;
+        let n = sorted.len();
+        let mut any_shrunk = false;
+        while i < n {
+            let lvl = self.vardata[(sorted[i] >> 1) as usize].level;
+            let mut j = i + 1;
+            while j < n && self.vardata[(sorted[j] >> 1) as usize].level == lvl {
+                j += 1;
+            }
+            let block_len = j - i;
+            if block_len < 2 || lvl == 0 || (lvl as usize) > self.trail_lim.len() {
+                self.shrink_buf.extend_from_slice(&sorted[i..j]);
+                i = j;
+                continue;
+            }
+
+            // Try to shrink block `sorted[i..j]` at level `lvl` to a single level-local UIP.
+            let blk_stamp = self.next_shrink_stamp();
+            for &l in &sorted[i..j] {
+                self.shrink_mark[(l >> 1) as usize] = blk_stamp;
+            }
+            let lvl_start = self.trail_lim[(lvl - 1) as usize];
+            let lvl_end = if (lvl as usize) < self.trail_lim.len() {
+                self.trail_lim[lvl as usize]
+            } else {
+                self.trail.len()
+            };
+
+            let mut open = block_len;
+            let mut shrunk_uip: Option<u32> = None;
+            let mut aborted = false;
+
+            for idx in (lvl_start..lvl_end).rev() {
+                let p = unsafe { *self.trail.get_unchecked(idx) };
+                let v = (p >> 1) as usize;
+                if unsafe { *self.shrink_mark.get_unchecked(v) } != blk_stamp {
+                    continue;
+                }
+                open -= 1;
+                if open == 0 {
+                    shrunk_uip = Some(p ^ 1);
+                    break;
+                }
+                let r = self.vardata[v].reason;
+                if r.is_decision() || r.is_xor() {
+                    aborted = true;
+                    break;
+                }
+                if r.is_binary() {
+                    let q = r.payload();
+                    let u = (q >> 1) as usize;
+                    let ulv = self.vardata[u].level;
+                    if ulv == 0 {
+                        continue;
+                    }
+                    if ulv == lvl {
+                        if self.shrink_mark[u] != blk_stamp {
+                            self.shrink_mark[u] = blk_stamp;
+                            open += 1;
+                        }
+                    } else if ulv > lvl || self.shrink_mark[u] != keep_stamp {
+                        aborted = true;
+                        break;
+                    }
+                } else {
+                    let base = r.payload() as usize;
+                    let len = self.arena[base] as usize;
+                    let start = base + CLAUSE_HDR_WORDS;
+                    for k in 1..len {
+                        let q = unsafe { *self.arena.get_unchecked(start + k) };
+                        let u = (q >> 1) as usize;
+                        let ulv = self.vardata[u].level;
+                        if ulv == 0 {
+                            continue;
+                        }
+                        if ulv == lvl {
+                            if self.shrink_mark[u] != blk_stamp {
+                                self.shrink_mark[u] = blk_stamp;
+                                open += 1;
+                            }
+                        } else if ulv > lvl || self.shrink_mark[u] != keep_stamp {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                    if aborted {
+                        break;
+                    }
+                }
+            }
+
+            if !aborted {
+                if let Some(uip) = shrunk_uip {
+                    self.shrink_buf.push(uip);
+                    let uv = (uip >> 1) as usize;
+                    self.shrink_mark[uv] = keep_stamp;
+                    if self.seen[uv] == 0 {
+                        self.seen[uv] = 1;
+                        self.seen_list.push(uv);
+                    }
+                    self.shrink_removed += (block_len - 1) as u64;
+                    any_shrunk = true;
+                    i = j;
+                    continue;
+                }
+            }
+            // Aborted: restore original block literals and their keep_stamp.
+            for &l in &sorted[i..j] {
+                self.shrink_mark[(l >> 1) as usize] = keep_stamp;
+            }
+            self.shrink_buf.extend_from_slice(&sorted[i..j]);
+            i = j;
+        }
+
+        if any_shrunk && self.shrink_buf.len() < self.learnt.len() {
+            self.learnt.clear();
+            self.learnt.extend_from_slice(&self.shrink_buf);
+        }
+    }
+
+    /// Kissat-style reason-side VSIDS bumping: bump non-level-0 literals appearing in the
+    /// reason clauses of the remaining literals in `self.learnt[1..]` at 0.5x weight.
+    fn bump_reason_literals(&mut self) {
+        let stable = self.stable;
+        let n = self.learnt.len();
+        for idx in 1..n {
+            let q = self.learnt[idx];
+            let v = (q >> 1) as usize;
+            let r = self.vardata[v].reason;
+            if r.is_decision() || r.is_xor() {
+                continue;
+            }
+            if r.is_binary() {
+                let u = (r.payload() >> 1) as usize;
+                if self.vardata[u].level > 0 && self.seen[u] == 0 {
+                    self.seen[u] = 7;
+                    self.seen_list.push(u);
+                    self.heap.bump_scaled(u, 0.5, stable);
+                }
+            } else {
+                let base = r.payload() as usize;
+                let len = self.arena[base] as usize;
+                let start = base + CLAUSE_HDR_WORDS;
+                for k in 1..len {
+                    let u = (self.arena[start + k] >> 1) as usize;
+                    if self.vardata[u].level > 0 && self.seen[u] == 0 {
+                        self.seen[u] = 7;
+                        self.seen_list.push(u);
+                        self.heap.bump_scaled(u, 0.5, stable);
+                    }
+                }
+            }
+        }
+    }
+
     fn analyze<const PROOF: bool>(&mut self, confl: Conflict) -> (u32, u16) {
         let cur_lvl = self.decision_level();
         self.learnt.clear();
@@ -2862,11 +3192,15 @@ impl Solver {
         }
 
         let mut idx = self.trail.len();
+        let ooo = self.has_out_of_order_levels;
         loop {
             let p = loop {
                 idx -= 1;
                 let cand = unsafe { *self.trail.get_unchecked(idx) };
-                if unsafe { *self.seen.get_unchecked((cand >> 1) as usize) } != 0 {
+                let cv = (cand >> 1) as usize;
+                if unsafe { *self.seen.get_unchecked(cv) } != 0
+                    && (!ooo || unsafe { self.vardata.get_unchecked(cv).level } == cur_lvl)
+                {
                     break cand;
                 }
             };
@@ -2910,8 +3244,11 @@ impl Solver {
 
                 // Fused single pass: OTFS match count + LBD promotion + see_lit.
                 let resolvent_other = counter + (self.learnt.len() - 1);
-                let check_otfs =
-                    !PROOF && !meta_is_deleted(meta) && len >= 3 && (len - 1) >= resolvent_other;
+                let check_otfs = !PROOF
+                    && !ooo
+                    && !meta_is_deleted(meta)
+                    && len >= 3
+                    && (len - 1) >= resolvent_other;
                 let is_learnt = meta_is_learnt(meta);
                 let old_lbd = meta_lbd(meta);
                 let update_lbd = is_learnt && old_lbd > 2;
@@ -2977,6 +3314,16 @@ impl Solver {
             } else {
                 unreachable!("counter > 0 reached decision");
             }
+        }
+
+        // Block-wise clause shrinking (CaDiCaL/Kissat) in Gear 2 when not in LRAT proof mode
+        // and trail levels are monotonic; followed by recursive minimization.
+        if !PROOF
+            && self.cfg.enable_shrink
+            && !self.has_out_of_order_levels
+            && self.conflicts >= self.cfg.gear2_conflict_threshold
+        {
+            self.shrink_learnt_clause();
         }
 
         // Recursive learnt-clause minimization with abstract level bitmask.
@@ -3075,6 +3422,9 @@ impl Solver {
                 let v = (lit >> 1) as usize;
                 self.vmtf.bump(v, false);
             }
+        }
+        if self.cfg.enable_reason_bump {
+            self.bump_reason_literals();
         }
 
         for &v in &self.seen_list {

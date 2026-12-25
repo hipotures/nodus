@@ -233,9 +233,13 @@ fn main() {
                 Vec::new()
             };
             if let Some(pub_) = ps.telemetry_mut() {
-                // Report aggregate 16-core totals on terminal portfolio telemetry.
+                // Report aggregate multi-thread totals on terminal portfolio telemetry.
                 st.conflicts = st.agg_conflicts.max(st.conflicts);
                 st.propagations = st.agg_propagations.max(st.propagations);
+                st.decisions = st.agg_decisions.max(st.decisions);
+                st.restarts = st.agg_restarts.max(st.restarts);
+                st.viv_strengthened = st.agg_viv_strengthened.max(st.viv_strengthened);
+                st.xor_props = st.agg_xor_props.max(st.xor_props);
                 let _ = pub_.emit_terminal(status, &st);
             }
             (status, st, mv)
