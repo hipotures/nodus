@@ -236,14 +236,13 @@ pub(crate) struct ClauseHub {
 impl ClauseHub {
     pub(crate) fn new(n_threads: usize) -> Self {
         let nt = n_threads.max(1);
-        // Scale per-worker export budget inversely with thread count above 8T and tighten
-        // to LBD <= 2 so 16T workers don't drown each other's watch lists.
-        let epoch_literal_budget = if nt <= 8 {
-            EPOCH_LITERAL_BUDGET
+        // Scale per-worker export budget inversely with thread count above 8T and keep
+        // sharing to units, binaries, and LBD <= 2 clauses so 16T workers stay cache-hot.
+        let (epoch_literal_budget, max_export_lbd) = if nt <= 8 {
+            (EPOCH_LITERAL_BUDGET, 3u16)
         } else {
-            (4800 / nt).clamp(200, 350)
+            ((4800 / nt).clamp(200, 350), 2u16)
         };
-        let max_export_lbd = if nt <= 8 { 3 } else { 2 };
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
             epoch_literal_budget,
@@ -357,176 +356,194 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
     cfg.activity_jitter = 1e-4;
 
     match tid % 16 {
-        // ---- Workers 0..7 (CCD0): strong, balanced Kissat-like profiles (all BVE + inproc + shrink + chrono) ----
+        // ---- Workers 0..7 (CCD0): orthogonal CDCL regimes tuned from Phase 1 ablations ----
         1 => {
-            // Stable-first, positive phase, Luby 64, decay 0.985.
+            // Stable-first, positive phase, Luby 64, decay 0.955, deep mode span.
             cfg.initial_stable = true;
             cfg.initial_phase = 1;
             cfg.luby_base = 64;
-            cfg.vsids_decay_stable = 0.985;
+            cfg.restart_min_confs = 10;
+            cfg.restart_lbd_factor = 0.90;
+            cfg.vsids_decay_stable = 0.955;
             cfg.vsids_decay_focused = 0.95;
+            cfg.mode_span_init = 2500;
             cfg.gear2_conflict_threshold = 1800;
         }
         2 => {
-            // Focused-first, faster Glucose restarts (35/0.84), decay 0.97, rephase 1.
+            // Focused-first, fast Glucose restarts (10/0.92), decay 0.95, rephase 1.
             cfg.initial_stable = false;
             cfg.initial_phase = -1;
-            cfg.restart_min_confs = 35;
-            cfg.restart_lbd_factor = 0.84;
-            cfg.vsids_decay_stable = 0.97;
+            cfg.restart_min_confs = 10;
+            cfg.restart_lbd_factor = 0.92;
+            cfg.vsids_decay_stable = 0.95;
             cfg.vsids_decay_focused = 0.94;
             cfg.rephase_offset = 1;
-            cfg.mode_span_init = 800;
+            cfg.mode_span_init = 1500;
         }
         3 => {
-            // Focused-first, patient Glucose (75/0.76), positive phase, decay 0.99.
+            // Focused-first, deep mode span (3500), positive phase, restarts 15/0.86.
             cfg.initial_stable = false;
             cfg.initial_phase = 1;
-            cfg.restart_min_confs = 75;
-            cfg.restart_lbd_factor = 0.76;
-            cfg.vsids_decay_stable = 0.99;
+            cfg.restart_min_confs = 15;
+            cfg.restart_lbd_factor = 0.86;
+            cfg.vsids_decay_stable = 0.96;
             cfg.gear2_conflict_threshold = 1200;
+            cfg.mode_span_init = 3500;
             cfg.rephase_offset = 2;
         }
         4 => {
-            // Stable-first, seeded alternating phase, Luby 128, decay 0.98, rephase 3.
+            // Stable-first, seeded alternating phase, Luby 96, decay 0.97, rephase 3.
             cfg.initial_stable = true;
             cfg.initial_phase = 0;
-            cfg.luby_base = 128;
-            cfg.vsids_decay_stable = 0.98;
+            cfg.luby_base = 96;
+            cfg.restart_min_confs = 20;
+            cfg.restart_lbd_factor = 0.88;
+            cfg.vsids_decay_stable = 0.97;
             cfg.rephase_offset = 3;
-            cfg.mode_span_init = 1200;
+            cfg.mode_span_init = 2200;
         }
         5 => {
-            // Fast mode switching (600), seeded phase, decay 0.96, moderate restarts (40/0.82).
+            // Orthogonal reason-side VSIDS/VMTF bumping with tight Glucose restarts.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
-            cfg.mode_span_init = 600;
-            cfg.restart_min_confs = 40;
-            cfg.restart_lbd_factor = 0.82;
-            cfg.vsids_decay_stable = 0.96;
+            cfg.enable_reason_bump = true;
+            cfg.mode_span_init = 2000;
+            cfg.restart_min_confs = 15;
+            cfg.restart_lbd_factor = 0.88;
+            cfg.vsids_decay_stable = 0.955;
             cfg.vsids_decay_focused = 0.94;
             cfg.rephase_offset = 1;
-            cfg.gear2_conflict_threshold = 2000;
-        }
-        6 => {
-            // Stable-first, negative phase, Luby 150, decay 0.992, slightly lighter inproc.
-            cfg.initial_stable = true;
-            cfg.initial_phase = -1;
-            cfg.luby_base = 150;
-            cfg.vsids_decay_stable = 0.992;
-            cfg.inproc_scale = 1.2;
             cfg.gear2_conflict_threshold = 1600;
         }
+        6 => {
+            // Stable-first, negative phase, Luby 128, decay 0.985, lighter inproc.
+            cfg.initial_stable = true;
+            cfg.initial_phase = -1;
+            cfg.luby_base = 128;
+            cfg.restart_min_confs = 35;
+            cfg.restart_lbd_factor = 0.84;
+            cfg.vsids_decay_stable = 0.985;
+            cfg.mode_span_init = 2800;
+            cfg.inproc_scale = 1.2;
+            cfg.gear2_conflict_threshold = 1500;
+        }
         7 => {
-            // Focused-first, positive phase, tight inproc (0.85x), Luby 80, decay 0.975.
+            // Focused-first, positive phase, aggressive inproc (0.65x), Luby 48, decay 0.95.
             cfg.initial_stable = false;
             cfg.initial_phase = 1;
-            cfg.restart_min_confs = 60;
-            cfg.restart_lbd_factor = 0.78;
-            cfg.luby_base = 80;
-            cfg.vsids_decay_stable = 0.975;
+            cfg.restart_min_confs = 10;
+            cfg.restart_lbd_factor = 0.88;
+            cfg.luby_base = 48;
+            cfg.vsids_decay_stable = 0.95;
             cfg.rephase_offset = 3;
+            cfg.mode_span_init = 1800;
             cfg.gear2_conflict_threshold = 1000;
-            cfg.inproc_scale = 0.85;
+            cfg.inproc_scale = 0.65;
         }
-        // ---- Workers 8..15 (CCD1): strong, balanced Kissat-like profiles (all BVE + inproc + shrink + chrono) ----
+        // ---- Workers 8..15 (CCD1): complementary fast/deep/non-chrono/stable regimes ----
         8 => {
-            // Focused-first, faster Glucose (30/0.85), Luby 48, decay 0.955, seeded phase.
+            // Focused-first, very fast restarts (8/0.92), Luby 32, decay 0.945, seeded phase.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
-            cfg.restart_min_confs = 30;
-            cfg.restart_lbd_factor = 0.85;
-            cfg.luby_base = 48;
-            cfg.vsids_decay_stable = 0.955;
+            cfg.restart_min_confs = 8;
+            cfg.restart_lbd_factor = 0.92;
+            cfg.luby_base = 32;
+            cfg.vsids_decay_stable = 0.945;
             cfg.vsids_decay_focused = 0.935;
             cfg.rephase_offset = 2;
-            cfg.mode_span_init = 700;
-            cfg.inproc_scale = 0.9;
+            cfg.mode_span_init = 1200;
+            cfg.inproc_scale = 0.8;
         }
         9 => {
-            // Stable-first, positive phase, Luby 90, decay 0.988, patient Glucose (65/0.77).
+            // Stable-first, positive phase, Luby 80, decay 0.965, patient Glucose (45/0.82).
             cfg.initial_stable = true;
             cfg.initial_phase = 1;
-            cfg.restart_min_confs = 65;
-            cfg.restart_lbd_factor = 0.77;
-            cfg.luby_base = 90;
-            cfg.vsids_decay_stable = 0.988;
+            cfg.restart_min_confs = 45;
+            cfg.restart_lbd_factor = 0.82;
+            cfg.luby_base = 80;
+            cfg.vsids_decay_stable = 0.965;
             cfg.rephase_offset = 1;
+            cfg.mode_span_init = 3000;
             cfg.gear2_conflict_threshold = 1400;
-            cfg.inproc_scale = 1.1;
-        }
-        10 => {
-            // Focused-first, negative phase, slow mode switching (1800), decay 0.982, Glucose 85/0.75.
-            cfg.initial_stable = false;
-            cfg.initial_phase = -1;
-            cfg.mode_span_init = 1800;
-            cfg.restart_min_confs = 85;
-            cfg.restart_lbd_factor = 0.75;
-            cfg.luby_base = 120;
-            cfg.vsids_decay_stable = 0.982;
-            cfg.gear2_conflict_threshold = 1700;
             cfg.inproc_scale = 1.05;
         }
+        10 => {
+            // Focused-first, negative phase, long-horizon mode (4000), decay 0.975, Glucose 30/0.84.
+            cfg.initial_stable = false;
+            cfg.initial_phase = -1;
+            cfg.mode_span_init = 4000;
+            cfg.restart_min_confs = 30;
+            cfg.restart_lbd_factor = 0.84;
+            cfg.luby_base = 110;
+            cfg.vsids_decay_stable = 0.975;
+            cfg.gear2_conflict_threshold = 1700;
+            cfg.inproc_scale = 1.0;
+        }
         11 => {
-            // Stable-first, negative phase, Luby 72, decay 0.968, tight inproc (0.85x), rephase 2.
+            // Stable-first, negative phase, Luby 56, decay 0.955, aggressive inproc (0.70x).
             cfg.initial_stable = true;
             cfg.initial_phase = -1;
-            cfg.luby_base = 72;
-            cfg.restart_min_confs = 45;
-            cfg.restart_lbd_factor = 0.81;
-            cfg.vsids_decay_stable = 0.968;
+            cfg.luby_base = 56;
+            cfg.restart_min_confs = 12;
+            cfg.restart_lbd_factor = 0.89;
+            cfg.vsids_decay_stable = 0.955;
             cfg.vsids_decay_focused = 0.945;
             cfg.rephase_offset = 2;
-            cfg.inproc_scale = 0.85;
+            cfg.mode_span_init = 2000;
+            cfg.inproc_scale = 0.70;
             cfg.gear2_conflict_threshold = 1100;
         }
         12 => {
-            // Focused-first, seeded phase, Luby 110, decay 0.978, Glucose 55/0.79, slightly lighter inproc.
+            // Focused-first, seeded phase, Luby 100, decay 0.96, Glucose 20/0.87, lighter inproc.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
-            cfg.restart_min_confs = 55;
-            cfg.restart_lbd_factor = 0.79;
-            cfg.luby_base = 110;
-            cfg.vsids_decay_stable = 0.978;
+            cfg.restart_min_confs = 20;
+            cfg.restart_lbd_factor = 0.87;
+            cfg.luby_base = 100;
+            cfg.vsids_decay_stable = 0.96;
+            cfg.mode_span_init = 2600;
             cfg.rephase_offset = 3;
             cfg.inproc_scale = 1.25;
             cfg.gear2_conflict_threshold = 1900;
         }
         13 => {
-            // Stable-first, positive phase, Luby 140, decay 0.99, Glucose 70/0.76, rephase 0.
+            // Stable-first, positive phase, Luby 140, decay 0.99, Glucose 60/0.78, rephase 0.
             cfg.initial_stable = true;
             cfg.initial_phase = 1;
-            cfg.restart_min_confs = 70;
-            cfg.restart_lbd_factor = 0.76;
+            cfg.restart_min_confs = 60;
+            cfg.restart_lbd_factor = 0.78;
             cfg.luby_base = 140;
             cfg.vsids_decay_stable = 0.99;
-            cfg.mode_span_init = 1500;
+            cfg.mode_span_init = 3200;
             cfg.inproc_scale = 1.15;
             cfg.gear2_conflict_threshold = 1600;
         }
         14 => {
-            // Fast mode switching (650), negative phase, Glucose 38/0.83, Luby 56, decay 0.945.
+            // Fast mode switching (900), negative phase, Glucose 12/0.91, Luby 40, decay 0.94.
             cfg.initial_stable = false;
             cfg.initial_phase = -1;
-            cfg.mode_span_init = 650;
-            cfg.restart_min_confs = 38;
-            cfg.restart_lbd_factor = 0.83;
-            cfg.luby_base = 56;
-            cfg.vsids_decay_stable = 0.945;
+            cfg.mode_span_init = 900;
+            cfg.restart_min_confs = 12;
+            cfg.restart_lbd_factor = 0.91;
+            cfg.luby_base = 40;
+            cfg.vsids_decay_stable = 0.94;
             cfg.vsids_decay_focused = 0.93;
             cfg.rephase_offset = 3;
-            cfg.inproc_scale = 0.95;
+            cfg.inproc_scale = 0.9;
             cfg.gear2_conflict_threshold = 1300;
         }
         _ => {
-            // Stable-first, seeded phase, Luby 96, decay 0.972, Glucose 50/0.80, inproc 1.35x.
+            // Pure non-chronological backjumping with deep mode span & moderate inproc.
             cfg.initial_stable = true;
             cfg.initial_phase = 0;
-            cfg.luby_base = 96;
-            cfg.vsids_decay_stable = 0.972;
-            cfg.gear2_conflict_threshold = 2100;
-            cfg.inproc_scale = 1.35;
+            cfg.chrono_threshold = u32::MAX;
+            cfg.luby_base = 88;
+            cfg.restart_min_confs = 15;
+            cfg.restart_lbd_factor = 0.88;
+            cfg.vsids_decay_stable = 0.962;
+            cfg.mode_span_init = 2400;
+            cfg.gear2_conflict_threshold = 1500;
+            cfg.inproc_scale = 1.1;
             cfg.rephase_offset = 1;
         }
     }

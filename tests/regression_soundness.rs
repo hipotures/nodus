@@ -392,3 +392,52 @@ fn xor_compact_wide_and_adaptive_retire_differential_fuzz() {
         }
     }
 }
+
+#[test]
+fn portfolio_4t_8t_16t_matches_1t_on_mixed_circuits() {
+    let mut state = 0xDEAD_BEEF_F00D_1234u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for trial in 0..8u64 {
+        let n_vars = 32usize;
+        let mut clauses = Vec::new();
+        // Mix AND gates, short cycles, and random 3-SAT near the phase transition.
+        for g in 0..6u32 {
+            let o = 24 + g;
+            let a = (g * 3) % 24;
+            let b = (g * 3 + 1) % 24;
+            clauses.push(vec![Lit::neg(o), Lit::pos(a)]);
+            clauses.push(vec![Lit::neg(o), Lit::pos(b)]);
+            clauses.push(vec![Lit::pos(o), Lit::neg(a), Lit::neg(b)]);
+        }
+        for _ in 0..105 {
+            let mut lits = Vec::with_capacity(3);
+            while lits.len() < 3 {
+                let v = (next_u64() as u32) % (n_vars as u32);
+                let l = if (next_u64() & 1) == 0 { Lit::pos(v) } else { Lit::neg(v) };
+                if !lits.iter().any(|x: &Lit| x.var_idx() == l.var_idx()) {
+                    lits.push(l);
+                }
+            }
+            clauses.push(lits);
+        }
+        let st_1t = solve_and_verify_1t(
+            n_vars,
+            &clauses,
+            SolverConfig { seed: 42 + trial, ..Default::default() },
+            5000,
+        );
+        for threads in [4usize, 8, 16] {
+            let st_mt = solve_and_verify_pf(n_vars, &clauses, threads, true, 5000);
+            if !matches!(st_1t, SolveStatus::Interrupted)
+                && !matches!(st_mt, SolveStatus::Interrupted)
+            {
+                assert_eq!(st_1t, st_mt, "trial {trial}: 1T != {threads}T portfolio");
+            }
+        }
+    }
+}

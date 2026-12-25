@@ -1917,7 +1917,9 @@ impl Solver {
                 if !PROOF {
                     if let Some(ref hub) = self.clause_hub {
                         let max_lbd = hub.max_export_lbd;
-                        if (self.learnt.len() <= 2 || (lbd <= max_lbd && self.learnt.len() <= 6))
+                        let len_ok = self.learnt.len() <= 2
+                            || (lbd <= max_lbd && self.learnt.len() <= 6);
+                        if len_ok
                             && (!self.has_ext_vars
                                 || self
                                     .learnt
