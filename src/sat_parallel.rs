@@ -785,11 +785,92 @@ impl PortfolioSolver {
             return status;
         }
 
+        // Shared pre-fork simplification pass for non-trivial multi-threaded pure-CNF runs.
+        // Runs SCC/ELS -> Congruence -> Bounded Factoring (delta >= 2) -> round-1 BVE once
+        // on a master solver so all workers share the exact same factoring extension namespace
+        // and can freely exchange learnt clauses over those factored variables.
+        let (prefork_master, shared_n_vars, clauses) = if self.cfg.base_config.enable_inproc
+            && self.xors.is_empty()
+            && self.clauses.len() >= 2000
+        {
+            let t_pf = std::time::Instant::now();
+            let mut mcfg = self.cfg.base_config;
+            mcfg.enable_xor = false;
+            let mut master = Solver::new(self.n_vars, mcfg);
+            for cl in &self.clauses {
+                master.add_clause(cl);
+            }
+            if master.propagate().is_some() {
+                master.ok = false;
+            }
+            if master.ok {
+                let m = master.inproc_tarjan_scc();
+                if master.ok && m > 0 && master.propagate().is_some() {
+                    master.ok = false;
+                }
+            }
+            if master.ok && master.cfg.enable_congruence {
+                master.run_congruence();
+                if master.ok && master.propagate().is_some() {
+                    master.ok = false;
+                }
+            }
+            if master.ok && master.cfg.enable_factor {
+                master.run_factor();
+                if master.ok && master.propagate().is_some() {
+                    master.ok = false;
+                }
+            }
+            if master.ok && master.cfg.enable_bve {
+                master.run_bve();
+                if master.ok && master.propagate().is_some() {
+                    master.ok = false;
+                }
+            }
+            if master.ok {
+                master.compact_clauses_level0();
+                if master.ok && master.propagate().is_some() {
+                    master.ok = false;
+                }
+            }
+            let prefork_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+            master.prefork_ms = prefork_ms;
+
+            if !master.ok {
+                let mut st = master.stats();
+                st.active_threads = n_threads;
+                self.last_stats = st;
+                return SolveStatus::Unsat;
+            }
+            if master.is_fully_assigned_or_eliminated() {
+                master.reconstruct_model();
+                let mut orig_m = vec![-1i8; self.n_vars];
+                for v in 0..self.n_vars {
+                    orig_m[v] = match master.value(Lit::pos(v as u32)) {
+                        Some(true) => 1,
+                        Some(false) => -1,
+                        None => -1,
+                    };
+                }
+                self.model = orig_m;
+                self.has_model = true;
+                let mut st = master.stats();
+                st.active_threads = n_threads;
+                self.last_stats = st;
+                return SolveStatus::Sat;
+            }
+
+            let (snv, scl) = master.export_simplified_cnf();
+            (Some(master), snv, Arc::new(scl))
+        } else {
+            (None, self.n_vars, Arc::new(self.clauses.clone()))
+        };
+
         let cpus = discover_cpus(self.cfg.pin);
         let hub = Arc::new(ClauseHub::new(n_threads));
-        let clauses = Arc::new(self.clauses.clone());
         let xors = Arc::new(self.xors.clone());
-        let n_vars = self.n_vars;
+        let n_vars = shared_n_vars;
+        let orig_n_vars = self.n_vars;
         let base_cfg = self.cfg.base_config;
 
         let winner: Arc<Mutex<Option<(SolveStatus, Vec<i8>, SolverStats)>>> =
@@ -911,11 +992,31 @@ impl PortfolioSolver {
                 st.shared_dropped = agg_snap.shared_dropped;
                 st.shared_exported = agg_snap.shared_exported;
                 st.active_threads = n_threads;
-                self.last_stats = st;
-                if status == SolveStatus::Sat {
+                if let Some(mut master) = prefork_master {
+                    let mst = master.stats();
+                    st.prefork_ms = mst.prefork_ms;
+                    st.scc_merged += mst.scc_merged;
+                    st.congruent_merged += mst.congruent_merged;
+                    st.factored_vars += mst.factored_vars;
+                    st.bve_eliminated += mst.bve_eliminated;
+                    if status == SolveStatus::Sat {
+                        master.reconstruct_model_from_assignment(&model);
+                        let mut orig_m = vec![-1i8; orig_n_vars];
+                        for v in 0..orig_n_vars {
+                            orig_m[v] = match master.value(Lit::pos(v as u32)) {
+                                Some(true) => 1,
+                                Some(false) => -1,
+                                None => -1,
+                            };
+                        }
+                        self.model = orig_m;
+                        self.has_model = true;
+                    }
+                } else if status == SolveStatus::Sat {
                     self.model = model;
                     self.has_model = true;
                 }
+                self.last_stats = st;
                 status
             }
             None => SolveStatus::Interrupted,

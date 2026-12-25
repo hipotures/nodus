@@ -152,6 +152,29 @@ impl Solver {
             let a = self.values[v << 1];
             self.model[v] = if a != 0 { a } else { -1 };
         }
+        self.replay_recon_stack();
+    }
+
+    /// Reconstruct full model in `self.model` from an external worker's assignment over the
+    /// shared pre-fork variable namespace (`0..self.n_vars`), replaying this master solver's
+    /// ELS + BVE reconstruction stack.
+    pub(crate) fn reconstruct_model_from_assignment(&mut self, worker_model: &[i8]) {
+        self.model.resize(self.n_vars, -1);
+        for v in 0..self.n_vars {
+            let a = self.values[v << 1];
+            if a != 0 {
+                self.model[v] = a;
+            } else if !self.eliminated[v] {
+                let wv = worker_model.get(v).copied().unwrap_or(-1);
+                self.model[v] = if wv != 0 { wv } else { -1 };
+            } else {
+                self.model[v] = -1;
+            }
+        }
+        self.replay_recon_stack();
+    }
+
+    fn replay_recon_stack(&mut self) {
         for i in (0..self.recon_stack.len()).rev() {
             match self.recon_stack[i] {
                 ReconEntry::Equiv { lit, rep } => {
@@ -190,6 +213,46 @@ impl Solver {
             }
         }
         self.has_model = true;
+    }
+
+    /// True if every internal variable is either eliminated or assigned at level 0.
+    pub(crate) fn is_fully_assigned_or_eliminated(&self) -> bool {
+        (0..self.n_vars).all(|v| self.eliminated[v] || self.values[v << 1] != 0)
+    }
+
+    /// Export the current simplified level-0 formula `(shared_n_vars, clauses)` for
+    /// portfolio workers sharing the exact same variable namespace (incl. factored ext vars).
+    pub(crate) fn export_simplified_cnf(&self) -> (usize, Vec<Vec<crate::sat_core::Lit>>) {
+        use crate::sat_core::Lit;
+        debug_assert_eq!(self.decision_level(), 0);
+        let mut out: Vec<Vec<Lit>> =
+            Vec::with_capacity(self.trail.len() + self.bin_clause_count + self.clause_refs.len());
+        for &u in &self.trail {
+            out.push(vec![Lit(u)]);
+        }
+        for p in 0..(2 * self.n_vars) as u32 {
+            let a = p ^ 1;
+            if self.eliminated[(a >> 1) as usize] || self.values[a as usize] != 0 {
+                continue;
+            }
+            for &b in &self.bin_watches[p as usize] {
+                if a < b && !self.eliminated[(b >> 1) as usize] && self.values[b as usize] == 0 {
+                    out.push(vec![Lit(a), Lit(b)]);
+                }
+            }
+        }
+        for &cref in &self.clause_refs {
+            let base = cref as usize;
+            let meta = self.arena[base + 1];
+            if meta_is_deleted(meta) {
+                continue;
+            }
+            let len = self.arena[base] as usize;
+            let start = base + CLAUSE_HDR_WORDS;
+            let cl: Vec<Lit> = self.arena[start..start + len].iter().map(|&l| Lit(l)).collect();
+            out.push(cl);
+        }
+        (self.n_vars, out)
     }
 
     /// Compact `arena` and rebuild `watches` cleanly at decision level 0.
@@ -307,6 +370,13 @@ impl Solver {
             }
         }
         let t3 = std::time::Instant::now();
+
+        if self.cfg.enable_congruence && self.inproc_rounds == 0 {
+            self.run_congruence();
+            if !self.ok {
+                return;
+            }
+        }
 
         self.inproc_subsumption_avx512();
         if !self.ok {
@@ -2566,6 +2636,402 @@ impl Solver {
         self.factor_limit = self.conflicts + delta.max(2000);
         factored_now
     }
+
+    // -------------------------------------------------------------------------
+    // 8. Gate-Based Congruence Closure (AND/OR, XOR, ITE -> SCC/ELS Fixpoint)
+    // -------------------------------------------------------------------------
+
+    /// Extract canonical functional gates (`AND`/`OR` arity `2..=6`, `XOR` arity `2..=3`,
+    /// `ITE(cond, t, e)`) from irredundant clauses, merge outputs sharing an identical
+    /// canonical definition via binary equivalences + Tarjan SCC/ELS, and iterate to fixpoint
+    /// (up to 3 passes, bounded by a tick cap).
+    ///
+    /// Returns the number of variables merged by congruence closure.
+    pub(crate) fn run_congruence(&mut self) -> usize {
+        use std::collections::HashMap;
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.ok || self.propagate().is_some() {
+            self.ok = false;
+            return 0;
+        }
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum GateKey {
+            /// `out <=> AND(inputs)` with sorted `inputs` (len `2..=6`).
+            /// Handles OR gates via De Morgan (`~out <=> AND(~b_1, ..., ~b_k)`).
+            And(Vec<u32>),
+            /// `out <=> XOR(vars)` with sorted variable IDs (len `2..=3`) and parity folded
+            /// into `out` (`parity == 0`).
+            Xor(Vec<u32>),
+            /// `out <=> ITE(cond, t, e)` with positive `cond` and positive `t`.
+            Ite { cond: u32, t: u32, e: u32 },
+        }
+
+        let max_passes = 3usize;
+        let tick_limit: u64 = 500_000;
+        let mut ticks: u64 = 0;
+        let mut total_merged = 0usize;
+
+        for _pass in 0..max_passes {
+            if !self.ok || ticks >= tick_limit {
+                break;
+            }
+            let n_lits = 2 * self.n_vars;
+            let mut clauses: Vec<Vec<u32>> = Vec::new();
+            let mut occ: Vec<Vec<usize>> = vec![Vec::new(); n_lits];
+
+            for &cref in &self.clause_refs {
+                let base = cref as usize;
+                let meta = self.arena[base + 1];
+                if meta_is_deleted(meta) || meta_is_learnt(meta) {
+                    continue;
+                }
+                let len = self.arena[base] as usize;
+                if !(3..=7).contains(&len) {
+                    continue;
+                }
+                let start = base + CLAUSE_HDR_WORDS;
+                let mut skip = false;
+                for k in 0..len {
+                    let l = self.arena[start + k];
+                    if self.eliminated[(l >> 1) as usize] || self.values[l as usize] != 0 {
+                        skip = true;
+                        break;
+                    }
+                }
+                if skip {
+                    continue;
+                }
+                let cid = clauses.len();
+                let lits = self.arena[start..start + len].to_vec();
+                for &l in &lits {
+                    occ[l as usize].push(cid);
+                }
+                clauses.push(lits);
+            }
+
+            let mut table: HashMap<GateKey, u32> = HashMap::with_capacity(self.n_vars);
+            let mut equivs: Vec<(u32, u32)> = Vec::new();
+
+            let mut record_gate = |key: GateKey, out_lit: u32| -> bool {
+                if let Some(&prev) = table.get(&key) {
+                    if prev == out_lit {
+                        return true;
+                    }
+                    if prev == (out_lit ^ 1) {
+                        return false; // immediate contradiction: x <=> ~x
+                    }
+                    equivs.push((prev, out_lit));
+                } else {
+                    table.insert(key, out_lit);
+                }
+                true
+            };
+
+            // 1. AND / OR gates (arity 2..=6) across both output polarities.
+            let mut inputs_buf: Vec<u32> = Vec::with_capacity(6);
+            for out_lit in 0..n_lits as u32 {
+                if ticks >= tick_limit {
+                    break;
+                }
+                let ov = (out_lit >> 1) as usize;
+                if self.eliminated[ov] || self.values[out_lit as usize] != 0 {
+                    continue;
+                }
+                let bw = &self.bin_watches[out_lit as usize];
+                if bw.len() < 2 {
+                    continue;
+                }
+                for &cid in &occ[out_lit as usize] {
+                    ticks += 1;
+                    let cl = &clauses[cid];
+                    let k = cl.len() - 1;
+                    if k > bw.len() {
+                        continue;
+                    }
+                    inputs_buf.clear();
+                    let mut ok = true;
+                    for &l in cl {
+                        if l == out_lit {
+                            continue;
+                        }
+                        let inp = l ^ 1;
+                        if !bw.contains(&inp) {
+                            ok = false;
+                            break;
+                        }
+                        inputs_buf.push(inp);
+                    }
+                    if !ok || inputs_buf.len() < 2 {
+                        continue;
+                    }
+                    inputs_buf.sort_unstable();
+                    inputs_buf.dedup();
+                    if inputs_buf.len() != k
+                        || inputs_buf.windows(2).any(|w| w[0] == (w[1] ^ 1))
+                    {
+                        continue;
+                    }
+                    if !record_gate(GateKey::And(inputs_buf.clone()), out_lit) {
+                        self.ok = false;
+                        return total_merged;
+                    }
+                }
+            }
+
+            // 2. XOR (arity 2..=3) and ITE gates on positive variable representatives.
+            for v in 0..self.n_vars {
+                if ticks >= tick_limit {
+                    break;
+                }
+                if self.eliminated[v] || self.values[v << 1] != 0 {
+                    continue;
+                }
+                let pos_lit = (v as u32) << 1;
+                let neg_lit = pos_lit | 1;
+                let pos = &occ[pos_lit as usize];
+                let neg = &occ[neg_lit as usize];
+                if pos.len() < 2 || neg.len() < 2 {
+                    continue;
+                }
+                if pos.len() > 64 || neg.len() > 64 {
+                    continue;
+                }
+                ticks += (pos.len() + neg.len()) as u64;
+
+                // 2a. 2-input XOR: (v, a, b), (v, ~a, ~b) and (~v, a, ~b), (~v, ~a, b)
+                'xor2: for i in 0..pos.len() {
+                    let c1 = &clauses[pos[i]];
+                    if c1.len() != 3 {
+                        continue;
+                    }
+                    let mut o1 = [0u32; 2];
+                    let mut oi = 0;
+                    for &l in c1 {
+                        if l != pos_lit {
+                            o1[oi] = l;
+                            oi += 1;
+                        }
+                    }
+                    let (a, b) = (o1[0], o1[1]);
+                    if (a >> 1) == (b >> 1) {
+                        continue;
+                    }
+                    let has_p2 = pos[(i + 1)..].iter().any(|&pid| {
+                        let c = &clauses[pid];
+                        c.len() == 3 && c.contains(&(a ^ 1)) && c.contains(&(b ^ 1))
+                    });
+                    if !has_p2 {
+                        continue;
+                    }
+                    let has_n1 = neg.iter().any(|&nid| {
+                        let c = &clauses[nid];
+                        c.len() == 3 && c.contains(&a) && c.contains(&(b ^ 1))
+                    });
+                    let has_n2 = neg.iter().any(|&nid| {
+                        let c = &clauses[nid];
+                        c.len() == 3 && c.contains(&(a ^ 1)) && c.contains(&b)
+                    });
+                    if has_n1 && has_n2 {
+                        let parity = ((a & 1) ^ (b & 1) ^ 1) as u8;
+                        let out = if parity == 1 { neg_lit } else { pos_lit };
+                        let mut vs = vec![a >> 1, b >> 1];
+                        vs.sort_unstable();
+                        if !record_gate(GateKey::Xor(vs), out) {
+                            self.ok = false;
+                            return total_merged;
+                        }
+                        break 'xor2;
+                    }
+                }
+
+                // 2b. ITE: (~s, ~t, v), (s, ~e, v), (~s, t, ~v), (s, e, ~v)
+                'ite: for &p1 in pos {
+                    let c1 = &clauses[p1];
+                    if c1.len() != 3 {
+                        continue;
+                    }
+                    let mut pair = [0u32; 2];
+                    let mut pi = 0;
+                    for &l in c1 {
+                        if l != pos_lit {
+                            pair[pi] = l;
+                            pi += 1;
+                        }
+                    }
+                    for &(ns, nt) in &[(pair[0], pair[1]), (pair[1], pair[0])] {
+                        let s = ns ^ 1;
+                        let t = nt ^ 1;
+                        let has_n1 = neg.iter().any(|&nid| {
+                            let c = &clauses[nid];
+                            c.len() == 3 && c.contains(&ns) && c.contains(&t)
+                        });
+                        if !has_n1 {
+                            continue;
+                        }
+                        for &p2 in pos {
+                            if p2 == p1 {
+                                continue;
+                            }
+                            let c2 = &clauses[p2];
+                            if c2.len() != 3 || !c2.contains(&s) {
+                                continue;
+                            }
+                            let Some(ne) = c2.iter().copied().find(|&l| l != pos_lit && l != s)
+                            else {
+                                continue;
+                            };
+                            let e = ne ^ 1;
+                            if (s >> 1) == (t >> 1)
+                                || (s >> 1) == (e >> 1)
+                                || (t >> 1) == (e >> 1)
+                            {
+                                continue;
+                            }
+                            let has_n2 = neg.iter().any(|&nid| {
+                                let c = &clauses[nid];
+                                c.len() == 3 && c.contains(&s) && c.contains(&e)
+                            });
+                            if has_n2 {
+                                let mut cond = s;
+                                let mut tv = t;
+                                let mut ev = e;
+                                let mut out = pos_lit;
+                                if (cond & 1) != 0 {
+                                    cond ^= 1;
+                                    std::mem::swap(&mut tv, &mut ev);
+                                }
+                                if (tv & 1) != 0 {
+                                    out ^= 1;
+                                    tv ^= 1;
+                                    ev ^= 1;
+                                }
+                                if !record_gate(GateKey::Ite { cond, t: tv, e: ev }, out) {
+                                    self.ok = false;
+                                    return total_merged;
+                                }
+                                break 'ite;
+                            }
+                        }
+                    }
+                }
+
+                // 2c. 3-input XOR: 4 len-4 clauses in pos and 4 in neg (8-bit truth table)
+                if pos.len() >= 4 && neg.len() >= 4 {
+                    'xor3: for &p0 in pos {
+                        let c0 = &clauses[p0];
+                        if c0.len() != 4 {
+                            continue;
+                        }
+                        let mut vars = [0u32; 3];
+                        let mut vi = 0;
+                        let mut base_pol = 0u32;
+                        for &l in c0 {
+                            if l != pos_lit {
+                                vars[vi] = l >> 1;
+                                base_pol ^= l & 1;
+                                vi += 1;
+                            }
+                        }
+                        if vars[0] == vars[1] || vars[0] == vars[2] || vars[1] == vars[2] {
+                            continue;
+                        }
+                        let mut pos_mask = 0u8;
+                        let mut neg_mask = 0u8;
+                        for &pid in pos {
+                            let c = &clauses[pid];
+                            if c.len() != 4 {
+                                continue;
+                            }
+                            let mut cnt = 0;
+                            let mut pol = 0u32;
+                            let mut bits = 0u8;
+                            for &l in c {
+                                if l != pos_lit {
+                                    if let Some(idx) = vars.iter().position(|&vv| vv == (l >> 1)) {
+                                        cnt += 1;
+                                        pol ^= l & 1;
+                                        bits |= ((l & 1) as u8) << idx;
+                                    }
+                                }
+                            }
+                            if cnt == 3 && pol == base_pol {
+                                pos_mask |= 1u8 << bits;
+                            }
+                        }
+                        if pos_mask.count_ones() != 4 {
+                            continue;
+                        }
+                        for &nid in neg {
+                            let c = &clauses[nid];
+                            if c.len() != 4 {
+                                continue;
+                            }
+                            let mut cnt = 0;
+                            let mut pol = 0u32;
+                            let mut bits = 0u8;
+                            for &l in c {
+                                if l != neg_lit {
+                                    if let Some(idx) = vars.iter().position(|&vv| vv == (l >> 1)) {
+                                        cnt += 1;
+                                        pol ^= l & 1;
+                                        bits |= ((l & 1) as u8) << idx;
+                                    }
+                                }
+                            }
+                            if cnt == 3 && pol == (base_pol ^ 1) {
+                                neg_mask |= 1u8 << bits;
+                            }
+                        }
+                        if (pos_mask | neg_mask) == 0xFF {
+                            let parity = (base_pol ^ 1) as u8;
+                            let out = if parity == 1 { neg_lit } else { pos_lit };
+                            vars.sort_unstable();
+                            if !record_gate(GateKey::Xor(vars.to_vec()), out) {
+                                self.ok = false;
+                                return total_merged;
+                            }
+                            break 'xor3;
+                        }
+                    }
+                }
+            }
+
+            if equivs.is_empty() {
+                break;
+            }
+
+            // Inject discovered equivalence binary clauses `(~a | b)` and `(a | ~b)` and run SCC.
+            for (a, b) in equivs {
+                self.attach_binary_dedup(a ^ 1, b);
+                self.attach_binary_dedup(b ^ 1, a);
+            }
+            if self.propagate().is_some() {
+                self.ok = false;
+                return total_merged;
+            }
+            let merged = self.inproc_tarjan_scc();
+            if !self.ok {
+                return total_merged;
+            }
+            total_merged += merged;
+            if merged > 0 && self.propagate().is_some() {
+                self.ok = false;
+                return total_merged;
+            }
+            self.compact_clauses_level0();
+            if !self.ok || self.propagate().is_some() {
+                self.ok = false;
+                return total_merged;
+            }
+            if merged == 0 {
+                break;
+            }
+        }
+
+        self.congruent_merged += total_merged as u64;
+        total_merged
+    }
 }
 
 /// Given two sorted slices `d1` and `d2` of equal length where `l0` appears in `d1`,
@@ -2683,6 +3149,90 @@ mod tests {
             s.add_clause(&[Lit::from_var(i, true)]);
         }
         s.add_clause(&[Lit::from_var(3, true)]);
+        assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
+    }
+
+    #[test]
+    fn test_run_congruence_and_xor_ite_duplicates() {
+        let mut cfg = SolverConfig::default();
+        cfg.enable_congruence = true;
+        let mut s = Solver::new(10, cfg);
+        let mut orig: Vec<Vec<Lit>> = Vec::new();
+        let mut push = |cl: Vec<Lit>| {
+            s.add_clause(&cl);
+            orig.push(cl);
+        };
+
+        let a = Lit::pos(0);
+        let b = Lit::pos(1);
+        let c = Lit::pos(2);
+        // Duplicate AND: g1 = a & b, g2 = a & b
+        let g1 = Lit::pos(3);
+        let g2 = Lit::pos(4);
+        for g in [g1, g2] {
+            push(vec![g, !a, !b]);
+            push(vec![!g, a]);
+            push(vec![!g, b]);
+        }
+        // Duplicate XOR (with opposite output polarity!): x1 = a ^ b, x2 = ~(a ^ b)
+        let x1 = Lit::pos(5);
+        let x2 = Lit::pos(6);
+        // x1 <=> a ^ b
+        push(vec![x1, a, !b]);
+        push(vec![x1, !a, b]);
+        push(vec![!x1, a, b]);
+        push(vec![!x1, !a, !b]);
+        // x2 <=> ~(a ^ b)
+        push(vec![x2, a, b]);
+        push(vec![x2, !a, !b]);
+        push(vec![!x2, a, !b]);
+        push(vec![!x2, !a, b]);
+        // Duplicate ITE (with negated condition!): m1 = ITE(c, a, b), m2 = ITE(~c, b, a)
+        let m1 = Lit::pos(7);
+        let m2 = Lit::pos(8);
+        // m1 <=> ITE(c, a, b)
+        push(vec![!c, !a, m1]);
+        push(vec![c, !b, m1]);
+        push(vec![!c, a, !m1]);
+        push(vec![c, b, !m1]);
+        // m2 <=> ITE(~c, b, a)
+        push(vec![c, !b, m2]);
+        push(vec![!c, !a, m2]);
+        push(vec![c, b, !m2]);
+        push(vec![!c, a, !m2]);
+
+        let merged = s.run_congruence();
+        assert!(merged >= 3, "expected >= 3 congruence merges (AND, XOR, ITE), got {}", merged);
+        assert_eq!(s.stats().congruent_merged, merged as u64);
+
+        let st = s.solve(SolveBudget::default());
+        assert_eq!(st, SolveStatus::Sat);
+        for cl in &orig {
+            assert!(cl.iter().any(|&l| s.value(l) == Some(true)), "original clause violated");
+        }
+
+        // Assert g1 != g2 -> must be UNSAT!
+        s.add_clause(&[g1, g2]);
+        s.add_clause(&[!g1, !g2]);
+        assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
+    }
+
+    #[test]
+    fn test_run_congruence_contradiction_unsat() {
+        let mut s = Solver::new(5, SolverConfig::default());
+        let a = Lit::pos(0);
+        let b = Lit::pos(1);
+        let g1 = Lit::pos(2);
+        let g2 = Lit::pos(3);
+        // g1 = a & b, g2 = a & b, then force g1 != g2 via binary clauses
+        for g in [g1, g2] {
+            s.add_clause(&[g, !a, !b]);
+            s.add_clause(&[!g, a]);
+            s.add_clause(&[!g, b]);
+        }
+        s.add_clause(&[g1, g2]);
+        s.add_clause(&[!g1, !g2]);
+        let _ = s.run_congruence();
         assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
     }
 }

@@ -134,6 +134,7 @@ pub struct SolverConfig {
     pub enable_inproc: bool,
     pub enable_bve: bool,
     pub enable_factor: bool,
+    pub enable_congruence: bool,
     pub enable_xor: bool,
     pub gear2_conflict_threshold: u64,
     pub seed: u64,
@@ -164,6 +165,7 @@ impl Default for SolverConfig {
             enable_inproc: true,
             enable_bve: true,
             enable_factor: true,
+            enable_congruence: true,
             enable_xor: true,
             gear2_conflict_threshold: 1500,
             seed: 0x9E37_79B9_7F4A_7C15,
@@ -216,6 +218,8 @@ pub struct SolverStats {
     pub ssr_strengthened: u64,
     pub bve_eliminated: u64,
     pub factored_vars: u64,
+    pub congruent_merged: u64,
+    pub prefork_ms: f64,
     pub xor_extracted_eqs: u64,
     pub xor_components: u64,
     pub xor_props: u64,
@@ -803,6 +807,8 @@ pub struct Solver {
     pub(crate) ssr_strengthened: u64,
     pub(crate) bve_eliminated: u64,
     pub(crate) factored_vars: u64,
+    pub(crate) congruent_merged: u64,
+    pub(crate) prefork_ms: f64,
 
     // Phase 3 XOR Gauss-Jordan state & stats
     pub(crate) explicit_xors: Vec<XorEq>,
@@ -974,6 +980,8 @@ impl Solver {
             ssr_strengthened: 0,
             bve_eliminated: 0,
             factored_vars: 0,
+            congruent_merged: 0,
+            prefork_ms: 0.0,
             explicit_xors: Vec::new(),
             xor_matrices: Vec::new(),
             xor_watches: vec![Vec::new(); n_vars],
@@ -1054,6 +1062,7 @@ impl Solver {
         self.cfg.enable_inproc = false;
         self.cfg.enable_bve = false;
         self.cfg.enable_factor = false;
+        self.cfg.enable_congruence = false;
         self.cfg.enable_xor = false;
         self.unit_id.resize(self.n_vars, 0);
         self.bin_ids.resize_with(2 * self.n_vars, Vec::new);
@@ -2114,6 +2123,12 @@ impl Solver {
                                 }
                             }
                             if self.cfg.enable_factor && self.conflicts >= self.factor_limit {
+                                if self.cfg.enable_congruence {
+                                    self.run_congruence();
+                                    if !self.ok {
+                                        return SolveStatus::Unsat;
+                                    }
+                                }
                                 let newly_factored = self.run_factor();
                                 if !self.ok {
                                     return SolveStatus::Unsat;
@@ -2396,6 +2411,8 @@ impl Solver {
             ssr_strengthened: self.ssr_strengthened,
             bve_eliminated: self.bve_eliminated,
             factored_vars: self.factored_vars,
+            congruent_merged: self.congruent_merged,
+            prefork_ms: self.prefork_ms,
             xor_extracted_eqs: self.xor_extracted_eqs,
             xor_components: self.xor_components,
             xor_props: self.xor_props,

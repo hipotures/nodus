@@ -139,6 +139,11 @@ fn main() {
     let mut tot_otfs = 0u64;
     let mut tot_shared = 0u64;
     let mut tot_shared_drop = 0u64;
+    let mut tot_pf_ms = 0.0f64;
+    let mut tot_pf_scc = 0u64;
+    let mut tot_pf_cong = 0u64;
+    let mut tot_pf_fact = 0u64;
+    let mut tot_pf_bve = 0u64;
     let mut sat_cnt = 0usize;
     let mut unsat_cnt = 0usize;
     let mut nodus_to = 0usize;
@@ -216,6 +221,11 @@ fn main() {
         tot_otfs += st.otfs_strengthened;
         tot_shared += st.shared_imported;
         tot_shared_drop += st.shared_dropped;
+        tot_pf_ms += st.prefork_ms;
+        tot_pf_scc += st.scc_merged;
+        tot_pf_cong += st.congruent_merged;
+        tot_pf_fact += st.factored_vars;
+        tot_pf_bve += st.bve_eliminated;
 
         match k_stat {
             SolveStatus::Sat => {
@@ -315,6 +325,17 @@ fn main() {
         tot_nodus / tot_kwall.max(0.01)
     );
 
+    if threads > 1 && tot_pf_ms > 0.0 {
+        println!(
+            "PREFORK: total={:.1}ms (avg={:.1}ms/CNF) | scc={} cong={} fact={} bve={}",
+            tot_pf_ms,
+            tot_pf_ms / (files.len() as f64).max(1.0),
+            tot_pf_scc,
+            tot_pf_cong,
+            tot_pf_fact,
+            tot_pf_bve
+        );
+    }
     if mismatches > 0 {
         std::process::exit(2);
     }

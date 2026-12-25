@@ -302,7 +302,7 @@ fn main() {
         st.shared_imported
     );
     println!(
-        "c inproc: scc={} trans={} probe(u={},hbr={}) viv(s={},d={},u={}) sub(s={},ssr={}) bve={} fact={} xor(eqs={},comps={},props={},confl={})",
+        "c inproc: scc={} trans={} probe(u={},hbr={}) viv(s={},d={},u={}) sub(s={},ssr={}) bve={} fact={} cong={} xor(eqs={},comps={},props={},confl={})",
         st.scc_merged,
         st.trans_red_removed,
         st.probe_units,
@@ -314,6 +314,7 @@ fn main() {
         st.ssr_strengthened,
         st.bve_eliminated,
         st.factored_vars,
+        st.congruent_merged,
         st.xor_extracted_eqs,
         st.xor_components,
         st.xor_props,
