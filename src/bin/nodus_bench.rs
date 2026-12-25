@@ -1,10 +1,13 @@
-//! A/B benchmark harness comparing `nodus` in-process against external `kissat`.
+//! A/B benchmark harness comparing `nodus` in-process (1-thread or multi-threaded portfolio)
+//! against external `kissat`.
 //!
 //! Usage:
-//!   nodus-bench <kissat_bin> <cnf_dir1> [cnf_dir2 ...] [--timeout-s 5]
+//!   nodus-bench [--timeout-s <N>] [--threads <N>] [--pin <off|ccd0|physical>] <kissat_bin> <cnf_dir1> [cnf_dir2 ...]
 
 use nodus::dimacs::{parse_dimacs_file, verify_model};
-use nodus::{SolveBudget, SolveStatus, Solver, SolverConfig};
+use nodus::{
+    PinMode, PortfolioConfig, PortfolioSolver, SolveBudget, SolveStatus, Solver, SolverConfig,
+};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,6 +74,8 @@ fn collect_cnfs(dirs: &[String]) -> Vec<PathBuf> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut timeout_s = 5u64;
+    let mut threads = 1usize;
+    let mut pin = PinMode::Off;
     let mut positional = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -80,13 +85,27 @@ fn main() {
         } else if let Some(val) = args[i].strip_prefix("--timeout-s=") {
             timeout_s = val.parse().expect("invalid timeout");
             i += 1;
+        } else if args[i] == "--threads" && i + 1 < args.len() {
+            threads = args[i + 1].parse::<usize>().expect("invalid threads").max(1);
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--threads=") {
+            threads = val.parse::<usize>().expect("invalid threads").max(1);
+            i += 1;
+        } else if args[i] == "--pin" && i + 1 < args.len() {
+            pin = PinMode::parse(&args[i + 1]).expect("invalid --pin (off|ccd0|physical)");
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--pin=") {
+            pin = PinMode::parse(val).expect("invalid --pin (off|ccd0|physical)");
+            i += 1;
         } else {
             positional.push(args[i].clone());
             i += 1;
         }
     }
     if positional.len() < 2 {
-        eprintln!("Usage: nodus-bench [--timeout-s <N>] <kissat_bin> <cnf_dir1> [cnf_dir2 ...]");
+        eprintln!(
+            "Usage: nodus-bench [--timeout-s <N>] [--threads <N>] [--pin <off|ccd0|physical>] <kissat_bin> <cnf_dir1> [cnf_dir2 ...]"
+        );
         std::process::exit(1);
     }
 
@@ -94,6 +113,10 @@ fn main() {
     let dirs = &positional[1..];
     let files = collect_cnfs(dirs);
 
+    println!(
+        "Config: threads={} pin={:?} timeout={}s",
+        threads, pin, timeout_s
+    );
     println!(
         "{:<22} {:>5} {:>5} {:>4} | {:>9} {:>8} {:>6} {:>9} | {:>9} {:>9} {:>8} | {:>6}",
         "instance", "vars", "bin%", "res",
@@ -113,6 +136,7 @@ fn main() {
     let mut tot_kconf = 0u64;
     let mut tot_props = 0u64;
     let mut tot_otfs = 0u64;
+    let mut tot_shared = 0u64;
     let mut sat_cnt = 0usize;
     let mut unsat_cnt = 0usize;
     let mut nodus_to = 0usize;
@@ -125,24 +149,45 @@ fn main() {
         let bin_pct = 100.0 * bin_cnt as f64 / inst.clauses.len().max(1) as f64;
 
         let t0 = Instant::now();
-        let mut solver = Solver::new(inst.n_vars, SolverConfig::default());
-        for cl in &inst.clauses {
-            solver.add_clause(cl);
-        }
-        let n_stat = solver.solve(SolveBudget {
+        let budget = SolveBudget {
             timeout_ms: Some(timeout_s * 1000),
             ..Default::default()
-        });
-        let nodus_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let st = solver.stats();
-
-        if n_stat == SolveStatus::Sat {
-            assert!(
-                verify_model(&inst.clauses, |l| solver.value(l)),
-                "INVALID MODEL on {:?}",
-                p
+        };
+        let (n_stat, st, model_ok) = if threads == 1 {
+            let mut solver = Solver::new(inst.n_vars, SolverConfig::default());
+            for cl in &inst.clauses {
+                solver.add_clause(cl);
+            }
+            let st_res = solver.solve(budget);
+            let ok = if st_res == SolveStatus::Sat {
+                verify_model(&inst.clauses, |l| solver.value(l))
+            } else {
+                true
+            };
+            (st_res, solver.stats(), ok)
+        } else {
+            let mut ps = PortfolioSolver::new(
+                inst.n_vars,
+                PortfolioConfig {
+                    threads,
+                    pin,
+                    base_config: SolverConfig::default(),
+                },
             );
-        }
+            for cl in &inst.clauses {
+                ps.add_clause(cl);
+            }
+            let st_res = ps.solve(budget);
+            let ok = if st_res == SolveStatus::Sat {
+                verify_model(&inst.clauses, |l| ps.value(l))
+            } else {
+                true
+            };
+            (st_res, ps.stats(), ok)
+        };
+        let nodus_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        assert!(model_ok, "INVALID MODEL on {:?}", p);
         if n_stat == SolveStatus::Interrupted {
             nodus_to += 1;
         }
@@ -166,6 +211,7 @@ fn main() {
         tot_kconf += k_conf;
         tot_props += st.propagations;
         tot_otfs += st.otfs_strengthened;
+        tot_shared += st.shared_imported;
 
         match k_stat {
             SolveStatus::Sat => {
@@ -238,7 +284,7 @@ fn main() {
         );
     }
     println!(
-        "TOTAL ({} CNFs, mismatches={}, TO: nodus={}/kissat={}): nodus={:.1}ms ({} conf, {:.1} Mprops/s, otfs={}) | kissat wall={:.1}ms, proc={:.1}ms ({} conf) | wall ratio={:.2}x",
+        "TOTAL ({} CNFs, mismatches={}, TO: nodus={}/kissat={}): nodus={:.1}ms ({} conf, {:.1} Mprops/s, otfs={}, shared={}) | kissat wall={:.1}ms, proc={:.1}ms ({} conf) | wall ratio={:.2}x",
         files.len(),
         mismatches,
         nodus_to,
@@ -247,6 +293,7 @@ fn main() {
         tot_nconf,
         total_mps,
         tot_otfs,
+        tot_shared,
         tot_kwall,
         tot_kproc,
         tot_kconf,
