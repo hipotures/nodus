@@ -167,3 +167,96 @@ fn test_portfolio_fuzz_vs_kissat() {
 
     assert!(sat_cnt > 10 && unsat_cnt > 10, "expected both SAT ({sat_cnt}) and UNSAT ({unsat_cnt})");
 }
+
+#[test]
+fn test_portfolio_in_memory_concurrent_2x2_and_timeout() {
+    use std::thread;
+    use std::time::Instant;
+
+    // 1. Two concurrent 2-thread PinMode::Off portfolios running purely in-memory
+    //    (add_clause + add_xor + model() + num_vars()) — one SAT, one UNSAT.
+    let h_sat = thread::spawn(|| {
+        let mut ps = PortfolioSolver::new(
+            6,
+            PortfolioConfig {
+                threads: 2,
+                pin: PinMode::Off,
+                base_config: SolverConfig::default(),
+            },
+        );
+        // x0 ^ x1 ^ x2 = 1, x2 ^ x3 ^ x4 = 0, x4 | x5, !x0 | x5
+        ps.add_xor(&[0, 1, 2], true);
+        ps.add_xor(&[2, 3, 4], false);
+        ps.add_clause(&[Lit::pos(4), Lit::pos(5)]);
+        ps.add_clause(&[Lit::neg(0), Lit::pos(5)]);
+        assert_eq!(ps.num_vars(), 6);
+        let st = ps.solve(SolveBudget {
+            timeout_ms: Some(5_000),
+            ..Default::default()
+        });
+        assert_eq!(st, SolveStatus::Sat);
+        let m = ps.model().expect("SAT must return Some(model)");
+        assert_eq!(m.len(), 6);
+        assert!(m[0] ^ m[1] ^ m[2]);
+        assert!(!(m[2] ^ m[3] ^ m[4]));
+        assert!(m[4] || m[5]);
+        assert!(!m[0] || m[5]);
+        assert_eq!(ps.value(Lit::pos(5)), Some(m[5]));
+    });
+
+    let h_unsat = thread::spawn(|| {
+        let mut ps = PortfolioSolver::new(
+            4,
+            PortfolioConfig {
+                threads: 2,
+                pin: PinMode::Off,
+                base_config: SolverConfig::default(),
+            },
+        );
+        ps.add_xor(&[0, 1, 2], false);
+        ps.add_xor(&[0, 1, 2], true);
+        let st = ps.solve(SolveBudget {
+            timeout_ms: Some(5_000),
+            ..Default::default()
+        });
+        assert_eq!(st, SolveStatus::Unsat);
+        assert!(ps.model().is_none());
+    });
+
+    h_sat.join().expect("SAT portfolio panicked");
+    h_unsat.join().expect("UNSAT portfolio panicked");
+
+    // 2. Wall-clock timeout enforcement on PHP(11, 10) (110 vars, hard UNSAT for CDCL).
+    let pigeons = 11usize;
+    let holes = 10usize;
+    let mut ps = PortfolioSolver::new(
+        pigeons * holes,
+        PortfolioConfig {
+            threads: 2,
+            pin: PinMode::Off,
+            base_config: SolverConfig::default(),
+        },
+    );
+    for i in 0..pigeons {
+        let cl: Vec<Lit> = (0..holes).map(|j| Lit::pos((i * holes + j) as u32)).collect();
+        ps.add_clause(&cl);
+    }
+    for j in 0..holes {
+        for i1 in 0..pigeons {
+            for i2 in (i1 + 1)..pigeons {
+                ps.add_clause(&[
+                    Lit::neg((i1 * holes + j) as u32),
+                    Lit::neg((i2 * holes + j) as u32),
+                ]);
+            }
+        }
+    }
+    let t0 = Instant::now();
+    let st = ps.solve(SolveBudget {
+        timeout_ms: Some(40),
+        ..Default::default()
+    });
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(st, SolveStatus::Interrupted, "expected timeout on PHP(11,10)");
+    assert!(elapsed_ms < 2_000, "timeout overshot badly: {} ms", elapsed_ms);
+}

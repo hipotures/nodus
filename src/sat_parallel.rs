@@ -730,6 +730,10 @@ impl PortfolioSolver {
         self.telemetry.as_mut()
     }
 
+    pub fn num_vars(&self) -> usize {
+        self.n_vars
+    }
+
     pub fn add_clause(&mut self, lits: &[Lit]) {
         for &l in lits {
             let need = l.var_idx() + 1;
@@ -753,6 +757,7 @@ impl PortfolioSolver {
     pub fn solve(&mut self, budget: SolveBudget) -> SolveStatus {
         self.has_model = false;
         self.model.clear();
+        let solve_start = std::time::Instant::now();
 
         let n_threads = self.cfg.threads.max(1);
         if n_threads == 1 {
@@ -866,6 +871,20 @@ impl PortfolioSolver {
             (None, self.n_vars, Arc::new(self.clauses.clone()))
         };
 
+        let worker_budget = match budget.timeout_ms {
+            Some(ms) => {
+                let elapsed_ms = solve_start.elapsed().as_millis() as u64;
+                if elapsed_ms >= ms {
+                    return SolveStatus::Interrupted;
+                }
+                SolveBudget {
+                    timeout_ms: Some(ms - elapsed_ms),
+                    ..budget
+                }
+            }
+            None => budget,
+        };
+
         let cpus = discover_cpus(self.cfg.pin);
         let hub = Arc::new(ClauseHub::new(n_threads));
         let xors = Arc::new(self.xors.clone());
@@ -927,7 +946,7 @@ impl PortfolioSolver {
                     }
                     solver.add_xor(vars, *rhs);
                 }
-                let status = solver.solve(budget);
+                let status = solver.solve(worker_budget);
                 let st = solver.stats();
                 if let Some(ref ts) = tel_c {
                     *ts.lock().unwrap() = solver.take_telemetry();
@@ -948,7 +967,7 @@ impl PortfolioSolver {
                 if status != SolveStatus::Interrupted {
                     hub_c.cancel.store(true, Ordering::Release);
                     let mut guard = winner_c.lock().unwrap();
-                    if guard.is_none() {
+                    if guard.as_ref().is_none_or(|g| g.0 == SolveStatus::Interrupted) {
                         let model = if status == SolveStatus::Sat {
                             let mut m = vec![0i8; n_vars];
                             for v in 0..n_vars {
@@ -1037,6 +1056,15 @@ impl PortfolioSolver {
             return None;
         }
         Some(if lit.is_neg() { mv < 0 } else { mv > 0 })
+    }
+
+    /// Return the verified satisfying assignment over original variables (`0..num_vars()`)
+    /// after [`SolveStatus::Sat`], or `None` otherwise.
+    pub fn model(&self) -> Option<Vec<bool>> {
+        if !self.has_model {
+            return None;
+        }
+        Some(self.model.iter().map(|&mv| mv > 0).collect())
     }
 
     pub fn stats(&self) -> SolverStats {
