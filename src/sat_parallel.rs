@@ -932,7 +932,20 @@ impl PortfolioSolver {
             } else {
                 None
             };
-            let wcfg = diversify_config(base_cfg, tid);
+            let mut wcfg = diversify_config(base_cfg, tid);
+            // Per-worker `enable_xor` decoupling for pure-DIMACS portfolios:
+            // keep 75% of workers (incl. worker 0) on full-speed CDCL with chronological
+            // backtracking and zero Gauss-Jordan tax, while a diversified 25% subset
+            // (workers 1, 5, 9, 13, ...; worker 1 on 2T-3T) runs AVX-512 XOR extraction
+            // on the exact same post-prefork variable space and shares implied clauses.
+            if base_cfg.enable_xor && xors_c.is_empty() && n_threads >= 2 {
+                let is_xor_worker = if n_threads < 4 {
+                    tid == 1
+                } else {
+                    (tid % 4) == 1
+                };
+                wcfg.enable_xor = is_xor_worker;
+            }
 
             handles.push(thread::spawn(move || {
                 if let Some(cpu) = pin_cpu {

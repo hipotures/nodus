@@ -432,14 +432,163 @@ fn portfolio_4t_8t_16t_matches_1t_on_mixed_circuits() {
             5000,
         );
         for threads in [4usize, 8, 16] {
-            let st_mt = solve_and_verify_pf(n_vars, &clauses, threads, true, 5000);
-            if !matches!(st_1t, SolveStatus::Interrupted)
-                && !matches!(st_mt, SolveStatus::Interrupted)
-            {
-                assert_eq!(st_1t, st_mt, "trial {trial}: 1T != {threads}T portfolio");
+            for enable_xor in [false, true] {
+                let st_mt = solve_and_verify_pf(n_vars, &clauses, threads, enable_xor, 5000);
+                if !matches!(st_1t, SolveStatus::Interrupted)
+                    && !matches!(st_mt, SolveStatus::Interrupted)
+                {
+                    assert_eq!(
+                        st_1t, st_mt,
+                        "trial {trial}: 1T != {threads}T portfolio (xor={enable_xor})"
+                    );
+                }
             }
         }
     }
+}
+
+#[test]
+fn fuzz_portfolio_xor_decoupled_shared_space_4t_8t_16t() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/user".into());
+    let kissat = Path::new(&home).join("bin/kissat");
+
+    let mut state = 0xD0C0_91EA_CAFE_55AAu64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let mut sat_cnt = 0usize;
+    let mut unsat_cnt = 0usize;
+    // Stress mixed XOR + Tseitin + cyclic binary + BVE/cong/factor/probe/sweep + active clause sharing
+    // across 4T, 8T, and 16T with BOTH enable_xor = false and enable_xor = true!
+    for trial in 0..16usize {
+        let n_vars = 40 + (next_u64() as usize) % 24;
+        let sat_planted = (trial & 1) == 0;
+        let planted: Vec<bool> = (0..n_vars).map(|_| (next_u64() & 1) != 0).collect();
+        let mut clauses: Vec<Vec<Lit>> = Vec::new();
+
+        // Inject cyclic binary implications respecting planted assignment on even trials.
+        for i in 0..16usize {
+            let a = i % n_vars;
+            let b = (i + 1) % n_vars;
+            let la = Lit::from_var(a as u32, !planted[a]);
+            let lb = Lit::from_var(b as u32, planted[b]);
+            clauses.push(vec![la, lb]);
+        }
+
+        // Inject 6..10 3-var XOR parity equations encoded in pure DIMACS.
+        let n_xor = 6 + (next_u64() as usize) % 5;
+        for _ in 0..n_xor {
+            let mut vs = [0u32; 3];
+            vs[0] = (next_u64() as u32) % (n_vars as u32);
+            loop {
+                vs[1] = (next_u64() as u32) % (n_vars as u32);
+                if vs[1] != vs[0] {
+                    break;
+                }
+            }
+            loop {
+                vs[2] = (next_u64() as u32) % (n_vars as u32);
+                if vs[2] != vs[0] && vs[2] != vs[1] {
+                    break;
+                }
+            }
+            let rhs = if sat_planted {
+                planted[vs[0] as usize] ^ planted[vs[1] as usize] ^ planted[vs[2] as usize]
+            } else {
+                (next_u64() & 1) != 0
+            };
+            for mask in 0u32..8 {
+                if ((mask.count_ones() & 1) == 1) != rhs {
+                    clauses.push(vec![
+                        Lit::from_var(vs[0], ((mask >> 0) & 1) == 1),
+                        Lit::from_var(vs[1], ((mask >> 1) & 1) == 1),
+                        Lit::from_var(vs[2], ((mask >> 2) & 1) == 1),
+                    ]);
+                }
+            }
+        }
+
+        // Add random 3-SAT clauses (with a biclique on trial % 2 == 0).
+        let n_rand = if sat_planted { n_vars * 2 } else { n_vars * 3 };
+        for _ in 0..n_rand {
+            let mut lits = Vec::with_capacity(3);
+            while lits.len() < 3 {
+                let v = (next_u64() as u32) % (n_vars as u32);
+                if !lits.iter().any(|x: &Lit| x.var_idx() == v as usize) {
+                    lits.push(Lit::from_var(v, (next_u64() & 1) != 0));
+                }
+            }
+            if sat_planted && !lits.iter().any(|l| planted[l.var_idx()] ^ l.is_neg()) {
+                let v0 = lits[0].var_idx();
+                lits[0] = Lit::from_var(v0 as u32, !planted[v0]);
+            }
+            clauses.push(lits);
+        }
+
+        let st_1t = solve_and_verify_1t(
+            n_vars,
+            &clauses,
+            SolverConfig {
+                gear2_conflict_threshold: 0,
+                seed: 5000 + trial as u64,
+                ..Default::default()
+            },
+            5000,
+        );
+        for threads in [4usize, 8, 16] {
+            for enable_xor in [false, true] {
+                let st_mt = solve_and_verify_pf(n_vars, &clauses, threads, enable_xor, 5000);
+                if !matches!(st_1t, SolveStatus::Interrupted)
+                    && !matches!(st_mt, SolveStatus::Interrupted)
+                {
+                    assert_eq!(
+                        st_1t, st_mt,
+                        "xor decoupled trial {trial}: 1T != {threads}T (xor={enable_xor})"
+                    );
+                }
+            }
+        }
+
+        if kissat.exists() && !matches!(st_1t, SolveStatus::Interrupted) {
+            let mut dimacs = format!("p cnf {n_vars} {}\n", clauses.len());
+            for cl in &clauses {
+                for &l in cl {
+                    dimacs.push_str(&format!("{} ", l.to_dimacs()));
+                }
+                dimacs.push_str("0\n");
+            }
+            let mut child = Command::new(&kissat)
+                .arg("-q")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(dimacs.as_bytes()).unwrap();
+            let k_st = match child.wait().unwrap().code() {
+                Some(10) => SolveStatus::Sat,
+                Some(20) => SolveStatus::Unsat,
+                _ => SolveStatus::Interrupted,
+            };
+            if k_st != SolveStatus::Interrupted {
+                assert_eq!(st_1t, k_st, "xor decoupled trial {trial}: nodus != kissat");
+            }
+        }
+
+        match st_1t {
+            SolveStatus::Sat => sat_cnt += 1,
+            SolveStatus::Unsat => unsat_cnt += 1,
+            SolveStatus::Interrupted => {}
+        }
+    }
+    assert!(sat_cnt > 0 && unsat_cnt > 0, "sat={sat_cnt}, unsat={unsat_cnt}");
 }
 
 #[test]

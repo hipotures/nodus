@@ -76,6 +76,7 @@ fn main() {
     let mut timeout_s = 5u64;
     let mut threads = 1usize;
     let mut pin = PinMode::Off;
+    let mut enable_xor = true;
     let mut positional = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -97,6 +98,12 @@ fn main() {
         } else if let Some(val) = args[i].strip_prefix("--pin=") {
             pin = PinMode::parse(val).expect("invalid --pin (off|ccd0|physical)");
             i += 1;
+        } else if args[i] == "--no-xor" {
+            enable_xor = false;
+            i += 1;
+        } else if args[i] == "--xor" {
+            enable_xor = true;
+            i += 1;
         } else {
             positional.push(args[i].clone());
             i += 1;
@@ -114,8 +121,8 @@ fn main() {
     let files = collect_cnfs(dirs);
 
     println!(
-        "Config: threads={} pin={:?} timeout={}s",
-        threads, pin, timeout_s
+        "Config: threads={} pin={:?} xor={} timeout={}s",
+        threads, pin, enable_xor, timeout_s
     );
     println!(
         "{:<22} {:>5} {:>5} {:>4} | {:>9} {:>8} {:>6} {:>7} {:>11} | {:>9} {:>9} {:>8} | {:>6}",
@@ -160,8 +167,12 @@ fn main() {
             timeout_ms: Some(timeout_s * 1000),
             ..Default::default()
         };
+        let base_cfg = SolverConfig {
+            enable_xor,
+            ..SolverConfig::default()
+        };
         let (n_stat, st, model_ok) = if threads == 1 {
-            let mut solver = Solver::new(inst.n_vars, SolverConfig::default());
+            let mut solver = Solver::new(inst.n_vars, base_cfg);
             for cl in &inst.clauses {
                 solver.add_clause(cl);
             }
@@ -178,7 +189,7 @@ fn main() {
                 PortfolioConfig {
                     threads,
                     pin,
-                    base_config: SolverConfig::default(),
+                    base_config: base_cfg,
                 },
             );
             for cl in &inst.clauses {
