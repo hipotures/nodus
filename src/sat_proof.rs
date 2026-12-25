@@ -69,6 +69,30 @@ impl LratWriter {
         self.last_id = id;
     }
 
+    /// Write an LRAT RAT clause addition line allowing negative witness clause IDs:
+    /// `<id> <pivot> <lits...> 0 <signed_hints...> 0\n`.
+    pub fn add_clause_rat(&mut self, id: ClauseId, lits: &[u32], hints: &[i64]) {
+        if self.io_err.is_some() {
+            return;
+        }
+        use std::fmt::Write as _;
+        self.line_buf.clear();
+        let _ = write!(self.line_buf, "{id}");
+        for &code in lits {
+            let d = Lit::from_code(code).to_dimacs();
+            let _ = write!(self.line_buf, " {d}");
+        }
+        self.line_buf.push_str(" 0");
+        for &h in hints {
+            let _ = write!(self.line_buf, " {h}");
+        }
+        self.line_buf.push_str(" 0\n");
+        if let Err(e) = self.writer.write_all(self.line_buf.as_bytes()) {
+            self.io_err = Some(e);
+        }
+        self.last_id = id;
+    }
+
     /// Write an LRAT deletion line: `<last_id> d <del_ids...> 0\n`.
     pub fn delete_clauses(&mut self, del_ids: &[ClauseId]) {
         if del_ids.is_empty() || self.io_err.is_some() {

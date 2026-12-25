@@ -830,18 +830,19 @@ pub struct Solver {
     pub(crate) xor_conflicts: u64,
 
     // Phase 4 LRAT proof streaming state (unused & empty when PROOF == false)
-    lrat: Option<LratWriter>,
+    pub(crate) lrat: Option<LratWriter>,
     next_clause_id: ClauseId,
-    unit_id: Vec<ClauseId>,
-    bin_ids: Vec<Vec<ClauseId>>,
+    pub(crate) unit_id: Vec<ClauseId>,
+    pub(crate) bin_ids: Vec<Vec<ClauseId>>,
     lrat_init_conflict: Option<(ClauseId, ClauseId)>,
-    lrat_empty_emitted: bool,
+    pub(crate) lrat_empty_emitted: bool,
+    proof_inproc_done: bool,
     lrat_lvl0_hints: Vec<ClauseId>,
     lrat_min_hints: Vec<ClauseId>,
     lrat_res_hints: Vec<ClauseId>,
     lrat_dropped: Vec<u32>,
     lrat_hints: Vec<ClauseId>,
-    lrat_del_ids: Vec<ClauseId>,
+    pub(crate) lrat_del_ids: Vec<ClauseId>,
 
     // Phase 4 multi-threaded portfolio clause sharing state (None when 1 thread)
     clause_hub: Option<Arc<ClauseHub>>,
@@ -1011,6 +1012,7 @@ impl Solver {
             bin_ids: Vec::new(),
             lrat_init_conflict: None,
             lrat_empty_emitted: false,
+            proof_inproc_done: false,
             lrat_lvl0_hints: Vec::new(),
             lrat_min_hints: Vec::new(),
             lrat_res_hints: Vec::new(),
@@ -1068,13 +1070,14 @@ impl Solver {
     }
 
     /// Attach an ASCII LRAT proof writer before loading clauses (`add_clause`).
-    /// Automatically disables non-LRAT-logged transforms (inproc/XOR) for 100% proof soundness.
+    /// Keeps non-LRAT-logged transforms (`bve`, `xor`, `vivify`, `subsumption`, `scc`) off
+    /// while enabling LRAT-certified congruence closure (RUP) and clause factoring (RAT).
     pub fn attach_lrat(&mut self, writer: LratWriter) {
         self.lrat = Some(writer);
         self.cfg.enable_inproc = false;
         self.cfg.enable_bve = false;
-        self.cfg.enable_factor = false;
-        self.cfg.enable_congruence = false;
+        self.cfg.enable_factor = true;
+        self.cfg.enable_congruence = true;
         self.cfg.enable_xor = false;
         self.unit_id.resize(self.n_vars, 0);
         self.bin_ids.resize_with(2 * self.n_vars, Vec::new);
@@ -1501,13 +1504,13 @@ impl Solver {
     }
 
     #[inline]
-    fn alloc_clause_id(&mut self) -> ClauseId {
+    pub(crate) fn alloc_clause_id(&mut self) -> ClauseId {
         self.next_clause_id += 1;
         self.next_clause_id
     }
 
     #[inline]
-    fn clause_id(&self, cref: u32) -> ClauseId {
+    pub(crate) fn clause_id(&self, cref: u32) -> ClauseId {
         let base = cref as usize;
         let len = self.arena[base] as usize;
         let pos = base + CLAUSE_HDR_WORDS + len;
@@ -1515,13 +1518,13 @@ impl Solver {
     }
 
     #[inline]
-    fn push_clause_id_words(arena: &mut Vec<u32>, id: ClauseId) {
+    pub(crate) fn push_clause_id_words(arena: &mut Vec<u32>, id: ClauseId) {
         arena.push(id as u32);
         arena.push((id >> 32) as u32);
     }
 
     #[inline]
-    fn attach_binary_dedup_proof(&mut self, a: u32, b: u32, id: ClauseId) -> bool {
+    pub(crate) fn attach_binary_dedup_proof(&mut self, a: u32, b: u32, id: ClauseId) -> bool {
         let wa = &mut self.bin_watches[(a ^ 1) as usize];
         if !wa.contains(&b) {
             wa.push(b);
@@ -1536,7 +1539,7 @@ impl Solver {
     }
 
     #[inline]
-    fn find_binary_id(&self, a: u32, b: u32) -> ClauseId {
+    pub(crate) fn find_binary_id(&self, a: u32, b: u32) -> ClauseId {
         let wa = &self.bin_watches[(a ^ 1) as usize];
         if let Some(pos) = wa.iter().position(|&x| x == b) {
             self.bin_ids[(a ^ 1) as usize][pos]
@@ -1624,7 +1627,7 @@ impl Solver {
 
     /// Emit LRAT unit clauses for all literals newly propagated at decision level 0,
     /// and if `confl` is `Some`, emit the final empty clause.
-    fn log_level0_props_and_conflict(&mut self, old_trail_len: usize, confl: Option<&Conflict>) {
+    pub(crate) fn log_level0_props_and_conflict(&mut self, old_trail_len: usize, confl: Option<&Conflict>) {
         debug_assert_eq!(self.decision_level(), 0);
         let new_len = self.trail.len();
         for idx in old_trail_len..new_len {
@@ -1757,6 +1760,23 @@ impl Solver {
         }
         if PROOF && self.trail.len() > pre_len {
             self.log_level0_props_and_conflict(pre_len, None);
+        }
+        // In LRAT proof mode, run certified level-0 congruence closure (RUP) and
+        // biclique factoring (RAT with fresh extension vars) once before search.
+        if PROOF && !self.proof_inproc_done && self.conflicts == 0 {
+            self.proof_inproc_done = true;
+            if self.cfg.enable_congruence {
+                self.run_congruence_impl::<true>();
+                if !self.ok {
+                    return SolveStatus::Unsat;
+                }
+            }
+            if self.cfg.enable_factor {
+                self.run_factor_impl::<true>();
+                if !self.ok {
+                    return SolveStatus::Unsat;
+                }
+            }
         }
         // If explicit `add_xor` constraints were supplied, initialize AVX-512 Gauss-Jordan
         // immediately before search (zero overhead for pure DIMACS Gear-1 CNFs).
@@ -3690,7 +3710,7 @@ impl Solver {
         self.seen_list.clear();
     }
 
-    fn reduce_db_and_compact<const PROOF: bool>(&mut self) {
+    pub(crate) fn reduce_db_and_compact<const PROOF: bool>(&mut self) {
         // Must only be called at decision level 0.
         if PROOF {
             self.lrat_del_ids.clear();

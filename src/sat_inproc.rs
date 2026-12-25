@@ -2165,10 +2165,24 @@ impl Solver {
     /// restricted to original variables satisfies all original clauses.
     /// Returns the number of fresh extension variables introduced in this round.
     pub(crate) fn run_factor(&mut self) -> usize {
+        self.run_factor_impl::<false>()
+    }
+
+    pub(crate) fn run_factor_impl<const PROOF: bool>(&mut self) -> usize {
         debug_assert_eq!(self.decision_level(), 0);
-        if !self.ok || self.propagate().is_some() {
+        if !self.ok {
+            return 0;
+        }
+        let pre_len = self.trail.len();
+        if let Some(cfl) = self.propagate() {
+            if PROOF {
+                self.log_level0_props_and_conflict(pre_len, Some(&cfl));
+            }
             self.ok = false;
             return 0;
+        }
+        if PROOF && self.trail.len() > pre_len {
+            self.log_level0_props_and_conflict(pre_len, None);
         }
 
         let max_total_ext = self.orig_n_vars;
@@ -2190,11 +2204,16 @@ impl Solver {
             deleted: bool,
             /// Original arena cref, `u32::MAX` if binary, `u32::MAX - 1` if newly created.
             orig_cref: u32,
+            lrat_id: u64,
         }
 
         let mut f_clauses: Vec<FactorClause> =
             Vec::with_capacity(self.clause_refs.len() + self.bin_clause_count);
         let mut occ: Vec<Vec<usize>> = vec![Vec::new(); 2 * self.n_vars];
+        let mut proof_del_ids: Vec<u64> = Vec::new();
+        let mut pos_ids_buf: Vec<u64> = Vec::new();
+        let mut rat_lits_buf: Vec<u32> = Vec::new();
+        let mut rat_hints_buf: Vec<i64> = Vec::new();
 
         // Snapshot live binary clauses (`a < b`) touching only unassigned, non-eliminated vars.
         for p in 0..(2 * self.n_vars) as u32 {
@@ -2202,13 +2221,14 @@ impl Solver {
             if self.eliminated[(a >> 1) as usize] || self.values[a as usize] != 0 {
                 continue;
             }
-            for &b in &self.bin_watches[p as usize] {
+            for (bi, &b) in self.bin_watches[p as usize].iter().enumerate() {
                 if a >= b || self.eliminated[(b >> 1) as usize] || self.values[b as usize] != 0 {
                     continue;
                 }
                 let lits = vec![a, b];
                 let sig = clause_signature(&lits);
                 let cid = f_clauses.len();
+                let lrat_id = if PROOF { self.bin_ids[p as usize][bi] } else { 0 };
                 occ[a as usize].push(cid);
                 occ[b as usize].push(cid);
                 f_clauses.push(FactorClause {
@@ -2216,6 +2236,7 @@ impl Solver {
                     sig,
                     deleted: false,
                     orig_cref: u32::MAX,
+                    lrat_id,
                 });
             }
         }
@@ -2247,6 +2268,7 @@ impl Solver {
             lits.sort_unstable();
             let sig = clause_signature(&lits);
             let cid = f_clauses.len();
+            let lrat_id = if PROOF { self.clause_id(cref) } else { 0 };
             for &l in &lits {
                 occ[l as usize].push(cid);
             }
@@ -2255,6 +2277,7 @@ impl Solver {
                 sig,
                 deleted: false,
                 orig_cref: cref,
+                lrat_id,
             });
         }
 
@@ -2508,11 +2531,25 @@ impl Solver {
             for &(_, ref cids) in &row_cids {
                 for &cid in cids {
                     f_clauses[cid].deleted = true;
+                    if PROOF {
+                        proof_del_ids.push(f_clauses[cid].lrat_id);
+                    }
                 }
             }
 
-            // Add m binary clauses: (x | l) for each l in L.
+            // Add m binary clauses: (x | l) for each l in L (vacuously RAT on fresh pivot `x`).
+            pos_ids_buf.clear();
             for &l in &l_set {
+                let pos_id = if PROOF {
+                    let id = self.alloc_clause_id();
+                    if let Some(ref mut w) = self.lrat {
+                        w.add_clause_rat(id, &[pos_x, l], &[]);
+                    }
+                    pos_ids_buf.push(id);
+                    id
+                } else {
+                    0
+                };
                 let (a, b) = if pos_x < l { (pos_x, l) } else { (l, pos_x) };
                 let lits = vec![a, b];
                 let sig = clause_signature(&lits);
@@ -2524,13 +2561,38 @@ impl Solver {
                     sig,
                     deleted: false,
                     orig_cref: u32::MAX - 1,
+                    lrat_id: pos_id,
                 });
                 cid_stamp.push(0);
             }
 
             // Add n quotient clauses: (~x | Q_j) for each Q_j in Q.
-            for &(r, _) in &row_cids {
+            // In LRAT mode, emit RAT step on pivot `neg_x` with witness `-pos_id[i]` paired
+            // with original clause ID `orig_id[j][i]` (1-to-1 with `l_set` order).
+            for &(r, ref cids) in &row_cids {
                 let base_cid = base_rows[r];
+                let q_id = if PROOF {
+                    rat_lits_buf.clear();
+                    rat_lits_buf.push(neg_x);
+                    for &l in &f_clauses[base_cid].lits {
+                        if l != l0 {
+                            rat_lits_buf.push(l);
+                        }
+                    }
+                    rat_hints_buf.clear();
+                    debug_assert_eq!(cids.len(), pos_ids_buf.len());
+                    for (&pid, &orig_cid) in pos_ids_buf.iter().zip(cids.iter()) {
+                        rat_hints_buf.push(-(pid as i64));
+                        rat_hints_buf.push(f_clauses[orig_cid].lrat_id as i64);
+                    }
+                    let id = self.alloc_clause_id();
+                    if let Some(ref mut w) = self.lrat {
+                        w.add_clause_rat(id, &rat_lits_buf, &rat_hints_buf);
+                    }
+                    id
+                } else {
+                    0
+                };
                 let mut q_lits = Vec::with_capacity(f_clauses[base_cid].lits.len());
                 q_lits.push(neg_x);
                 for &l in &f_clauses[base_cid].lits {
@@ -2549,6 +2611,7 @@ impl Solver {
                     sig,
                     deleted: false,
                     orig_cref: u32::MAX - 1,
+                    lrat_id: q_id,
                 });
                 cid_stamp.push(0);
             }
@@ -2598,10 +2661,26 @@ impl Solver {
             for p in 0..(2 * self.n_vars) as u32 {
                 let a = p ^ 1;
                 let bw = &mut self.bin_watches[p as usize];
-                bw.retain(|&b| {
-                    let key = if a < b { (a, b) } else { (b, a) };
-                    !del_bins.contains(&key)
-                });
+                if PROOF {
+                    let bi = &mut self.bin_ids[p as usize];
+                    let mut w = 0usize;
+                    for r in 0..bw.len() {
+                        let b = bw[r];
+                        let key = if a < b { (a, b) } else { (b, a) };
+                        if !del_bins.contains(&key) {
+                            bw[w] = b;
+                            bi[w] = bi[r];
+                            w += 1;
+                        }
+                    }
+                    bw.truncate(w);
+                    bi.truncate(w);
+                } else {
+                    bw.retain(|&b| {
+                        let key = if a < b { (a, b) } else { (b, a) };
+                        !del_bins.contains(&key)
+                    });
+                }
                 total_entries += bw.len();
             }
             self.bin_clause_count = total_entries / 2;
@@ -2620,24 +2699,60 @@ impl Solver {
                 1 => {
                     if self.eval(fc.lits[0]) == 0 {
                         self.enqueue(fc.lits[0], Reason::DECISION);
+                        if PROOF {
+                            self.unit_id[(fc.lits[0] >> 1) as usize] = fc.lrat_id;
+                        }
+                    } else if PROOF {
+                        proof_del_ids.push(fc.lrat_id);
                     }
                 }
-                2 => self.attach_binary_dedup(fc.lits[0], fc.lits[1]),
+                2 => {
+                    if PROOF {
+                        if !self.attach_binary_dedup_proof(fc.lits[0], fc.lits[1], fc.lrat_id) {
+                            proof_del_ids.push(fc.lrat_id);
+                        }
+                    } else {
+                        self.attach_binary_dedup(fc.lits[0], fc.lits[1]);
+                    }
+                }
                 _ => {
                     let cref = self.arena.len() as u32;
                     self.arena.push(fc.lits.len() as u32);
                     self.arena.push(pack_meta(0, 0, 0));
                     self.arena.extend_from_slice(&fc.lits);
+                    if PROOF {
+                        Self::push_clause_id_words(&mut self.arena, fc.lrat_id);
+                    }
                     self.clause_refs.push(cref);
                 }
             }
         }
 
+        if PROOF && !proof_del_ids.is_empty() {
+            if let Some(ref mut w) = self.lrat {
+                w.delete_clauses(&proof_del_ids);
+            }
+        }
+
         self.factored_vars += factored_now as u64;
-        self.compact_clauses_level0();
-        if !self.ok || self.propagate().is_some() {
+        if PROOF {
+            self.reduce_db_and_compact::<true>();
+        } else {
+            self.compact_clauses_level0();
+        }
+        if !self.ok {
+            return factored_now;
+        }
+        let pre_len2 = self.trail.len();
+        if let Some(cfl) = self.propagate() {
+            if PROOF {
+                self.log_level0_props_and_conflict(pre_len2, Some(&cfl));
+            }
             self.ok = false;
             return factored_now;
+        }
+        if PROOF && self.trail.len() > pre_len2 {
+            self.log_level0_props_and_conflict(pre_len2, None);
         }
 
         self.factor_rounds += 1;
@@ -2658,11 +2773,25 @@ impl Solver {
     ///
     /// Returns the number of variables merged by congruence closure.
     pub(crate) fn run_congruence(&mut self) -> usize {
+        self.run_congruence_impl::<false>()
+    }
+
+    pub(crate) fn run_congruence_impl<const PROOF: bool>(&mut self) -> usize {
         use std::collections::HashMap;
         debug_assert_eq!(self.decision_level(), 0);
-        if !self.ok || self.propagate().is_some() {
+        if !self.ok {
+            return 0;
+        }
+        let pre_len0 = self.trail.len();
+        if let Some(cfl) = self.propagate() {
+            if PROOF {
+                self.log_level0_props_and_conflict(pre_len0, Some(&cfl));
+            }
             self.ok = false;
             return 0;
+        }
+        if PROOF && self.trail.len() > pre_len0 {
+            self.log_level0_props_and_conflict(pre_len0, None);
         }
 
         #[derive(Clone, PartialEq, Eq, Hash)]
@@ -2677,7 +2806,140 @@ impl Solver {
             Ite { cond: u32, t: u32, e: u32 },
         }
 
-        let max_passes = 3usize;
+        #[derive(Clone)]
+        enum GateProof {
+            None,
+            And {
+                imp_ids: Vec<u64>,
+                def_id: u64,
+            },
+            CaseSplit {
+                /// Clauses defining this gate as `(lits, lrat_id)`.
+                clauses: Vec<(Vec<u32>, u64)>,
+                /// Branch literals to split on (len 1 for XOR2/ITE, len 2 for XOR3).
+                split_vars: Vec<u32>,
+            },
+        }
+
+        #[derive(Clone)]
+        struct GateEntry {
+            out_lit: u32,
+            proof: GateProof,
+        }
+
+        /// Find the unique clause in `clauses` containing every literal in `must_have`.
+        fn find_cl_id(clauses: &[(Vec<u32>, u64)], must_have: &[u32]) -> u64 {
+            for (lits, cid) in clauses {
+                if must_have.iter().all(|m| lits.contains(m)) {
+                    return *cid;
+                }
+            }
+            panic!("congruence LRAT proof clause missing for {:?}", must_have);
+        }
+
+        /// Emit RUP proof of `src_out => dst_out` (clause `[~src_out, dst_out]`, or unit `[~src_out]`
+        /// when `dst_out == src_out ^ 1`). Returns `(derived_id, temp_ids_to_delete)`.
+        fn emit_impl_lrat(
+            w: &mut crate::sat_proof::LratWriter,
+            next_id: &mut u64,
+            src_out: u32,
+            src_proof: &GateProof,
+            dst_out: u32,
+            dst_proof: &GateProof,
+        ) -> (u64, Vec<u64>) {
+            let mut alloc = || {
+                *next_id += 1;
+                *next_id
+            };
+            let target: Vec<u32> = if dst_out == (src_out ^ 1) {
+                vec![src_out ^ 1]
+            } else {
+                vec![src_out ^ 1, dst_out]
+            };
+            let mut dels = Vec::new();
+            match (src_proof, dst_proof) {
+                (
+                    GateProof::And { imp_ids, .. },
+                    GateProof::And { def_id, .. },
+                ) => {
+                    let mut hints = Vec::with_capacity(imp_ids.len() + 1);
+                    hints.extend_from_slice(imp_ids);
+                    hints.push(*def_id);
+                    let id = alloc();
+                    w.add_clause(id, &target, &hints);
+                    (id, dels)
+                }
+                (
+                    GateProof::CaseSplit { clauses: sc, split_vars },
+                    GateProof::CaseSplit { clauses: dc, .. },
+                ) => {
+                    let mut cl = target.clone();
+                    if split_vars.len() == 1 {
+                        let v0 = split_vars[0];
+                        let p0 = v0 << 1;
+                        let n0 = p0 | 1;
+                        // Case 0: assume p0 false (clause contains p0).
+                        cl.push(p0);
+                        let hs0 = [
+                            find_cl_id(sc, &[src_out ^ 1, p0]),
+                            find_cl_id(dc, &[dst_out, p0]),
+                        ];
+                        let t0 = alloc();
+                        w.add_clause(t0, &cl, &hs0);
+                        dels.push(t0);
+                        cl.pop();
+                        // Case 1: assume p0 true (clause contains n0).
+                        cl.push(n0);
+                        let hs1 = [
+                            find_cl_id(sc, &[src_out ^ 1, n0]),
+                            find_cl_id(dc, &[dst_out, n0]),
+                        ];
+                        let t1 = alloc();
+                        w.add_clause(t1, &cl, &hs1);
+                        dels.push(t1);
+                        cl.pop();
+                        let id = alloc();
+                        w.add_clause(id, &target, &[t0, t1]);
+                        (id, dels)
+                    } else {
+                        debug_assert_eq!(split_vars.len(), 2);
+                        let p0 = split_vars[0] << 1;
+                        let n0 = p0 | 1;
+                        let p1 = split_vars[1] << 1;
+                        let n1 = p1 | 1;
+                        let mut mids = [0u64; 2];
+                        for (bi, &l0) in [p0, n0].iter().enumerate() {
+                            let mut sub = [0u64; 2];
+                            for (bj, &l1) in [p1, n1].iter().enumerate() {
+                                let mut c = target.clone();
+                                c.push(l0);
+                                c.push(l1);
+                                let hs = [
+                                    find_cl_id(sc, &[src_out ^ 1, l0, l1]),
+                                    find_cl_id(dc, &[dst_out, l0, l1]),
+                                ];
+                                let tid = alloc();
+                                w.add_clause(tid, &c, &hs);
+                                dels.push(tid);
+                                sub[bj] = tid;
+                            }
+                            let mut c = target.clone();
+                            c.push(l0);
+                            let mid = alloc();
+                            w.add_clause(mid, &c, &sub);
+                            dels.push(mid);
+                            mids[bi] = mid;
+                        }
+                        let id = alloc();
+                        w.add_clause(id, &target, &mids);
+                        (id, dels)
+                    }
+                }
+                _ => unreachable!("mismatched congruence gate proof kinds"),
+            }
+        }
+
+        let max_passes = if PROOF { 1usize } else { 3usize };
         let tick_limit: u64 = 500_000;
         let mut ticks: u64 = 0;
         let mut total_merged = 0usize;
@@ -2688,6 +2950,7 @@ impl Solver {
             }
             let n_lits = 2 * self.n_vars;
             let mut clauses: Vec<Vec<u32>> = Vec::new();
+            let mut clause_ids: Vec<u64> = Vec::new();
             let mut occ: Vec<Vec<usize>> = vec![Vec::new(); n_lits];
 
             for &cref in &self.clause_refs {
@@ -2718,22 +2981,34 @@ impl Solver {
                     occ[l as usize].push(cid);
                 }
                 clauses.push(lits);
+                if PROOF {
+                    clause_ids.push(self.clause_id(cref));
+                }
             }
 
-            let mut table: HashMap<GateKey, u32> = HashMap::with_capacity(self.n_vars);
+            let mut table: HashMap<GateKey, GateEntry> = HashMap::with_capacity(self.n_vars);
             let mut equivs: Vec<(u32, u32)> = Vec::new();
+            let mut proof_equivs: Vec<(GateEntry, GateEntry)> = Vec::new();
+            let mut proof_contra: Option<(GateEntry, GateEntry)> = None;
+            let mut found_contra = false;
 
-            let mut record_gate = |key: GateKey, out_lit: u32| -> bool {
-                if let Some(&prev) = table.get(&key) {
-                    if prev == out_lit {
+            let mut record_gate = |key: GateKey, entry: GateEntry| -> bool {
+                if let Some(prev) = table.get(&key) {
+                    if prev.out_lit == entry.out_lit {
                         return true;
                     }
-                    if prev == (out_lit ^ 1) {
+                    if prev.out_lit == (entry.out_lit ^ 1) {
+                        if PROOF {
+                            proof_contra = Some((prev.clone(), entry));
+                        }
                         return false; // immediate contradiction: x <=> ~x
                     }
-                    equivs.push((prev, out_lit));
+                    equivs.push((prev.out_lit, entry.out_lit));
+                    if PROOF {
+                        proof_equivs.push((prev.clone(), entry));
+                    }
                 } else {
-                    table.insert(key, out_lit);
+                    table.insert(key, entry);
                 }
                 true
             };
@@ -2782,16 +3057,38 @@ impl Solver {
                     {
                         continue;
                     }
-                    if !record_gate(GateKey::And(inputs_buf.clone()), out_lit) {
+                    let proof = if PROOF {
+                        let imp_ids: Vec<u64> = inputs_buf
+                            .iter()
+                            .map(|&inp| self.find_binary_id(out_lit ^ 1, inp))
+                            .collect();
+                        GateProof::And {
+                            imp_ids,
+                            def_id: clause_ids[cid],
+                        }
+                    } else {
+                        GateProof::None
+                    };
+                    if !record_gate(
+                        GateKey::And(inputs_buf.clone()),
+                        GateEntry { out_lit, proof },
+                    ) {
+                        if PROOF {
+                            found_contra = true;
+                            break;
+                        }
                         self.ok = false;
                         return total_merged;
                     }
+                }
+                if PROOF && found_contra {
+                    break;
                 }
             }
 
             // 2. XOR (arity 2..=3) and ITE gates on positive variable representatives.
             for v in 0..self.n_vars {
-                if ticks >= tick_limit {
+                if ticks >= tick_limit || (PROOF && found_contra) {
                     break;
                 }
                 if self.eliminated[v] || self.values[v << 1] != 0 {
@@ -2811,7 +3108,8 @@ impl Solver {
 
                 // 2a. 2-input XOR: (v, a, b), (v, ~a, ~b) and (~v, a, ~b), (~v, ~a, b)
                 'xor2: for i in 0..pos.len() {
-                    let c1 = &clauses[pos[i]];
+                    let p1_id = pos[i];
+                    let c1 = &clauses[p1_id];
                     if c1.len() != 3 {
                         continue;
                     }
@@ -2827,32 +3125,53 @@ impl Solver {
                     if (a >> 1) == (b >> 1) {
                         continue;
                     }
-                    let has_p2 = pos[(i + 1)..].iter().any(|&pid| {
+                    let Some(p2_id) = pos[(i + 1)..].iter().copied().find(|&pid| {
                         let c = &clauses[pid];
                         c.len() == 3 && c.contains(&(a ^ 1)) && c.contains(&(b ^ 1))
-                    });
-                    if !has_p2 {
+                    }) else {
                         continue;
-                    }
-                    let has_n1 = neg.iter().any(|&nid| {
+                    };
+                    let Some(n1_id) = neg.iter().copied().find(|&nid| {
                         let c = &clauses[nid];
                         c.len() == 3 && c.contains(&a) && c.contains(&(b ^ 1))
-                    });
-                    let has_n2 = neg.iter().any(|&nid| {
+                    }) else {
+                        continue;
+                    };
+                    let Some(n2_id) = neg.iter().copied().find(|&nid| {
                         let c = &clauses[nid];
                         c.len() == 3 && c.contains(&(a ^ 1)) && c.contains(&b)
-                    });
-                    if has_n1 && has_n2 {
-                        let parity = ((a & 1) ^ (b & 1) ^ 1) as u8;
-                        let out = if parity == 1 { neg_lit } else { pos_lit };
-                        let mut vs = vec![a >> 1, b >> 1];
-                        vs.sort_unstable();
-                        if !record_gate(GateKey::Xor(vs), out) {
-                            self.ok = false;
-                            return total_merged;
+                    }) else {
+                        continue;
+                    };
+                    let parity = ((a & 1) ^ (b & 1) ^ 1) as u8;
+                    let out = if parity == 1 { neg_lit } else { pos_lit };
+                    let mut vs = vec![a >> 1, b >> 1];
+                    vs.sort_unstable();
+                    let proof = if PROOF {
+                        GateProof::CaseSplit {
+                            clauses: vec![
+                                (clauses[p1_id].clone(), clause_ids[p1_id]),
+                                (clauses[p2_id].clone(), clause_ids[p2_id]),
+                                (clauses[n1_id].clone(), clause_ids[n1_id]),
+                                (clauses[n2_id].clone(), clause_ids[n2_id]),
+                            ],
+                            split_vars: vec![vs[0]],
                         }
-                        break 'xor2;
+                    } else {
+                        GateProof::None
+                    };
+                    if !record_gate(GateKey::Xor(vs), GateEntry { out_lit: out, proof }) {
+                        if PROOF {
+                            found_contra = true;
+                            break 'xor2;
+                        }
+                        self.ok = false;
+                        return total_merged;
                     }
+                    break 'xor2;
+                }
+                if PROOF && found_contra {
+                    break;
                 }
 
                 // 2b. ITE: (~s, ~t, v), (s, ~e, v), (~s, t, ~v), (s, e, ~v)
@@ -2872,13 +3191,12 @@ impl Solver {
                     for &(ns, nt) in &[(pair[0], pair[1]), (pair[1], pair[0])] {
                         let s = ns ^ 1;
                         let t = nt ^ 1;
-                        let has_n1 = neg.iter().any(|&nid| {
+                        let Some(n1_id) = neg.iter().copied().find(|&nid| {
                             let c = &clauses[nid];
                             c.len() == 3 && c.contains(&ns) && c.contains(&t)
-                        });
-                        if !has_n1 {
+                        }) else {
                             continue;
-                        }
+                        };
                         for &p2 in pos {
                             if p2 == p1 {
                                 continue;
@@ -2898,32 +3216,55 @@ impl Solver {
                             {
                                 continue;
                             }
-                            let has_n2 = neg.iter().any(|&nid| {
+                            let Some(n2_id) = neg.iter().copied().find(|&nid| {
                                 let c = &clauses[nid];
                                 c.len() == 3 && c.contains(&s) && c.contains(&e)
-                            });
-                            if has_n2 {
-                                let mut cond = s;
-                                let mut tv = t;
-                                let mut ev = e;
-                                let mut out = pos_lit;
-                                if (cond & 1) != 0 {
-                                    cond ^= 1;
-                                    std::mem::swap(&mut tv, &mut ev);
-                                }
-                                if (tv & 1) != 0 {
-                                    out ^= 1;
-                                    tv ^= 1;
-                                    ev ^= 1;
-                                }
-                                if !record_gate(GateKey::Ite { cond, t: tv, e: ev }, out) {
-                                    self.ok = false;
-                                    return total_merged;
-                                }
-                                break 'ite;
+                            }) else {
+                                continue;
+                            };
+                            let mut cond = s;
+                            let mut tv = t;
+                            let mut ev = e;
+                            let mut out = pos_lit;
+                            if (cond & 1) != 0 {
+                                cond ^= 1;
+                                std::mem::swap(&mut tv, &mut ev);
                             }
+                            if (tv & 1) != 0 {
+                                out ^= 1;
+                                tv ^= 1;
+                                ev ^= 1;
+                            }
+                            let proof = if PROOF {
+                                GateProof::CaseSplit {
+                                    clauses: vec![
+                                        (clauses[p1].clone(), clause_ids[p1]),
+                                        (clauses[n1_id].clone(), clause_ids[n1_id]),
+                                        (clauses[p2].clone(), clause_ids[p2]),
+                                        (clauses[n2_id].clone(), clause_ids[n2_id]),
+                                    ],
+                                    split_vars: vec![cond >> 1],
+                                }
+                            } else {
+                                GateProof::None
+                            };
+                            if !record_gate(
+                                GateKey::Ite { cond, t: tv, e: ev },
+                                GateEntry { out_lit: out, proof },
+                            ) {
+                                if PROOF {
+                                    found_contra = true;
+                                    break 'ite;
+                                }
+                                self.ok = false;
+                                return total_merged;
+                            }
+                            break 'ite;
                         }
                     }
+                }
+                if PROOF && found_contra {
+                    break;
                 }
 
                 // 2c. 3-input XOR: 4 len-4 clauses in pos and 4 in neg (8-bit truth table)
@@ -2948,6 +3289,11 @@ impl Solver {
                         }
                         let mut pos_mask = 0u8;
                         let mut neg_mask = 0u8;
+                        let mut g_cids: Vec<(Vec<u32>, u64)> = if PROOF {
+                            Vec::with_capacity(8)
+                        } else {
+                            Vec::new()
+                        };
                         for &pid in pos {
                             let c = &clauses[pid];
                             if c.len() != 4 {
@@ -2966,6 +3312,9 @@ impl Solver {
                                 }
                             }
                             if cnt == 3 && pol == base_pol {
+                                if PROOF && (pos_mask & (1u8 << bits)) == 0 {
+                                    g_cids.push((c.clone(), clause_ids[pid]));
+                                }
                                 pos_mask |= 1u8 << bits;
                             }
                         }
@@ -2990,6 +3339,9 @@ impl Solver {
                                 }
                             }
                             if cnt == 3 && pol == (base_pol ^ 1) {
+                                if PROOF && (neg_mask & (1u8 << bits)) == 0 {
+                                    g_cids.push((c.clone(), clause_ids[nid]));
+                                }
                                 neg_mask |= 1u8 << bits;
                             }
                         }
@@ -2997,7 +3349,21 @@ impl Solver {
                             let parity = (base_pol ^ 1) as u8;
                             let out = if parity == 1 { neg_lit } else { pos_lit };
                             vars.sort_unstable();
-                            if !record_gate(GateKey::Xor(vars.to_vec()), out) {
+                            let proof = if PROOF {
+                                GateProof::CaseSplit {
+                                    clauses: g_cids,
+                                    split_vars: vec![vars[0], vars[1]],
+                                }
+                            } else {
+                                GateProof::None
+                            };
+                            if !record_gate(
+                                GateKey::Xor(vars.to_vec()),
+                                GateEntry { out_lit: out, proof },
+                            ) {
+                                if PROOF {
+                                    break 'xor3;
+                                }
                                 self.ok = false;
                                 return total_merged;
                             }
@@ -3005,6 +3371,74 @@ impl Solver {
                         }
                     }
                 }
+            }
+
+            if PROOF {
+                if let Some((e1, e2)) = proof_contra {
+                    let mut next_id = self.lrat.as_ref().map_or(0, |w| w.last_id());
+                    if let Some(ref mut w) = self.lrat {
+                        let (u_neg, d1) = emit_impl_lrat(w, &mut next_id, e1.out_lit, &e1.proof, e2.out_lit, &e2.proof);
+                        let (u_pos, d2) = emit_impl_lrat(w, &mut next_id, e2.out_lit, &e2.proof, e1.out_lit, &e1.proof);
+                        next_id += 1;
+                        w.add_clause(next_id, &[], &[u_neg, u_pos]);
+                        if !d1.is_empty() { w.delete_clauses(&d1); }
+                        if !d2.is_empty() { w.delete_clauses(&d2); }
+                    }
+                    // Keep solver's monotonic clause ID allocator synchronized.
+                    while self.alloc_clause_id() < next_id {}
+                    self.lrat_empty_emitted = true;
+                    self.ok = false;
+                    return total_merged;
+                }
+                if proof_equivs.is_empty() {
+                    break;
+                }
+                let mut next_id = self.lrat.as_ref().map_or(0, |w| w.last_id());
+                let mut emitted_pairs: Vec<(u32, u32, u64, u64)> = Vec::with_capacity(proof_equivs.len());
+                let mut all_dels: Vec<u64> = Vec::new();
+                if let Some(ref mut w) = self.lrat {
+                    for (e1, e2) in &proof_equivs {
+                        let (id_ab, d1) = emit_impl_lrat(w, &mut next_id, e1.out_lit, &e1.proof, e2.out_lit, &e2.proof);
+                        let (id_ba, d2) = emit_impl_lrat(w, &mut next_id, e2.out_lit, &e2.proof, e1.out_lit, &e1.proof);
+                        all_dels.extend_from_slice(&d1);
+                        all_dels.extend_from_slice(&d2);
+                        emitted_pairs.push((e1.out_lit, e2.out_lit, id_ab, id_ba));
+                    }
+                    if !all_dels.is_empty() {
+                        w.delete_clauses(&all_dels);
+                    }
+                }
+                // Sync solver's clause ID counter with `next_id`.
+                while self.alloc_clause_id() < next_id {}
+                let mut unused_ids = Vec::new();
+                for (a, b, id_ab, id_ba) in emitted_pairs {
+                    let added_ab = self.attach_binary_dedup_proof(a ^ 1, b, id_ab);
+                    let added_ba = self.attach_binary_dedup_proof(b ^ 1, a, id_ba);
+                    if !added_ab {
+                        unused_ids.push(id_ab);
+                    }
+                    if !added_ba {
+                        unused_ids.push(id_ba);
+                    }
+                    if added_ab || added_ba {
+                        total_merged += 1;
+                    }
+                }
+                if !unused_ids.is_empty() {
+                    if let Some(ref mut w) = self.lrat {
+                        w.delete_clauses(&unused_ids);
+                    }
+                }
+                let pre_len = self.trail.len();
+                if let Some(cfl) = self.propagate() {
+                    self.log_level0_props_and_conflict(pre_len, Some(&cfl));
+                    self.ok = false;
+                    return total_merged;
+                }
+                if self.trail.len() > pre_len {
+                    self.log_level0_props_and_conflict(pre_len, None);
+                }
+                break;
             }
 
             if equivs.is_empty() {

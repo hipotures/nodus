@@ -105,23 +105,35 @@ fn verify_lrat_strict(
             return Err(format!("line {}: missing 0 after literals", line_no + 1));
         }
         i += 1;
-        let mut hints = Vec::new();
+        let mut hints: Vec<i64> = Vec::new();
         while i < toks.len() && toks[i] != "0" {
             let h: i64 = toks[i]
                 .parse()
                 .map_err(|_| format!("line {}: bad hint '{}'", line_no + 1, toks[i]))?;
-            if h <= 0 {
-                return Err(format!(
-                    "line {}: RAT negative hint {} not expected for RUP step",
-                    line_no + 1,
-                    h
-                ));
+            if h == 0 {
+                break;
             }
-            hints.push(h as u64);
+            hints.push(h);
             i += 1;
         }
         if i >= toks.len() || toks[i] != "0" {
             return Err(format!("line {}: missing trailing 0 after hints", line_no + 1));
+        }
+
+        // Split hints into optional leading RUP prefix (positive IDs) and RAT blocks
+        // starting at each negative witness clause ID `-wid`.
+        let mut rup_prefix: Vec<u64> = Vec::new();
+        let mut rat_blocks: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut in_rat = false;
+        for &h in &hints {
+            if h < 0 {
+                in_rat = true;
+                rat_blocks.push(((-h) as u64, Vec::new()));
+            } else if in_rat {
+                rat_blocks.last_mut().unwrap().1.push(h as u64);
+            } else {
+                rup_prefix.push(h as u64);
+            }
         }
 
         // Assume negation of `lits` (every lit in `lits` set FALSE).
@@ -142,7 +154,7 @@ fn verify_lrat_strict(
 
         let mut conflict = tautology;
         if !conflict {
-            for &hid in &hints {
+            for &hid in &rup_prefix {
                 let hcl = db.get(&hid).ok_or_else(|| {
                     format!(
                         "line {} (clause {}): hint {} not found in active DB",
@@ -194,6 +206,132 @@ fn verify_lrat_strict(
                     ));
                 }
             }
+        }
+
+        if !conflict && !lits.is_empty() {
+            // Verify RAT on pivot `lits[0]`: every active clause containing `-pivot`
+            // must appear as a negative witness (or be tautological with `lits`).
+            let pivot = lits[0];
+            let neg_pivot = -pivot;
+            let base_trail_len = trail.len();
+            let mut witnessed = std::collections::HashSet::new();
+            for (wid, whints) in &rat_blocks {
+                let wcl = db.get(wid).ok_or_else(|| {
+                    format!(
+                        "line {} (clause {}): RAT witness {} not found in active DB",
+                        line_no + 1,
+                        id,
+                        wid
+                    )
+                })?;
+                if !wcl.contains(&neg_pivot) {
+                    return Err(format!(
+                        "line {} (clause {}): RAT witness {} missing -pivot {}",
+                        line_no + 1,
+                        id,
+                        wid,
+                        neg_pivot
+                    ));
+                }
+                witnessed.insert(*wid);
+                let mut w_conflict = false;
+                for &wl in wcl {
+                    if wl == neg_pivot {
+                        continue;
+                    }
+                    let v = wl.unsigned_abs() as usize;
+                    if v >= assign.len() {
+                        assign.resize(v + 1, 0);
+                    }
+                    let want_val: i8 = if wl > 0 { -1 } else { 1 };
+                    if assign[v] == -want_val {
+                        w_conflict = true;
+                        break;
+                    }
+                    if assign[v] == 0 {
+                        assign[v] = want_val;
+                        trail.push(v);
+                    }
+                }
+                if !w_conflict {
+                    for &hid in whints {
+                        let hcl = db.get(&hid).ok_or_else(|| {
+                            format!(
+                                "line {} (clause {}): RAT hint {} not found",
+                                line_no + 1,
+                                id,
+                                hid
+                            )
+                        })?;
+                        let mut sat = false;
+                        let mut unass_lit = 0i32;
+                        let mut unass_cnt = 0usize;
+                        for &hl in hcl {
+                            let v = hl.unsigned_abs() as usize;
+                            if v >= assign.len() {
+                                assign.resize(v + 1, 0);
+                            }
+                            let a = assign[v];
+                            let val = if hl > 0 { a } else { -a };
+                            if val == 1 {
+                                sat = true;
+                                break;
+                            } else if val == 0 {
+                                unass_lit = hl;
+                                unass_cnt += 1;
+                            }
+                        }
+                        if sat {
+                            return Err(format!(
+                                "line {} (clause {}): RAT hint {} already satisfied",
+                                line_no + 1,
+                                id,
+                                hid
+                            ));
+                        }
+                        if unass_cnt == 0 {
+                            w_conflict = true;
+                            break;
+                        } else if unass_cnt == 1 {
+                            let v = unass_lit.unsigned_abs() as usize;
+                            assign[v] = if unass_lit > 0 { 1 } else { -1 };
+                            trail.push(v);
+                        } else {
+                            return Err(format!(
+                                "line {} (clause {}): RAT hint {} not unit ({} unass)",
+                                line_no + 1,
+                                id,
+                                hid,
+                                unass_cnt
+                            ));
+                        }
+                    }
+                }
+                for &v in &trail[base_trail_len..] {
+                    assign[v] = 0;
+                }
+                trail.truncate(base_trail_len);
+                if !w_conflict {
+                    return Err(format!(
+                        "line {} (clause {}): RAT check failed for witness {}",
+                        line_no + 1,
+                        id,
+                        wid
+                    ));
+                }
+            }
+            for (&cid, c) in &db {
+                if c.contains(&neg_pivot) && !witnessed.contains(&cid) {
+                    return Err(format!(
+                        "line {} (clause {}): missing RAT witness for active clause {} containing {}",
+                        line_no + 1,
+                        id,
+                        cid,
+                        neg_pivot
+                    ));
+                }
+            }
+            conflict = true;
         }
 
         for &v in &trail {
@@ -382,4 +520,157 @@ fn test_lrat_50_random_unsat_fuzz() {
     }
 
     assert_eq!(verified_unsat, 50, "expected 50 verified random UNSAT proofs");
+}
+
+fn check_proof_case(name: &str, n_vars: usize, clauses: &[Vec<Lit>], expect_cong: bool, expect_fact: bool) {
+    let ext_checker = lrat_check_bin();
+    let buf = SharedBuf::default();
+    let mut solver = Solver::new(n_vars, SolverConfig::default());
+    solver.attach_lrat(LratWriter::new(Box::new(buf.clone())));
+    for cl in clauses {
+        solver.add_clause(cl);
+    }
+    let status = solver.solve(SolveBudget::default());
+    assert_eq!(status, SolveStatus::Unsat, "{name}: expected UNSAT");
+    solver.flush_lrat().unwrap();
+    let st = solver.stats();
+    if expect_cong {
+        assert!(st.congruent_merged > 0, "{name}: expected congruent_merged > 0, got {}", st.congruent_merged);
+    }
+    if expect_fact {
+        assert!(st.factored_vars > 0, "{name}: expected factored_vars > 0, got {}", st.factored_vars);
+    }
+    let proof_text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    verify_lrat_strict(n_vars, clauses, &proof_text)
+        .unwrap_or_else(|e| panic!("strict LRAT failed on {name}: {e}"));
+    if let Some(ref bin) = ext_checker {
+        let tmp_cnf = env::temp_dir().join(format!("nodus_p3_{}_{}.cnf", std::process::id(), name));
+        let mut s = format!("p cnf {} {}\n", n_vars, clauses.len());
+        for cl in clauses {
+            for &l in cl {
+                s.push_str(&format!("{} ", l.to_dimacs()));
+            }
+            s.push_str("0\n");
+        }
+        fs::write(&tmp_cnf, s).unwrap();
+        run_external_lrat_check(bin, &tmp_cnf, &proof_text, name);
+        let _ = fs::remove_file(&tmp_cnf);
+    }
+}
+
+fn push_xor_gate(cl: &mut Vec<Vec<Lit>>, out: u32, inputs: &[u32]) {
+    let k = inputs.len();
+    for mask in 0u32..(1u32 << k) {
+        let par = (mask.count_ones() & 1) != 0;
+        let mut c = vec![if par { Lit::pos(out) } else { Lit::neg(out) }];
+        for (j, &v) in inputs.iter().enumerate() {
+            c.push(if ((mask >> j) & 1) != 0 { Lit::neg(v) } else { Lit::pos(v) });
+        }
+        cl.push(c);
+    }
+}
+
+#[test]
+fn test_lrat_certified_congruence_and_factor() {
+    // 1. Duplicate AND + XOR2 + ITE + XOR3 gates with mismatching output assertions (UNSAT).
+    let mut cl1 = Vec::new();
+    let (a, b, c, o1, o2, x1, x2, i1, i2, t1, t2) = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    // o1 = a & b, o2 = a & b, o1 != o2
+    for o in [o1, o2] {
+        cl1.push(vec![Lit::neg(o), Lit::pos(a)]);
+        cl1.push(vec![Lit::neg(o), Lit::pos(b)]);
+        cl1.push(vec![Lit::pos(o), Lit::neg(a), Lit::neg(b)]);
+    }
+    // x1 = a ^ b, x2 = a ^ b
+    push_xor_gate(&mut cl1, x1, &[a, b]);
+    push_xor_gate(&mut cl1, x2, &[a, b]);
+    // i1 = ITE(a, b, c), i2 = ITE(a, b, c)
+    for o in [i1, i2] {
+        cl1.push(vec![Lit::neg(a), Lit::neg(b), Lit::pos(o)]);
+        cl1.push(vec![Lit::pos(a), Lit::neg(c), Lit::pos(o)]);
+        cl1.push(vec![Lit::neg(a), Lit::pos(b), Lit::neg(o)]);
+        cl1.push(vec![Lit::pos(a), Lit::pos(c), Lit::neg(o)]);
+    }
+    // t1 = a ^ b ^ c, t2 = a ^ b ^ c
+    push_xor_gate(&mut cl1, t1, &[a, b, c]);
+    push_xor_gate(&mut cl1, t2, &[a, b, c]);
+    // Force t1 != t2 (and o1 == o2, x1 == x2, i1 == i2) so congruence derives UNSAT.
+    cl1.push(vec![Lit::pos(t1), Lit::pos(t2)]);
+    cl1.push(vec![Lit::neg(t1), Lit::neg(t2)]);
+    check_proof_case("cong_and_xor2_ite_xor3", 11, &cl1, true, false);
+
+    // 2. Immediate congruence contradiction (x <=> ~x).
+    let mut cl2 = Vec::new();
+    cl2.push(vec![Lit::neg(2), Lit::pos(0)]);
+    cl2.push(vec![Lit::neg(2), Lit::pos(1)]);
+    cl2.push(vec![Lit::pos(2), Lit::neg(0), Lit::neg(1)]);
+    // ~2 <=> (0 & 1)
+    cl2.push(vec![Lit::pos(2), Lit::pos(0)]);
+    cl2.push(vec![Lit::pos(2), Lit::pos(1)]);
+    cl2.push(vec![Lit::neg(2), Lit::neg(0), Lit::neg(1)]);
+    check_proof_case("cong_and_contradiction", 3, &cl2, false, false);
+
+    // 3. Explicit 4x5 biclique factoring UNSAT (exercises RAT steps + negative witnesses).
+    let mut cl3 = Vec::new();
+    let ls: Vec<u32> = (0..4).collect();
+    let qs: Vec<Vec<Lit>> = (0..5)
+        .map(|j| {
+            let v1 = 4 + 2 * j as u32;
+            let v2 = 5 + 2 * j as u32;
+            vec![Lit::pos(v1), Lit::pos(v2)]
+        })
+        .collect();
+    for &l in &ls {
+        for q in &qs {
+            let mut c = vec![Lit::pos(l)];
+            c.extend_from_slice(q);
+            cl3.push(c);
+        }
+        // Force every l in L false so all 5 quotient clauses must hold.
+        cl3.push(vec![Lit::neg(l)]);
+    }
+    // Wait: force every q[j] false so (l_0 | l_1 | l_2 | l_3) and ~l_i make it UNSAT.
+    // Specifically: keep biclique intact and add a contradicting PHP-like / 2-var core on qs!
+    let mut cl3b = Vec::new();
+    for &l in &ls {
+        for q in &qs {
+            let mut c = vec![Lit::pos(l)];
+            c.extend_from_slice(q);
+            cl3b.push(c);
+        }
+    }
+    // Add (l0 | q0..), plus force l0..l3 false via binary pairs + unit? Better: keep l0..l3 unassigned
+    // at level 0 by coupling them with a tiny 2-var XOR contradiction!
+    cl3b.push(vec![Lit::neg(0), Lit::neg(1)]);
+    cl3b.push(vec![Lit::neg(0), Lit::pos(1)]);
+    cl3b.push(vec![Lit::pos(0), Lit::neg(1)]);
+    cl3b.push(vec![Lit::pos(0), Lit::pos(1)]);
+    check_proof_case("factor_4x5_biclique_rat", 14, &cl3b, false, true);
+
+    // 4. Genuine search-driven 4x5 biclique UNSAT (forces solver to search over factored x!).
+    let mut cl4 = Vec::new();
+    for &l in &ls {
+        for q in &qs {
+            let mut c = vec![Lit::pos(l)];
+            c.extend_from_slice(q);
+            cl4.push(c);
+        }
+    }
+    // Force all l_i equal to ~z and all q_j literals false when z=0, and force z=0 via 3-var clauses.
+    let z = 14u32;
+    for &l in &ls {
+        cl4.push(vec![Lit::neg(l), Lit::pos(z)]);
+        cl4.push(vec![Lit::pos(l), Lit::neg(z)]);
+    }
+    for j in 0..5u32 {
+        let v1 = 4 + 2 * j;
+        let v2 = 5 + 2 * j;
+        cl4.push(vec![Lit::neg(v1), Lit::neg(v2)]);
+    }
+    // Force every pair in q0 false using a small unsatisfiable core on (4, 5, z).
+    cl4.push(vec![Lit::pos(4), Lit::neg(z)]);
+    cl4.push(vec![Lit::pos(5), Lit::neg(z)]);
+    cl4.push(vec![Lit::neg(4), Lit::pos(z)]);
+    cl4.push(vec![Lit::neg(5), Lit::pos(z)]);
+    check_proof_case("factor_4x5_search_rat", 15, &cl4, false, true);
 }
