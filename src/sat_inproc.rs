@@ -448,8 +448,8 @@ impl Solver {
                                 continue;
                             }
                             let lv = (l >> 1) as usize;
-                            // Do not substitute away another frozen variable; keep binary equivalence.
-                            if self.frozen[lv] != 0 {
+                            // Do not substitute away another frozen or XOR-matrix variable.
+                            if self.frozen[lv] != 0 || self.in_xor[lv] {
                                 continue;
                             }
                             local_rep[l as usize] = rep;
@@ -748,7 +748,7 @@ impl Solver {
                     probe_stamp[q as usize] = cur_stamp;
                     if hbr_added < max_hbr {
                         let r = self.vardata[(q >> 1) as usize].reason;
-                        if !r.is_decision() && !r.is_binary() {
+                        if r.is_clause() {
                             hbr_pairs.push((pos_lit ^ 1, q));
                         }
                     }
@@ -798,7 +798,7 @@ impl Solver {
                     }
                     if hbr_added < max_hbr {
                         let r = self.vardata[(q >> 1) as usize].reason;
-                        if !r.is_decision() && !r.is_binary() {
+                        if r.is_clause() {
                             hbr_pairs.push((neg_lit ^ 1, q));
                         }
                     }
@@ -870,6 +870,7 @@ impl Solver {
         self.trail_lim.truncate(target_level as usize);
         self.qhead = limit;
         self.qhead_bin = limit;
+        self.qhead_xor = limit;
     }
 
     // -------------------------------------------------------------------------
@@ -906,6 +907,19 @@ impl Solver {
                     self.seen[u] = 1;
                     self.seen_list.push(u);
                     stack.push(u);
+                }
+            } else if r.is_xor() {
+                let (m_id, r_id) = r.xor_ids();
+                let mat = &self.xor_matrices[m_id as usize];
+                let row = &mat.rows[r_id as usize];
+                let mut cols = Vec::new();
+                row.for_each_col(|c| cols.push(mat.col_to_var[c] as usize));
+                for u in cols {
+                    if self.vardata[u].level > 0 && self.seen[u] == 0 {
+                        self.seen[u] = 1;
+                        self.seen_list.push(u);
+                        stack.push(u);
+                    }
                 }
             } else {
                 let base = r.payload() as usize;
@@ -1053,6 +1067,11 @@ impl Solver {
                                     let cl = self.arena[cb] as usize;
                                     let cs = cb + CLAUSE_HDR_WORDS;
                                     let seeds: Vec<u32> = self.arena[cs..cs + cl].to_vec();
+                                    self.trace_decisions(&seeds, None)
+                                }
+                                Conflict::Xor(m_id, r_id) => {
+                                    let mut seeds = Vec::new();
+                                    self.materialize_xor_reason(m_id, r_id, None, &mut seeds);
                                     self.trace_decisions(&seeds, None)
                                 }
                             };
@@ -1523,10 +1542,14 @@ impl Solver {
             });
         }
 
-        // Candidate variables: low occurrence count, non-frozen, unassigned, not eliminated.
+        // Candidate variables: low occurrence count, non-frozen, not in XOR matrix, unassigned, not eliminated.
         let mut cands: Vec<(usize, usize)> = Vec::new();
         for v in 0..self.n_vars {
-            if self.eliminated[v] || self.frozen[v] != 0 || self.values[v << 1] != 0 {
+            if self.eliminated[v]
+                || self.frozen[v] != 0
+                || self.in_xor[v]
+                || self.values[v << 1] != 0
+            {
                 continue;
             }
             let p = pos_occ[v].len();
@@ -1550,7 +1573,11 @@ impl Solver {
             if eliminated_now >= max_elim {
                 break;
             }
-            if self.eliminated[v] || self.frozen[v] != 0 || self.values[v << 1] != 0 {
+            if self.eliminated[v]
+                || self.frozen[v] != 0
+                || self.in_xor[v]
+                || self.values[v << 1] != 0
+            {
                 continue;
             }
 

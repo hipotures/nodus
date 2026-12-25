@@ -14,6 +14,7 @@
 //! - Strictly zero startup tax in Gear 1 (`conflicts < gear2_conflict_threshold`).
 
 use crate::sat_inproc::ReconEntry;
+use crate::sat_xor::{XorEq, XorMatrix, XorWatch};
 use std::ops::Not;
 use std::time::{Duration, Instant};
 
@@ -161,6 +162,10 @@ pub struct SolverStats {
     pub subsumed: u64,
     pub ssr_strengthened: u64,
     pub bve_eliminated: u64,
+    pub xor_extracted_eqs: u64,
+    pub xor_components: u64,
+    pub xor_props: u64,
+    pub xor_conflicts: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -225,7 +230,7 @@ pub(crate) const fn meta_set_used(meta: u32, used: u8) -> u32 {
 }
 
 /// Compact 4-byte propagation reason.
-/// Top 2 bits: 00 = Decision, 01 = Binary(other_lit), 10 = Clause(cref).
+/// Top 2 bits: 00 = Decision, 01 = Binary(other_lit), 10 = Clause(cref), 11 = Xor(mat_id, row_id).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reason(u32);
 
@@ -235,6 +240,7 @@ impl Reason {
     const VAL_MASK: u32 = 0x3FFF_FFFF;
     const TAG_BIN: u32 = 0x4000_0000;
     const TAG_CLAUSE: u32 = 0x8000_0000;
+    const TAG_XOR: u32 = 0xC000_0000;
 
     #[inline]
     pub(crate) fn binary(other_lit: u32) -> Self {
@@ -249,6 +255,12 @@ impl Reason {
     }
 
     #[inline]
+    pub(crate) fn xor(mat_id: u16, row_id: u16) -> Self {
+        debug_assert!((mat_id as u32) <= 0x3FFF);
+        Self(Self::TAG_XOR | ((mat_id as u32) << 16) | (row_id as u32))
+    }
+
+    #[inline]
     pub(crate) fn is_decision(self) -> bool {
         self.0 == 0
     }
@@ -259,14 +271,30 @@ impl Reason {
     }
 
     #[inline]
+    pub(crate) fn is_clause(self) -> bool {
+        (self.0 & Self::TAG_MASK) == Self::TAG_CLAUSE
+    }
+
+    #[inline]
+    pub(crate) fn is_xor(self) -> bool {
+        (self.0 & Self::TAG_MASK) == Self::TAG_XOR
+    }
+
+    #[inline]
     pub(crate) fn payload(self) -> u32 {
         self.0 & Self::VAL_MASK
+    }
+
+    #[inline]
+    pub(crate) fn xor_ids(self) -> (u16, u16) {
+        (((self.0 >> 16) & 0x3FFF) as u16, (self.0 & 0xFFFF) as u16)
     }
 }
 
 pub(crate) enum Conflict {
     Binary(u32, u32),
     Clause(u32),
+    Xor(u16, u16),
 }
 
 #[inline]
@@ -625,6 +653,7 @@ pub struct Solver {
     pub(crate) trail_lim: Vec<usize>,
     pub(crate) qhead: usize,
     pub(crate) qhead_bin: usize,
+    pub(crate) qhead_xor: usize,
 
     // Decision heuristics
     pub(crate) vmtf: VmtfQueue,
@@ -687,6 +716,19 @@ pub struct Solver {
     pub(crate) subsumed: u64,
     pub(crate) ssr_strengthened: u64,
     pub(crate) bve_eliminated: u64,
+
+    // Phase 3 XOR Gauss-Jordan state & stats
+    pub(crate) explicit_xors: Vec<XorEq>,
+    pub(crate) xor_matrices: Vec<XorMatrix>,
+    pub(crate) xor_watches: Vec<Vec<XorWatch>>,
+    pub(crate) in_xor: Vec<bool>,
+    pub(crate) has_xor_matrices: bool,
+    pub(crate) xor_initialized: bool,
+    xor_reason_buf: Vec<u32>,
+    pub(crate) xor_extracted_eqs: u64,
+    pub(crate) xor_components: u64,
+    pub(crate) xor_props: u64,
+    pub(crate) xor_conflicts: u64,
 }
 
 impl Solver {
@@ -719,6 +761,7 @@ impl Solver {
             trail_lim: Vec::with_capacity(256),
             qhead: 0,
             qhead_bin: 0,
+            qhead_xor: 0,
             vmtf: VmtfQueue::new(n_vars),
             heap: VarHeap::new(n_vars),
             seen: vec![0; n_vars],
@@ -771,6 +814,17 @@ impl Solver {
             subsumed: 0,
             ssr_strengthened: 0,
             bve_eliminated: 0,
+            explicit_xors: Vec::new(),
+            xor_matrices: Vec::new(),
+            xor_watches: vec![Vec::new(); n_vars],
+            in_xor: vec![false; n_vars],
+            has_xor_matrices: false,
+            xor_initialized: false,
+            xor_reason_buf: Vec::with_capacity(64),
+            xor_extracted_eqs: 0,
+            xor_components: 0,
+            xor_props: 0,
+            xor_conflicts: 0,
         }
     }
 
@@ -856,6 +910,8 @@ impl Solver {
         self.lbd_stamp.resize(n_vars + 1, 0);
         self.frozen.resize(n_vars, 0);
         self.eliminated.resize(n_vars, false);
+        self.xor_watches.resize_with(n_vars, Vec::new);
+        self.in_xor.resize(n_vars, false);
         self.rep_map.reserve(2 * n_vars - old_lits);
         for l in old_lits..(2 * n_vars) {
             self.rep_map.push(l as u32);
@@ -1014,6 +1070,14 @@ impl Solver {
                 i += 1;
             }
         }
+        if self.cfg.enable_xor && reduced.len() >= 2 {
+            self.explicit_xors.push(XorEq {
+                vars: reduced.clone(),
+                rhs,
+            });
+            // Allow re-initialization if new explicit XORs were added incrementally.
+            self.xor_initialized = false;
+        }
         self.encode_xor_cnf(&reduced, rhs);
     }
 
@@ -1082,6 +1146,14 @@ impl Solver {
         if self.propagate().is_some() {
             self.ok = false;
             return SolveStatus::Unsat;
+        }
+        // If explicit `add_xor` constraints were supplied, initialize AVX-512 Gauss-Jordan
+        // immediately before search (zero overhead for pure DIMACS Gear-1 CNFs).
+        if self.cfg.enable_xor && !self.xor_initialized && !self.explicit_xors.is_empty() {
+            self.init_xor_engine();
+            if !self.ok {
+                return SolveStatus::Unsat;
+            }
         }
 
         // Ensure all assumption variables exist and are frozen (and restored if BVE-eliminated).
@@ -1188,11 +1260,15 @@ impl Solver {
                     continue;
                 }
 
-                let inproc_due = self.cfg.enable_inproc
-                    && self.conflicts >= self.cfg.gear2_conflict_threshold
-                    && (self.conflicts >= self.inproc_limit
-                        || self.conflicts >= self.vivify_limit
-                        || self.conflicts >= self.bve_limit);
+                let xor_due = self.cfg.enable_xor
+                    && !self.xor_initialized
+                    && self.conflicts >= self.cfg.gear2_conflict_threshold;
+                let inproc_due = xor_due
+                    || (self.cfg.enable_inproc
+                        && self.conflicts >= self.cfg.gear2_conflict_threshold
+                        && (self.conflicts >= self.inproc_limit
+                            || self.conflicts >= self.vivify_limit
+                            || self.conflicts >= self.bve_limit));
 
                 let should_restart = if self.conflicts >= self.reduce_limit || inproc_due {
                     true
@@ -1232,7 +1308,16 @@ impl Solver {
                                 return SolveStatus::Unsat;
                             }
                         }
-                        // Strictly Gear 2 deferred inprocessing (zero overhead below threshold).
+                        // Strictly Gear 2 deferred XOR extraction + inprocessing (zero overhead below threshold).
+                        if self.cfg.enable_xor
+                            && !self.xor_initialized
+                            && self.conflicts >= self.cfg.gear2_conflict_threshold
+                        {
+                            self.init_xor_engine();
+                            if !self.ok {
+                                return SolveStatus::Unsat;
+                            }
+                        }
                         if self.cfg.enable_inproc
                             && self.conflicts >= self.cfg.gear2_conflict_threshold
                         {
@@ -1374,6 +1459,10 @@ impl Solver {
             subsumed: self.subsumed,
             ssr_strengthened: self.ssr_strengthened,
             bve_eliminated: self.bve_eliminated,
+            xor_extracted_eqs: self.xor_extracted_eqs,
+            xor_components: self.xor_components,
+            xor_props: self.xor_props,
+            xor_conflicts: self.xor_conflicts,
         }
     }
 
@@ -1462,6 +1551,26 @@ impl Solver {
     }
 
     pub(crate) fn propagate_inner<const IGNORE: bool, const PROOF: bool>(
+        &mut self,
+        ignore_cref: u32,
+    ) -> Option<Conflict> {
+        loop {
+            if let Some(cfl) = self.propagate_clauses::<IGNORE, PROOF>(ignore_cref) {
+                return Some(cfl);
+            }
+            if !self.has_xor_matrices || self.qhead_xor >= self.trail.len() {
+                return None;
+            }
+            let p = unsafe { *self.trail.get_unchecked(self.qhead_xor) };
+            self.qhead_xor += 1;
+            if let Some(cfl) = self.propagate_xor_var(p >> 1) {
+                return Some(cfl);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn propagate_clauses<const IGNORE: bool, const PROOF: bool>(
         &mut self,
         ignore_cref: u32,
     ) -> Option<Conflict> {
@@ -1694,6 +1803,7 @@ impl Solver {
         self.trail_lim.truncate(target_level as usize);
         self.qhead = limit;
         self.qhead_bin = limit;
+        self.qhead_xor = limit;
     }
 
     fn switch_mode(&mut self) {
@@ -1847,6 +1957,27 @@ impl Solver {
             false
         } else if r.is_binary() {
             self.is_redundant_var((r.payload() >> 1) as usize, abs_levels)
+        } else if r.is_xor() {
+            let (m_id, r_id) = r.xor_ids();
+            let mut cols = Vec::new();
+            {
+                let mat = &self.xor_matrices[m_id as usize];
+                let row = &mat.rows[r_id as usize];
+                row.for_each_col(|c| {
+                    let u = mat.col_to_var[c] as usize;
+                    if u != v {
+                        cols.push(u);
+                    }
+                });
+            }
+            let mut all_ok = true;
+            for u in cols {
+                if !self.is_redundant_var(u, abs_levels) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            all_ok
         } else {
             let base = r.payload() as usize;
             let len = self.arena[base] as usize;
@@ -1873,6 +2004,25 @@ impl Solver {
             false
         } else if r.is_binary() {
             self.is_redundant_var((r.payload() >> 1) as usize, abs_levels)
+        } else if r.is_xor() {
+            let (m_id, r_id) = r.xor_ids();
+            let mut cols = Vec::new();
+            {
+                let mat = &self.xor_matrices[m_id as usize];
+                let row = &mat.rows[r_id as usize];
+                row.for_each_col(|c| {
+                    let u = mat.col_to_var[c] as usize;
+                    if u != v {
+                        cols.push(u);
+                    }
+                });
+            }
+            for u in cols {
+                if !self.is_redundant_var(u, abs_levels) {
+                    return false;
+                }
+            }
+            true
         } else {
             let base = r.payload() as usize;
             let len = self.arena[base] as usize;
@@ -1910,6 +2060,14 @@ impl Solver {
                     self.see_lit(q, cur_lvl, &mut counter);
                 }
             }
+            Conflict::Xor(m_id, r_id) => {
+                let mut buf = std::mem::take(&mut self.xor_reason_buf);
+                self.materialize_xor_reason(m_id, r_id, None, &mut buf);
+                for &q in &buf {
+                    self.see_lit(q, cur_lvl, &mut counter);
+                }
+                self.xor_reason_buf = buf;
+            }
         }
 
         let mut idx = self.trail.len();
@@ -1932,7 +2090,19 @@ impl Solver {
             let r = self.vardata[v].reason;
             if r.is_binary() {
                 self.see_lit(r.payload(), cur_lvl, &mut counter);
-            } else if !r.is_decision() {
+            } else if r.is_xor() {
+                let (m_id, r_id) = r.xor_ids();
+                let mut buf = std::mem::take(&mut self.xor_reason_buf);
+                self.materialize_xor_reason(m_id, r_id, Some(v as u32), &mut buf);
+                for &q in &buf {
+                    debug_assert!(
+                        self.vardata[(q >> 1) as usize].level <= self.vardata[v].level,
+                        "XOR reason literal level exceeds propagated literal level"
+                    );
+                    self.see_lit(q, cur_lvl, &mut counter);
+                }
+                self.xor_reason_buf = buf;
+            } else if r.is_clause() {
                 let cref = r.payload();
                 let base = cref as usize;
                 let meta = self.arena[base + 1];
@@ -2096,6 +2266,23 @@ impl Solver {
                 if self.vardata[u].level > 0 && self.seen[u] == 0 {
                     self.seen[u] = 1;
                     self.seen_list.push(u);
+                }
+            } else if r.is_xor() {
+                let (m_id, r_id) = r.xor_ids();
+                let mat = &self.xor_matrices[m_id as usize];
+                let row = &mat.rows[r_id as usize];
+                let mut cols = Vec::new();
+                row.for_each_col(|c| {
+                    let u = mat.col_to_var[c] as usize;
+                    if u != v {
+                        cols.push(u);
+                    }
+                });
+                for u in cols {
+                    if self.vardata[u].level > 0 && self.seen[u] == 0 {
+                        self.seen[u] = 1;
+                        self.seen_list.push(u);
+                    }
                 }
             } else {
                 let base = r.payload() as usize;

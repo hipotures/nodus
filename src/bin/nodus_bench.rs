@@ -95,12 +95,12 @@ fn main() {
     let files = collect_cnfs(dirs);
 
     println!(
-        "{:<22} {:>5} {:>5} {:>4} | {:>9} {:>8} {:>6} {:>5} | {:>9} {:>9} {:>8} | {:>6}",
+        "{:<22} {:>5} {:>5} {:>4} | {:>9} {:>8} {:>6} {:>9} | {:>9} {:>9} {:>8} | {:>6}",
         "instance", "vars", "bin%", "res",
-        "nod_ms", "n_conf", "Mp/s", "otfs",
+        "nod_ms", "n_conf", "Mp/s", "xor(e/c)",
         "k_wall", "k_proc", "k_conf", "ratio"
     );
-    println!("{}", "-".repeat(118));
+    println!("{}", "-".repeat(122));
 
     let mut tot_nodus = 0.0;
     let mut tot_sat_nodus = 0.0;
@@ -199,8 +199,9 @@ fn main() {
             .or_else(|| stem.rsplit('_').next())
             .unwrap_or(stem);
         let label = format!("{parent}/{short_stem}");
+        let xor_col = format!("{}/{}", st.xor_extracted_eqs, st.xor_components);
         println!(
-            "{:<22} {:>5} {:>4.0}% {:>4} | {:>8.2}ms {:>8} {:>6.1} {:>5} | {:>8.2}ms {:>8.2}ms {:>8} | {:>5.2}x",
+            "{:<22} {:>5} {:>4.0}% {:>4} | {:>8.2}ms {:>8} {:>6.1} {:>9} | {:>8.2}ms {:>8.2}ms {:>8} | {:>5.2}x",
             label,
             inst.n_vars,
             bin_pct,
@@ -208,7 +209,7 @@ fn main() {
             nodus_ms,
             st.conflicts,
             mps,
-            st.otfs_strengthened,
+            xor_col,
             k_wall,
             k_proc,
             k_conf,
@@ -216,7 +217,7 @@ fn main() {
         );
     }
 
-    println!("{}", "-".repeat(118));
+    println!("{}", "-".repeat(122));
     let total_mps = (tot_props as f64 / 1e6) / (tot_nodus / 1e3).max(1e-6);
     if sat_cnt > 0 {
         println!(

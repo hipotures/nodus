@@ -64,7 +64,7 @@ fn main() {
         elapsed_s, st.conflicts, st.propagations, mps, st.decisions, st.restarts, st.otfs_strengthened
     );
     println!(
-        "c inproc: scc={} trans={} probe(u={},hbr={}) viv(s={},d={},u={}) sub(s={},ssr={}) bve={}",
+        "c inproc: scc={} trans={} probe(u={},hbr={}) viv(s={},d={},u={}) sub(s={},ssr={}) bve={} xor(eqs={},comps={},props={},confl={})",
         st.scc_merged,
         st.trans_red_removed,
         st.probe_units,
@@ -74,7 +74,11 @@ fn main() {
         st.viv_units,
         st.subsumed,
         st.ssr_strengthened,
-        st.bve_eliminated
+        st.bve_eliminated,
+        st.xor_extracted_eqs,
+        st.xor_components,
+        st.xor_props,
+        st.xor_conflicts
     );
 
     match status {
