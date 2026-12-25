@@ -14,7 +14,9 @@
 //! - Strictly zero startup tax in Gear 1 (`conflicts < gear2_conflict_threshold`).
 
 use crate::sat_inproc::ReconEntry;
-use crate::sat_parallel::ClauseHub;
+use crate::sat_parallel::{
+    ClauseHub, EPOCH_IMPORT_LIMIT, EPOCH_LITERAL_BUDGET, ExportBuffer, SharedClause,
+};
 use crate::sat_proof::{ClauseId, LratWriter};
 use crate::sat_telemetry::VisualisPublisher;
 use crate::sat_xor::{XorEq, XorMatrix, XorWatch};
@@ -135,12 +137,19 @@ pub struct SolverConfig {
     pub gear2_conflict_threshold: u64,
     pub seed: u64,
     pub initial_stable: bool,
+    pub stable_only: bool,
+    pub focused_only: bool,
     /// Initial variable phase: `-1` (all-false), `1` (all-true), `0` (seeded alternating).
     pub initial_phase: i8,
     pub restart_min_confs: u64,
     pub restart_lbd_factor: f64,
     pub luby_base: u64,
     pub rephase_offset: u64,
+    pub vsids_decay_stable: f64,
+    pub vsids_decay_focused: f64,
+    pub activity_jitter: f64,
+    pub inproc_scale: f64,
+    pub mode_span_init: u64,
 }
 
 impl Default for SolverConfig {
@@ -152,11 +161,18 @@ impl Default for SolverConfig {
             gear2_conflict_threshold: 1500,
             seed: 0x9E37_79B9_7F4A_7C15,
             initial_stable: false,
+            stable_only: false,
+            focused_only: false,
             initial_phase: -1,
             restart_min_confs: 50,
             restart_lbd_factor: 0.8,
             luby_base: 100,
             rephase_offset: 0,
+            vsids_decay_stable: 0.99,
+            vsids_decay_focused: 0.95,
+            activity_jitter: 0.0,
+            inproc_scale: 1.0,
+            mode_span_init: 1000,
         }
     }
 }
@@ -194,6 +210,11 @@ pub struct SolverStats {
     pub xor_props: u64,
     pub xor_conflicts: u64,
     pub shared_imported: u64,
+    pub shared_dropped: u64,
+    pub shared_exported: u64,
+    pub agg_propagations: u64,
+    pub agg_conflicts: u64,
+    pub active_threads: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -732,6 +753,7 @@ pub struct Solver {
     pub(crate) inproc_rounds: u64,
     pub(crate) vivify_limit: u64,
     pub(crate) vivify_rounds: u64,
+    pub(crate) last_viv_props: u64,
     pub(crate) bve_limit: u64,
     pub(crate) bve_rounds: u64,
     pub(crate) scc_merged: u64,
@@ -776,9 +798,22 @@ pub struct Solver {
     clause_hub: Option<Arc<ClauseHub>>,
     worker_id: usize,
     hub_cursor: u64,
+    last_unit_seq: u64,
+    last_export_confs: u64,
+    last_import_confs: u64,
+    last_export_time: Instant,
+    last_import_time: Instant,
+    export_buf: ExportBuffer,
+    export_batch_scratch: Vec<SharedClause>,
     local_export_seen: HashSet<u64>,
-    import_buf: Vec<(Vec<u32>, u16)>,
+    local_import_seen: HashSet<u64>,
+    import_buf: Vec<(Vec<u32>, u16, u64)>,
     shared_imported: u64,
+    shared_dropped: u64,
+    shared_exported: u64,
+    hub_reported_confs: u64,
+    hub_reported_props: u64,
+    hub_reported_shared: u64,
 
     // Phase 4 Visualis v1 telemetry publisher (None when disabled)
     telemetry: Option<VisualisPublisher>,
@@ -798,7 +833,14 @@ impl Solver {
                 .collect(),
             _ => vec![-1i8; n_vars],
         };
-        Self {
+        let now = Instant::now();
+        let mode_span = cfg.mode_span_init.max(200);
+        let mode_limit = if cfg.stable_only || cfg.focused_only {
+            u64::MAX
+        } else {
+            mode_span
+        };
+        let mut s = Self {
             cfg,
             n_vars,
             ok: true,
@@ -855,9 +897,9 @@ impl Solver {
             fast_lbd: 0.0,
             slow_lbd: 0.0,
             confs_since_restart: 0,
-            stable: cfg.initial_stable,
-            mode_limit: 1000,
-            mode_span: 1000,
+            stable: cfg.initial_stable || cfg.stable_only,
+            mode_limit,
+            mode_span,
             rephase_limit: 1000,
             rephase_count: cfg.rephase_offset,
             luby_idx: 0,
@@ -865,6 +907,7 @@ impl Solver {
             inproc_rounds: 0,
             vivify_limit: g2.max(2000),
             vivify_rounds: 0,
+            last_viv_props: 0,
             bve_limit: g2.max(3500),
             bve_rounds: 0,
             scc_merged: 0,
@@ -903,11 +946,47 @@ impl Solver {
             clause_hub: None,
             worker_id: 0,
             hub_cursor: 0,
+            last_unit_seq: 0,
+            last_export_confs: 0,
+            last_import_confs: 0,
+            last_export_time: now,
+            last_import_time: now,
+            export_buf: ExportBuffer::default(),
+            export_batch_scratch: Vec::new(),
             local_export_seen: HashSet::new(),
+            local_import_seen: HashSet::new(),
             import_buf: Vec::new(),
             shared_imported: 0,
+            shared_dropped: 0,
+            shared_exported: 0,
+            hub_reported_confs: 0,
+            hub_reported_props: 0,
+            hub_reported_shared: 0,
             telemetry: None,
+        };
+        if cfg.activity_jitter > 0.0 && n_vars > 0 {
+            let mut x = cfg.seed ^ 0xD1B5_4A32_D192_ED03;
+            for v in 0..n_vars {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let u = ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                s.heap.activity[v] = u * cfg.activity_jitter;
+            }
+            if s.stable {
+                s.heap.rebuild(&s.values, &s.eliminated);
+            }
+            // Deterministically bump a small seeded sample in VMTF for immediate initial divergence.
+            let n_bump = n_vars.min(64);
+            for _ in 0..n_bump {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let v = (x as usize) % n_vars;
+                s.vmtf.bump(v, true);
+            }
         }
+        s
     }
 
     /// Attach an ASCII LRAT proof writer before loading clauses (`add_clause`).
@@ -937,6 +1016,11 @@ impl Solver {
     /// Mutable access to the attached telemetry publisher (e.g. for terminal emission).
     pub fn telemetry_mut(&mut self) -> Option<&mut VisualisPublisher> {
         self.telemetry.as_mut()
+    }
+
+    /// Take ownership of the attached telemetry publisher (used by portfolio worker 0).
+    pub(crate) fn take_telemetry(&mut self) -> Option<VisualisPublisher> {
+        self.telemetry.take()
     }
 
     /// Attach a shared portfolio [`ClauseHub`] to this worker.
@@ -1606,17 +1690,11 @@ impl Solver {
                 self.fast_lbd += a_fast * (lbd as f64 - self.fast_lbd);
                 self.slow_lbd += a_slow * (lbd as f64 - self.slow_lbd);
 
-                // Export short learnt clauses to portfolio hub (zero cost when 1 thread).
-                if !PROOF {
-                    if let Some(ref hub) = self.clause_hub {
-                        if self.learnt.len() <= 2 || (lbd <= 3 && self.learnt.len() <= 8) {
-                            hub.export_clause(
-                                self.worker_id,
-                                &self.learnt,
-                                lbd,
-                                &mut self.local_export_seen,
-                            );
-                        }
+                // Stage short learnt clauses locally (zero mutex during conflict analysis).
+                if !PROOF && self.clause_hub.is_some() {
+                    if self.learnt.len() <= 2 || (lbd <= 3 && self.learnt.len() <= 8) {
+                        self.export_buf
+                            .stage(&self.learnt, lbd, &mut self.local_export_seen);
                     }
                 }
 
@@ -1658,9 +1736,9 @@ impl Solver {
                 }
 
                 if self.stable {
-                    self.heap.decay(1.0 / 0.99);
+                    self.heap.decay(1.0 / self.cfg.vsids_decay_stable);
                 } else {
-                    self.heap.decay(1.0 / 0.95);
+                    self.heap.decay(1.0 / self.cfg.vsids_decay_focused);
                 }
 
                 if is_unit {
@@ -1707,15 +1785,72 @@ impl Solver {
 
                     // Periodic Visualis telemetry (off hot path, checked only at restarts).
                     if self.telemetry.is_some() {
-                        let st = self.stats();
+                        let mut st = self.stats();
+                        if let Some(ref hub) = self.clause_hub {
+                            let lc = hub.live_conflicts.load(Ordering::Relaxed);
+                            let lp = hub.live_props.load(Ordering::Relaxed);
+                            let ls = hub.live_shared_imported.load(Ordering::Relaxed);
+                            if lc > st.conflicts {
+                                st.conflicts = lc;
+                            }
+                            if lp > st.propagations {
+                                st.propagations = lp;
+                            }
+                            if ls > st.shared_imported {
+                                st.shared_imported = ls;
+                            }
+                        }
                         if let Some(ref mut pub_) = self.telemetry {
                             let _ = pub_.maybe_emit_running(&st);
                         }
                     }
 
+                    // Mallob-style epoch export (single lock per epoch or immediately on new unit).
+                    if !PROOF && self.clause_hub.is_some() {
+                        if let Some(ref hub) = self.clause_hub {
+                            let dc = self.conflicts.saturating_sub(self.hub_reported_confs);
+                            let dp = self.propagations.saturating_sub(self.hub_reported_props);
+                            let ds = self.shared_imported.saturating_sub(self.hub_reported_shared);
+                            if dc >= 1000 || dp >= 100_000 {
+                                hub.live_conflicts.fetch_add(dc, Ordering::Relaxed);
+                                hub.live_props.fetch_add(dp, Ordering::Relaxed);
+                                hub.live_shared_imported.fetch_add(ds, Ordering::Relaxed);
+                                self.hub_reported_confs = self.conflicts;
+                                self.hub_reported_props = self.propagations;
+                                self.hub_reported_shared = self.shared_imported;
+                            }
+                        }
+                        let export_due = self.export_buf.has_units()
+                            || (!self.export_buf.is_empty()
+                                && (self.conflicts.saturating_sub(self.last_export_confs) >= 2000
+                                    || self.last_export_time.elapsed().as_millis() >= 100));
+                        if export_due {
+                            let has_unit = self.export_buf.drain_budgeted(
+                                self.worker_id,
+                                EPOCH_LITERAL_BUDGET,
+                                &mut self.export_batch_scratch,
+                            );
+                            if let Some(ref hub) = self.clause_hub {
+                                self.shared_exported +=
+                                    hub.export_batch(&self.export_batch_scratch, has_unit);
+                            }
+                            self.export_batch_scratch.clear();
+                            self.last_export_confs = self.conflicts;
+                            self.last_export_time = Instant::now();
+                        }
+                    }
+
                     let has_shared = !PROOF
                         && self.clause_hub.as_ref().is_some_and(|h| {
-                            h.total_seq.load(Ordering::Relaxed) > self.hub_cursor
+                            let u_seq = h.unit_seq.load(Ordering::Relaxed);
+                            if u_seq > self.last_unit_seq {
+                                true
+                            } else {
+                                h.total_seq.load(Ordering::Relaxed) > self.hub_cursor
+                                    && (self.conflicts.saturating_sub(self.last_import_confs)
+                                        >= 1000
+                                        || self.last_import_time.elapsed().as_millis() >= 50)
+                            }
                         });
 
                     let need_level0 = !eff_assumps.is_empty()
@@ -1851,18 +1986,38 @@ impl Solver {
         }
     }
 
-    /// Import shared clauses from the portfolio hub strictly at decision level 0.
+    /// Import a budgeted batch of shared clauses strictly at decision level 0.
+    /// Rejects duplicates / satisfied / eliminated-var clauses, and marks imported
+    /// long clauses as non-core (`lbd >= 3`, `used = 1`) so `reduce_db` quickly evicts
+    /// unused foreign clauses instead of bloating watches.
     fn import_shared_clauses(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
         let Some(hub) = self.clause_hub.as_ref().map(Arc::clone) else {
             return;
         };
-        let mut buf = std::mem::take(&mut self.import_buf);
-        hub.import_clauses(self.worker_id, &mut self.hub_cursor, 128, &mut buf);
+        self.last_unit_seq = hub.unit_seq.load(Ordering::Acquire);
+        self.last_import_confs = self.conflicts;
+        self.last_import_time = Instant::now();
 
-        for (raw_lits, lbd) in &buf {
+        let mut buf = std::mem::take(&mut self.import_buf);
+        hub.import_batch(
+            self.worker_id,
+            &mut self.hub_cursor,
+            EPOCH_IMPORT_LIMIT,
+            &mut buf,
+        );
+
+        for (raw_lits, lbd, hash) in &buf {
             if !self.ok {
                 break;
+            }
+            if !self.local_import_seen.insert(*hash) {
+                self.shared_dropped += 1;
+                continue;
+            }
+            if self.local_import_seen.len() > 65_536 {
+                self.local_import_seen.clear();
+                self.local_import_seen.insert(*hash);
             }
             self.add_buf.clear();
             let mut skip = false;
@@ -1895,29 +2050,42 @@ impl Solver {
                 }
             }
             if skip {
+                self.shared_dropped += 1;
                 continue;
             }
-            self.shared_imported += 1;
             match self.add_buf.len() {
                 0 => {
+                    self.shared_imported += 1;
                     self.ok = false;
                     break;
                 }
                 1 => {
                     let u = self.add_buf[0];
                     if self.eval(u) == 0 {
+                        self.shared_imported += 1;
                         self.enqueue(u, Reason::DECISION);
+                    } else {
+                        self.shared_dropped += 1;
                     }
                 }
                 2 => {
                     let (a, b) = (self.add_buf[0], self.add_buf[1]);
+                    let prev_cnt = self.bin_clause_count;
                     self.attach_binary_dedup(a, b);
+                    if self.bin_clause_count > prev_cnt {
+                        self.shared_imported += 1;
+                    } else {
+                        self.shared_dropped += 1;
+                    }
                 }
                 _ => {
+                    self.shared_imported += 1;
                     let l0 = self.add_buf[0];
                     let l1 = self.add_buf[1];
                     let cref = self.arena.len() as u32;
-                    let eff_lbd = (*lbd).min(self.add_buf.len() as u16);
+                    // Never lock foreign clauses into permanent Core tier (LBD <= 2);
+                    // if locally useful, `bump_clause` will naturally promote them.
+                    let eff_lbd = (*lbd).max(3).min(self.add_buf.len() as u16);
                     self.arena.push(self.add_buf.len() as u32);
                     self.arena.push(pack_meta(eff_lbd, 1, 1));
                     self.arena.extend_from_slice(&self.add_buf);
@@ -2007,6 +2175,11 @@ impl Solver {
             xor_props: self.xor_props,
             xor_conflicts: self.xor_conflicts,
             shared_imported: self.shared_imported,
+            shared_dropped: self.shared_dropped,
+            shared_exported: self.shared_exported,
+            agg_propagations: self.propagations,
+            agg_conflicts: self.conflicts,
+            active_threads: 1,
         }
     }
 
@@ -2354,6 +2527,10 @@ impl Solver {
     }
 
     fn switch_mode(&mut self) {
+        if self.cfg.stable_only || self.cfg.focused_only {
+            self.mode_limit = u64::MAX;
+            return;
+        }
         self.stable = !self.stable;
         self.mode_switches += 1;
         self.mode_span = ((self.mode_span as f64) * 1.4) as u64 + 500;
@@ -2380,8 +2557,9 @@ impl Solver {
         if !meta_is_learnt(meta) {
             return;
         }
-        let mut new_meta = meta_set_used(meta, 1);
         let old_lbd = meta_lbd(meta);
+        let used_bump = if old_lbd <= 2 { 2 } else { 1 };
+        let mut new_meta = meta_set_used(meta, used_bump);
         if old_lbd <= 2 {
             self.arena[base + 1] = new_meta;
             return;
@@ -2399,6 +2577,9 @@ impl Solver {
         }
         if lbd < old_lbd {
             new_meta = meta_set_lbd(new_meta, lbd);
+            if lbd <= 2 {
+                new_meta = meta_set_used(new_meta, 2);
+            }
         }
         self.arena[base + 1] = new_meta;
     }
@@ -2779,9 +2960,13 @@ impl Solver {
                 }
 
                 if is_learnt {
-                    let mut new_meta = meta_set_used(meta, 1);
+                    let used_bump = if old_lbd <= 2 { 2 } else { 1 };
+                    let mut new_meta = meta_set_used(meta, used_bump);
                     if update_lbd && lbd < old_lbd {
                         new_meta = meta_set_lbd(new_meta, lbd);
+                        if lbd <= 2 {
+                            new_meta = meta_set_used(new_meta, 2);
+                        }
                     }
                     self.arena[base + 1] = new_meta;
                 }
@@ -2974,6 +3159,8 @@ impl Solver {
         if PROOF {
             self.lrat_del_ids.clear();
         }
+        const CORE_BUDGET: usize = 6000;
+        let mut core_cands: Vec<(u8, u32, usize)> = Vec::new();
         let mut cands: Vec<(u16, u32, usize)> = Vec::new();
         for &cref in &self.clause_refs {
             let base = cref as usize;
@@ -2982,16 +3169,33 @@ impl Solver {
                 continue;
             }
             let lbd = meta_lbd(meta);
-            if lbd <= 2 {
-                continue; // Core tier (permanent)
-            }
+            let len = self.arena[base];
             let used = meta_used(meta);
+            if lbd <= 2 {
+                if len <= 3 {
+                    continue; // Truly short glue-2 ternary clauses remain permanent
+                }
+                // Decay Core usage counter so stale LBD<=2 clauses are demoted first once
+                // Core exceeds CORE_BUDGET (preserving zero regression on short runs).
+                self.arena[base + 1] = meta_set_used(meta, used.saturating_sub(1));
+                core_cands.push((used, len, base));
+                continue;
+            }
             if lbd <= 6 && used > 0 {
                 self.arena[base + 1] = meta_set_used(meta, used - 1); // Tier-2 survival
                 continue;
             }
-            let len = self.arena[base];
             cands.push((lbd, len, base));
+        }
+        // Bound Core tier size (Kissat/CaDiCaL-style): demote oldest/longest Core clauses
+        // beyond CORE_BUDGET to Tier-2 (lbd=3, used=1) so they get one grace cycle before eviction.
+        if core_cands.len() > CORE_BUDGET {
+            core_cands.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            let excess = core_cands.len() - CORE_BUDGET;
+            for &(_, _, base) in &core_cands[..excess] {
+                let meta = self.arena[base + 1];
+                self.arena[base + 1] = meta_set_lbd(meta_set_used(meta, 1), 3);
+            }
         }
         cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         let drop_cnt = (cands.len() * 2) / 3;

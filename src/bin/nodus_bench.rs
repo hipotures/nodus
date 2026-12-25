@@ -118,12 +118,12 @@ fn main() {
         threads, pin, timeout_s
     );
     println!(
-        "{:<22} {:>5} {:>5} {:>4} | {:>9} {:>8} {:>6} {:>9} | {:>9} {:>9} {:>8} | {:>6}",
+        "{:<22} {:>5} {:>5} {:>4} | {:>9} {:>8} {:>6} {:>7} {:>11} | {:>9} {:>9} {:>8} | {:>6}",
         "instance", "vars", "bin%", "res",
-        "nod_ms", "n_conf", "Mp/s", "xor(e/c)",
+        "nod_ms", "n_conf", "Mp/s", "aggMp", "sh(acc/drp)",
         "k_wall", "k_proc", "k_conf", "ratio"
     );
-    println!("{}", "-".repeat(122));
+    println!("{}", "-".repeat(134));
 
     let mut tot_nodus = 0.0;
     let mut tot_sat_nodus = 0.0;
@@ -135,8 +135,10 @@ fn main() {
     let mut tot_nconf = 0u64;
     let mut tot_kconf = 0u64;
     let mut tot_props = 0u64;
+    let mut tot_agg_props = 0u64;
     let mut tot_otfs = 0u64;
     let mut tot_shared = 0u64;
+    let mut tot_shared_drop = 0u64;
     let mut sat_cnt = 0usize;
     let mut unsat_cnt = 0usize;
     let mut nodus_to = 0usize;
@@ -210,8 +212,10 @@ fn main() {
         tot_nconf += st.conflicts;
         tot_kconf += k_conf;
         tot_props += st.propagations;
+        tot_agg_props += st.agg_propagations;
         tot_otfs += st.otfs_strengthened;
         tot_shared += st.shared_imported;
+        tot_shared_drop += st.shared_dropped;
 
         match k_stat {
             SolveStatus::Sat => {
@@ -228,6 +232,7 @@ fn main() {
         }
 
         let mps = (st.propagations as f64 / 1e6) / (nodus_ms / 1e3).max(1e-6);
+        let agg_mps = (st.agg_propagations as f64 / 1e6) / (nodus_ms / 1e3).max(1e-6);
         let tag = match n_stat {
             SolveStatus::Sat => "SAT",
             SolveStatus::Unsat => "UNS",
@@ -245,9 +250,13 @@ fn main() {
             .or_else(|| stem.rsplit('_').next())
             .unwrap_or(stem);
         let label = format!("{parent}/{short_stem}");
-        let xor_col = format!("{}/{}", st.xor_extracted_eqs, st.xor_components);
+        let sh_col = if threads > 1 {
+            format!("{}/{}", st.shared_imported, st.shared_dropped)
+        } else {
+            format!("{}/{}", st.xor_extracted_eqs, st.xor_components)
+        };
         println!(
-            "{:<22} {:>5} {:>4.0}% {:>4} | {:>8.2}ms {:>8} {:>6.1} {:>9} | {:>8.2}ms {:>8.2}ms {:>8} | {:>5.2}x",
+            "{:<22} {:>5} {:>4.0}% {:>4} | {:>8.2}ms {:>8} {:>6.1} {:>7.1} {:>11} | {:>8.2}ms {:>8.2}ms {:>8} | {:>5.2}x",
             label,
             inst.n_vars,
             bin_pct,
@@ -255,7 +264,8 @@ fn main() {
             nodus_ms,
             st.conflicts,
             mps,
-            xor_col,
+            agg_mps,
+            sh_col,
             k_wall,
             k_proc,
             k_conf,
@@ -263,8 +273,10 @@ fn main() {
         );
     }
 
-    println!("{}", "-".repeat(122));
+    println!("{}", "-".repeat(134));
     let total_mps = (tot_props as f64 / 1e6) / (tot_nodus / 1e3).max(1e-6);
+    let total_agg_mps = (tot_agg_props as f64 / 1e6) / (tot_nodus / 1e3).max(1e-6);
+    let per_thr_mps = total_agg_mps / (threads as f64);
     if sat_cnt > 0 {
         println!(
             "SAT ({} CNFs):   nodus={:.1}ms | kissat wall={:.1}ms | ratio={:.2}x",
@@ -284,7 +296,7 @@ fn main() {
         );
     }
     println!(
-        "TOTAL ({} CNFs, mismatches={}, TO: nodus={}/kissat={}): nodus={:.1}ms ({} conf, {:.1} Mprops/s, otfs={}, shared={}) | kissat wall={:.1}ms, proc={:.1}ms ({} conf) | wall ratio={:.2}x",
+        "TOTAL ({} CNFs, mismatches={}, TO: nodus={}/kissat={}): nodus={:.1}ms ({} conf, win={:.1} / agg={:.1} / per-thr={:.1} Mprops/s, otfs={}, shared={}/{}) | kissat wall={:.1}ms, proc={:.1}ms ({} conf) | wall ratio={:.2}x",
         files.len(),
         mismatches,
         nodus_to,
@@ -292,8 +304,11 @@ fn main() {
         tot_nodus,
         tot_nconf,
         total_mps,
+        total_agg_mps,
+        per_thr_mps,
         tot_otfs,
         tot_shared,
+        tot_shared_drop,
         tot_kwall,
         tot_kproc,
         tot_kconf,

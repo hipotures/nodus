@@ -1,10 +1,11 @@
-//! Multi-threaded portfolio SAT solver with low-contention clause sharing
+//! Multi-threaded portfolio SAT solver with Mallob-style budgeted clause sharing
 //! and Linux CPU affinity pinning (`sat_parallel`).
 //!
 //! Zero external crate dependencies: uses `std::thread`, `std::sync`, sysfs
 //! topology discovery, and `sched_setaffinity` on Linux.
 
 use crate::sat_core::{Lit, SolveBudget, SolveStatus, Solver, SolverConfig, SolverStats};
+use crate::sat_telemetry::VisualisPublisher;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,10 +54,12 @@ impl Default for PortfolioConfig {
 }
 
 /// Shared clause record exchanged between portfolio workers.
+#[derive(Clone)]
 pub(crate) struct SharedClause {
     pub(crate) lits: Vec<u32>,
     pub(crate) lbd: u16,
     pub(crate) origin: usize,
+    pub(crate) hash: u64,
 }
 
 struct ClausePool {
@@ -65,13 +68,164 @@ struct ClausePool {
     seen: HashSet<u64>,
 }
 
-const MAX_SHARED_POOL: usize = 65_536;
+const MAX_SHARED_POOL: usize = 32_768;
 const MAX_SHARED_SEEN: usize = 131_072;
 
-/// Low-contention clause sharing hub and cancellation coordinator.
+/// Default Mallob-style per-worker literal export budget per sharing epoch.
+pub(crate) const EPOCH_LITERAL_BUDGET: usize = 1500;
+/// Maximum clauses imported per worker in a single epoch.
+pub(crate) const EPOCH_IMPORT_LIMIT: usize = 256;
+
+/// Per-worker priority-tiered local export buffer (zero locks during conflict analysis).
+///
+/// Priority order when flushing at an epoch boundary:
+/// 1. Level-0 units (`len == 1`) — always exported, outside literal budget.
+/// 2. Binary clauses (`len == 2`).
+/// 3. Glue-2 clauses (`LBD == 2`, `len <= 6`).
+/// 4. Glue-3 clauses (`LBD == 3`, `len <= 8`).
+#[derive(Default)]
+pub(crate) struct ExportBuffer {
+    units: Vec<(u32, u64)>,
+    binaries: Vec<([u32; 2], u64)>,
+    lbd2: Vec<(Vec<u32>, u64)>,
+    lbd3: Vec<(Vec<u32>, u64)>,
+}
+
+impl ExportBuffer {
+    #[inline]
+    pub(crate) fn has_units(&self) -> bool {
+        !self.units.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.units.is_empty()
+            && self.binaries.is_empty()
+            && self.lbd2.is_empty()
+            && self.lbd3.is_empty()
+    }
+
+    /// Stage a candidate clause locally (never takes any mutex).
+    #[inline]
+    pub(crate) fn stage(
+        &mut self,
+        lits: &[u32],
+        lbd: u16,
+        local_seen: &mut HashSet<u64>,
+    ) {
+        let len = lits.len();
+        if len == 0 || len > 8 {
+            return;
+        }
+        if len > 2 && lbd > 3 {
+            return;
+        }
+        if len > 6 && lbd == 2 {
+            // Keep LBD==2 tier tight (len <= 6); longer LBD==2 falls into lbd3 tier.
+        }
+        let h = ClauseHub::hash_lits(lits);
+        if !local_seen.insert(h) {
+            return;
+        }
+        if local_seen.len() > 65_536 {
+            local_seen.clear();
+            local_seen.insert(h);
+        }
+        match len {
+            1 => self.units.push((lits[0], h)),
+            2 => {
+                if self.binaries.len() < 1024 {
+                    self.binaries.push(([lits[0], lits[1]], h));
+                }
+            }
+            _ if lbd <= 2 && len <= 6 => {
+                if self.lbd2.len() < 512 {
+                    self.lbd2.push((lits.to_vec(), h));
+                }
+            }
+            _ => {
+                if self.lbd3.len() < 256 {
+                    self.lbd3.push((lits.to_vec(), h));
+                }
+            }
+        }
+    }
+
+    /// Drain staged clauses into `out` respecting `literal_budget` (units are always
+    /// included outside the budget), then discard any leftover lower-priority clauses.
+    pub(crate) fn drain_budgeted(
+        &mut self,
+        origin: usize,
+        literal_budget: usize,
+        out: &mut Vec<SharedClause>,
+    ) -> bool {
+        out.clear();
+        let mut exported_unit = false;
+        for (u, h) in self.units.drain(..) {
+            exported_unit = true;
+            out.push(SharedClause {
+                lits: vec![u],
+                lbd: 1,
+                origin,
+                hash: h,
+            });
+        }
+
+        let mut used_lits = 0usize;
+        for ([a, b], h) in self.binaries.drain(..) {
+            if used_lits + 2 > literal_budget {
+                break;
+            }
+            used_lits += 2;
+            out.push(SharedClause {
+                lits: vec![a, b],
+                lbd: 2,
+                origin,
+                hash: h,
+            });
+        }
+        for (cl, h) in self.lbd2.drain(..) {
+            let n = cl.len();
+            if used_lits + n > literal_budget {
+                break;
+            }
+            used_lits += n;
+            out.push(SharedClause {
+                lits: cl,
+                lbd: 2,
+                origin,
+                hash: h,
+            });
+        }
+        for (cl, h) in self.lbd3.drain(..) {
+            let n = cl.len();
+            if used_lits + n > literal_budget {
+                break;
+            }
+            used_lits += n;
+            out.push(SharedClause {
+                lits: cl,
+                lbd: 3,
+                origin,
+                hash: h,
+            });
+        }
+        // Discard any unexported overflow so next epoch starts fresh.
+        self.binaries.clear();
+        self.lbd2.clear();
+        self.lbd3.clear();
+        exported_unit
+    }
+}
+
+/// Low-contention batched clause sharing hub and cancellation coordinator.
 pub(crate) struct ClauseHub {
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) total_seq: AtomicU64,
+    pub(crate) unit_seq: AtomicU64,
+    pub(crate) live_conflicts: AtomicU64,
+    pub(crate) live_props: AtomicU64,
+    pub(crate) live_shared_imported: AtomicU64,
     pool: Mutex<ClausePool>,
 }
 
@@ -80,6 +234,10 @@ impl ClauseHub {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
             total_seq: AtomicU64::new(0),
+            unit_seq: AtomicU64::new(0),
+            live_conflicts: AtomicU64::new(0),
+            live_props: AtomicU64::new(0),
+            live_shared_imported: AtomicU64::new(0),
             pool: Mutex::new(ClausePool {
                 items: Vec::with_capacity(4096),
                 base_seq: 0,
@@ -102,60 +260,48 @@ impl ClauseHub {
         h1 ^ h2.rotate_left(31)
     }
 
-    /// Export a unit, binary, or short learnt clause (`lbd <= 3 && len <= 8`).
-    /// Uses a thread-local `local_seen` filter first so duplicates never take the mutex.
-    pub(crate) fn export_clause(
-        &self,
-        origin: usize,
-        lits: &[u32],
-        lbd: u16,
-        local_seen: &mut HashSet<u64>,
-    ) {
-        if lits.is_empty() || lits.len() > 8 {
-            return;
+    /// Push a pre-budgeted batch of clauses in a single mutex acquisition.
+    /// Returns the number of newly accepted clauses.
+    pub(crate) fn export_batch(&self, batch: &[SharedClause], has_unit: bool) -> u64 {
+        if batch.is_empty() {
+            return 0;
         }
-        if lits.len() > 2 && lbd > 3 {
-            return;
-        }
-        let h = Self::hash_lits(lits);
-        if !local_seen.insert(h) {
-            return;
-        }
-        if local_seen.len() > 32_768 {
-            local_seen.clear();
-            local_seen.insert(h);
-        }
+        let mut pushed = 0u64;
         if let Ok(mut pool) = self.pool.lock() {
-            if !pool.seen.insert(h) {
-                return;
+            for sc in batch {
+                if !pool.seen.insert(sc.hash) {
+                    continue;
+                }
+                if pool.seen.len() > MAX_SHARED_SEEN {
+                    pool.seen.clear();
+                    pool.seen.insert(sc.hash);
+                }
+                if pool.items.len() >= MAX_SHARED_POOL {
+                    let drop_n = MAX_SHARED_POOL / 4;
+                    pool.items.drain(0..drop_n);
+                    pool.base_seq += drop_n as u64;
+                }
+                pool.items.push(sc.clone());
+                pushed += 1;
             }
-            if pool.seen.len() > MAX_SHARED_SEEN {
-                pool.seen.clear();
-                pool.seen.insert(h);
+            if pushed > 0 {
+                let next_seq = pool.base_seq + pool.items.len() as u64;
+                self.total_seq.store(next_seq, Ordering::Release);
+                if has_unit {
+                    self.unit_seq.fetch_add(1, Ordering::Release);
+                }
             }
-            if pool.items.len() >= MAX_SHARED_POOL {
-                let drop_n = MAX_SHARED_POOL / 4;
-                pool.items.drain(0..drop_n);
-                pool.base_seq += drop_n as u64;
-            }
-            pool.items.push(SharedClause {
-                lits: lits.to_vec(),
-                lbd,
-                origin,
-            });
-            let next_seq = pool.base_seq + pool.items.len() as u64;
-            self.total_seq.store(next_seq, Ordering::Release);
         }
+        pushed
     }
 
-    /// Import up to `max_batch` new clauses from other workers.
-    /// Fast-path atomic check avoids locking when nothing new has arrived.
-    pub(crate) fn import_clauses(
+    /// Import up to `max_batch` new clauses from other workers in a single lock.
+    pub(crate) fn import_batch(
         &self,
         worker_id: usize,
         cursor: &mut u64,
         max_batch: usize,
-        out: &mut Vec<(Vec<u32>, u16)>,
+        out: &mut Vec<(Vec<u32>, u16, u64)>,
     ) {
         out.clear();
         if self.total_seq.load(Ordering::Acquire) <= *cursor {
@@ -169,7 +315,7 @@ impl ClauseHub {
             let end = pool.items.len().min(start + max_batch);
             for sc in &pool.items[start..end] {
                 if sc.origin != worker_id {
-                    out.push((sc.lits.clone(), sc.lbd));
+                    out.push((sc.lits.clone(), sc.lbd, sc.hash));
                 }
             }
             *cursor = pool.base_seq + end as u64;
@@ -177,80 +323,176 @@ impl ClauseHub {
     }
 }
 
-/// Build a diversified `SolverConfig` for portfolio worker `tid`.
+/// Build a strongly diversified `SolverConfig` for portfolio worker `tid` (16 distinct profiles).
 pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
     let mut cfg = base;
     cfg.seed = base
         .seed
         .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    match tid % 8 {
-        0 => {
-            // Exact Phase-3 default configuration.
-        }
+    // Worker 0 keeps the exact Phase-3/4 single-thread default (zero jitter).
+    if tid == 0 {
+        return cfg;
+    }
+    // Give all other workers small deterministic initial VSIDS/VMTF jitter so they
+    // diverge immediately instead of traversing identical UNSAT subtrees.
+    cfg.activity_jitter = 1e-4;
+
+    match tid % 16 {
         1 => {
-            // Stable-first, positive phase, faster Luby, later Gear 2.
+            // Stable-first, positive phase, fast Luby, high decay, lighter inproc.
             cfg.initial_stable = true;
             cfg.initial_phase = 1;
             cfg.luby_base = 64;
-            cfg.gear2_conflict_threshold = 2500;
+            cfg.vsids_decay_stable = 0.99;
+            cfg.gear2_conflict_threshold = 2200;
+            cfg.inproc_scale = 1.25;
         }
         2 => {
-            // Focused, aggressive restarts, BVE off.
+            // Focused, aggressive Glucose restarts, BVE off, tight inproc.
             cfg.initial_stable = false;
             cfg.initial_phase = -1;
             cfg.restart_min_confs = 25;
-            cfg.restart_lbd_factor = 0.85;
+            cfg.restart_lbd_factor = 0.86;
+            cfg.vsids_decay_focused = 0.95;
             cfg.enable_bve = false;
+            cfg.inproc_scale = 0.85;
         }
         3 => {
-            // Focused, patient restarts, positive phase, early Gear 2.
-            cfg.initial_stable = false;
+            // Pure Stable VSIDS + Luby 100, decay 0.985, positive phase.
+            cfg.initial_stable = true;
+            cfg.stable_only = true;
             cfg.initial_phase = 1;
-            cfg.restart_min_confs = 80;
-            cfg.restart_lbd_factor = 0.75;
-            cfg.gear2_conflict_threshold = 1000;
+            cfg.luby_base = 100;
+            cfg.vsids_decay_stable = 0.985;
+            cfg.gear2_conflict_threshold = 1200;
         }
         4 => {
-            // Stable-first, seeded alternating phase, patient Luby, XOR off.
-            cfg.initial_stable = true;
+            // Pure Focused VMTF + Glucose EMA, seeded alternating phase, patient restarts.
+            cfg.initial_stable = false;
+            cfg.focused_only = true;
             cfg.initial_phase = 0;
-            cfg.luby_base = 150;
+            cfg.restart_min_confs = 75;
+            cfg.restart_lbd_factor = 0.76;
             cfg.rephase_offset = 2;
             cfg.enable_xor = false;
         }
         5 => {
-            // Focused, seeded alternating phase, moderate restarts, later Gear 2.
+            // Fast mode switching (500), seeded phase, decay 0.97, moderate restarts.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
+            cfg.mode_span_init = 500;
             cfg.restart_min_confs = 40;
             cfg.restart_lbd_factor = 0.82;
+            cfg.vsids_decay_stable = 0.97;
             cfg.rephase_offset = 1;
-            cfg.gear2_conflict_threshold = 3000;
+            cfg.gear2_conflict_threshold = 2800;
         }
         6 => {
-            // Stable-first, negative phase, BVE off.
+            // Stable-first, slow Luby (180), decay 0.995, BVE off, fast BCP (light inproc).
             cfg.initial_stable = true;
             cfg.initial_phase = -1;
-            cfg.luby_base = 100;
+            cfg.luby_base = 180;
+            cfg.vsids_decay_stable = 0.995;
             cfg.enable_bve = false;
+            cfg.inproc_scale = 1.6;
             cfg.gear2_conflict_threshold = 2000;
         }
-        _ => {
-            // Focused, positive phase, rephase offset 3, moderate restarts.
+        7 => {
+            // Focused-first, positive phase, rephase offset 3, early aggressive inproc.
             cfg.initial_stable = false;
             cfg.initial_phase = 1;
             cfg.restart_min_confs = 60;
             cfg.restart_lbd_factor = 0.78;
             cfg.rephase_offset = 3;
+            cfg.gear2_conflict_threshold = 900;
+            cfg.inproc_scale = 0.7;
+        }
+        8 => {
+            // Pure Stable, ultra-fast Luby (32), decay 0.96, seeded phase.
+            cfg.initial_stable = true;
+            cfg.stable_only = true;
+            cfg.initial_phase = 0;
+            cfg.luby_base = 32;
+            cfg.vsids_decay_stable = 0.96;
+            cfg.rephase_offset = 1;
             cfg.gear2_conflict_threshold = 1500;
         }
+        9 => {
+            // Pure Focused, ultra-fast Glucose (20/0.88), positive phase, BVE off.
+            cfg.initial_stable = false;
+            cfg.focused_only = true;
+            cfg.initial_phase = 1;
+            cfg.restart_min_confs = 20;
+            cfg.restart_lbd_factor = 0.88;
+            cfg.enable_bve = false;
+            cfg.inproc_scale = 1.3;
+        }
+        10 => {
+            // Slow mode switching (2500), patient Glucose (100/0.74), negative phase.
+            cfg.initial_stable = false;
+            cfg.initial_phase = -1;
+            cfg.mode_span_init = 2500;
+            cfg.restart_min_confs = 100;
+            cfg.restart_lbd_factor = 0.74;
+            cfg.vsids_decay_stable = 0.992;
+            cfg.gear2_conflict_threshold = 1800;
+        }
+        11 => {
+            // Stable-first, Luby 128, decay 0.975, tight inproc (0.75x), rephase 2.
+            cfg.initial_stable = true;
+            cfg.initial_phase = -1;
+            cfg.luby_base = 128;
+            cfg.vsids_decay_stable = 0.975;
+            cfg.rephase_offset = 2;
+            cfg.inproc_scale = 0.75;
+            cfg.gear2_conflict_threshold = 1100;
+        }
+        12 => {
+            // Focused-first, seeded phase, very patient Glucose (120/0.72), no inproc (pure BCP speed).
+            cfg.initial_stable = false;
+            cfg.initial_phase = 0;
+            cfg.restart_min_confs = 120;
+            cfg.restart_lbd_factor = 0.72;
+            cfg.enable_inproc = false;
+        }
+        13 => {
+            // Pure Stable, very slow Luby (300), decay 0.995, positive phase, BVE off.
+            cfg.initial_stable = true;
+            cfg.stable_only = true;
+            cfg.initial_phase = 1;
+            cfg.luby_base = 300;
+            cfg.vsids_decay_stable = 0.995;
+            cfg.enable_bve = false;
+            cfg.gear2_conflict_threshold = 2500;
+        }
+        14 => {
+            // Fast mode switching (600), fast Glucose (30/0.85), Luby 48, decay 0.965.
+            cfg.initial_stable = false;
+            cfg.initial_phase = -1;
+            cfg.mode_span_init = 600;
+            cfg.restart_min_confs = 30;
+            cfg.restart_lbd_factor = 0.85;
+            cfg.luby_base = 48;
+            cfg.vsids_decay_stable = 0.965;
+            cfg.vsids_decay_focused = 0.93;
+            cfg.rephase_offset = 3;
+        }
+        _ => {
+            // Stable-first, seeded phase, Luby 80, decay 0.98, late Gear 2 (3500), light inproc.
+            cfg.initial_stable = true;
+            cfg.initial_phase = 0;
+            cfg.luby_base = 80;
+            cfg.vsids_decay_stable = 0.98;
+            cfg.gear2_conflict_threshold = 3500;
+            cfg.inproc_scale = 1.5;
+            cfg.rephase_offset = 1;
+        }
     }
-    if tid >= 8 {
-        // Extra variation for 9..N threads.
-        cfg.rephase_offset = cfg.rephase_offset.wrapping_add((tid / 8) as u64);
+    if tid >= 16 {
+        cfg.rephase_offset = cfg.rephase_offset.wrapping_add((tid / 16) as u64);
         cfg.gear2_conflict_threshold = cfg
             .gear2_conflict_threshold
-            .saturating_add(((tid / 8) as u64) * 500);
+            .saturating_add(((tid / 16) as u64) * 400);
     }
     cfg
 }
@@ -352,25 +594,21 @@ pub fn discover_cpus(pin: PinMode) -> Vec<usize> {
 
     let grp_set: BTreeSet<usize> = best_group.into_iter().collect();
     let mut ordered = Vec::with_capacity(online.len());
-    // 1) Physical cores on largest-L3 CCD
     for &c in &all_phys {
         if grp_set.contains(&c) {
             ordered.push(c);
         }
     }
-    // 2) SMT siblings on largest-L3 CCD
     for &c in &all_smt {
         if grp_set.contains(&c) {
             ordered.push(c);
         }
     }
-    // 3) Remaining physical cores
     for &c in &all_phys {
         if !grp_set.contains(&c) {
             ordered.push(c);
         }
     }
-    // 4) Remaining SMT siblings
     for &c in &all_smt {
         if !grp_set.contains(&c) {
             ordered.push(c);
@@ -403,7 +641,16 @@ pub fn pin_current_thread(cpu: usize) -> bool {
     }
 }
 
-/// Multi-threaded portfolio SAT solver with clause sharing and optional CPU pinning.
+#[derive(Default)]
+struct AggStats {
+    propagations: u64,
+    conflicts: u64,
+    shared_imported: u64,
+    shared_dropped: u64,
+    shared_exported: u64,
+}
+
+/// Multi-threaded portfolio SAT solver with Mallob-style clause sharing and CPU pinning.
 pub struct PortfolioSolver {
     n_vars: usize,
     cfg: PortfolioConfig,
@@ -412,6 +659,7 @@ pub struct PortfolioSolver {
     model: Vec<i8>,
     has_model: bool,
     last_stats: SolverStats,
+    telemetry: Option<VisualisPublisher>,
 }
 
 impl PortfolioSolver {
@@ -424,7 +672,16 @@ impl PortfolioSolver {
             model: Vec::new(),
             has_model: false,
             last_stats: SolverStats::default(),
+            telemetry: None,
         }
+    }
+
+    pub fn attach_telemetry(&mut self, publisher: VisualisPublisher) {
+        self.telemetry = Some(publisher);
+    }
+
+    pub fn telemetry_mut(&mut self) -> Option<&mut VisualisPublisher> {
+        self.telemetry.as_mut()
     }
 
     pub fn add_clause(&mut self, lits: &[Lit]) {
@@ -491,6 +748,9 @@ impl PortfolioSolver {
 
         let winner: Arc<Mutex<Option<(SolveStatus, Vec<i8>, SolverStats)>>> =
             Arc::new(Mutex::new(None));
+        let agg: Arc<Mutex<AggStats>> = Arc::new(Mutex::new(AggStats::default()));
+        let tel_slot: Arc<Mutex<Option<VisualisPublisher>>> =
+            Arc::new(Mutex::new(self.telemetry.take()));
 
         let mut handles = Vec::with_capacity(n_threads);
         for tid in 0..n_threads {
@@ -498,6 +758,12 @@ impl PortfolioSolver {
             let clauses_c = Arc::clone(&clauses);
             let xors_c = Arc::clone(&xors);
             let winner_c = Arc::clone(&winner);
+            let agg_c = Arc::clone(&agg);
+            let tel_c = if tid == 0 {
+                Some(Arc::clone(&tel_slot))
+            } else {
+                None
+            };
             let pin_cpu = if !cpus.is_empty() {
                 Some(cpus[tid % cpus.len()])
             } else {
@@ -511,20 +777,43 @@ impl PortfolioSolver {
                 }
                 let mut solver = Solver::new(n_vars, wcfg);
                 solver.attach_clause_hub(Arc::clone(&hub_c), tid);
+                if let Some(ref ts) = tel_c {
+                    if let Some(pub_) = ts.lock().unwrap().take() {
+                        solver.attach_telemetry(pub_);
+                    }
+                }
                 for cl in clauses_c.iter() {
                     if hub_c.cancel.load(Ordering::Relaxed) {
+                        if let Some(ref ts) = tel_c {
+                            *ts.lock().unwrap() = solver.take_telemetry();
+                        }
                         return;
                     }
                     solver.add_clause(cl);
                 }
                 for (vars, rhs) in xors_c.iter() {
                     if hub_c.cancel.load(Ordering::Relaxed) {
+                        if let Some(ref ts) = tel_c {
+                            *ts.lock().unwrap() = solver.take_telemetry();
+                        }
                         return;
                     }
                     solver.add_xor(vars, *rhs);
                 }
                 let status = solver.solve(budget);
                 let st = solver.stats();
+                if let Some(ref ts) = tel_c {
+                    *ts.lock().unwrap() = solver.take_telemetry();
+                }
+
+                if let Ok(mut a) = agg_c.lock() {
+                    a.propagations += st.propagations;
+                    a.conflicts += st.conflicts;
+                    a.shared_imported += st.shared_imported;
+                    a.shared_dropped += st.shared_dropped;
+                    a.shared_exported += st.shared_exported;
+                }
+
                 if status != SolveStatus::Interrupted {
                     hub_c.cancel.store(true, Ordering::Release);
                     let mut guard = winner_c.lock().unwrap();
@@ -544,13 +833,10 @@ impl PortfolioSolver {
                         };
                         *guard = Some((status, model, st));
                     }
-                } else {
+                } else if tid == 0 {
                     let mut guard = winner_c.lock().unwrap();
                     if guard.is_none() {
-                        // Keep worker 0's stats as fallback if all workers time out.
-                        if tid == 0 {
-                            *guard = Some((SolveStatus::Interrupted, Vec::new(), st));
-                        }
+                        *guard = Some((SolveStatus::Interrupted, Vec::new(), st));
                     }
                 }
             }));
@@ -559,10 +845,18 @@ impl PortfolioSolver {
         for h in handles {
             let _ = h.join();
         }
+        self.telemetry = tel_slot.lock().unwrap().take();
 
+        let agg_snap = agg.lock().unwrap();
         let res = winner.lock().unwrap().take();
         match res {
-            Some((status, model, st)) => {
+            Some((status, model, mut st)) => {
+                st.agg_propagations = agg_snap.propagations;
+                st.agg_conflicts = agg_snap.conflicts;
+                st.shared_imported = agg_snap.shared_imported;
+                st.shared_dropped = agg_snap.shared_dropped;
+                st.shared_exported = agg_snap.shared_exported;
+                st.active_threads = n_threads;
                 self.last_stats = st;
                 if status == SolveStatus::Sat {
                     self.model = model;

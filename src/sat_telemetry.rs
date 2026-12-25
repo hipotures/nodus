@@ -275,6 +275,9 @@ pub struct VisualisPublisher {
     threads: usize,
     start: Instant,
     last_emit: Option<Instant>,
+    prev_sample_time: Option<Instant>,
+    prev_conflicts: u64,
+    prev_propagations: u64,
     emitted_count: u64,
 }
 
@@ -307,6 +310,9 @@ impl VisualisPublisher {
             threads: cfg.threads.max(1),
             start: Instant::now(),
             last_emit: None,
+            prev_sample_time: None,
+            prev_conflicts: 0,
+            prev_propagations: 0,
             emitted_count: 0,
         })
     }
@@ -365,19 +371,41 @@ impl VisualisPublisher {
             "running" | "completed" | "failed" | "interrupted" => status,
             _ => "running",
         };
-        let elapsed_s = self.start.elapsed().as_secs_f64();
+        let now = Instant::now();
+        let elapsed_s = now.duration_since(self.start).as_secs_f64();
         let observed_at = now_utc_rfc3339();
         let meas_id = fresh_uuid_hex();
-        let conf_rate = if elapsed_s > 1e-6 {
+
+        // Cumulative averages for top KPI cards & summary table.
+        let cum_conf_rate = if elapsed_s > 1e-6 {
             stats.conflicts as f64 / elapsed_s
         } else {
             f64::NAN
         };
-        let mprops_rate = if elapsed_s > 1e-6 {
+        let cum_mprops_rate = if elapsed_s > 1e-6 {
             (stats.propagations as f64 / 1e6) / elapsed_s
         } else {
             f64::NAN
         };
+
+        // Windowed interval rates (delta / delta_t since previous sample) for time-series chart
+        // so real-time speedups and inprocessing stalls are immediately visible.
+        let (win_conf_rate, win_mprops_rate) = if let Some(prev_t) = self.prev_sample_time {
+            let dt = now.duration_since(prev_t).as_secs_f64();
+            if dt > 1e-4 {
+                let dc = stats.conflicts.saturating_sub(self.prev_conflicts) as f64;
+                let dp = stats.propagations.saturating_sub(self.prev_propagations) as f64;
+                (dc / dt, (dp / 1e6) / dt)
+            } else {
+                (cum_conf_rate, cum_mprops_rate)
+            }
+        } else {
+            (cum_conf_rate, cum_mprops_rate)
+        };
+        self.prev_sample_time = Some(now);
+        self.prev_conflicts = stats.conflicts;
+        self.prev_propagations = stats.propagations;
+
         let lbd_fast = if stats.conflicts > 0 {
             stats.lbd_fast
         } else {
@@ -413,12 +441,12 @@ impl VisualisPublisher {
             json_escape(&meas_id),
             json_escape(&observed_at),
             json_escape(status_norm),
-            // nodus-progress-v1 row (16 fields)
+            // nodus-progress-v1 row (windowed interval rates)
             json_escape(&observed_at),
             json_f64(elapsed_s, 3),
             stats.conflicts,
-            json_f64(conf_rate, 1),
-            json_f64(mprops_rate, 2),
+            json_f64(win_conf_rate, 1),
+            json_f64(win_mprops_rate, 2),
             stats.decisions,
             stats.restarts,
             json_f64(lbd_fast, 2),
@@ -430,10 +458,10 @@ impl VisualisPublisher {
             stats.viv_strengthened,
             stats.xor_props,
             stats.shared_imported,
-            // nodus-kpis-v1 row (11 fields)
+            // nodus-kpis-v1 row (cumulative averages)
             stats.conflicts,
-            json_f64(conf_rate, 1),
-            json_f64(mprops_rate, 2),
+            json_f64(cum_conf_rate, 1),
+            json_f64(cum_mprops_rate, 2),
             stats.decisions,
             stats.restarts,
             stats.bin_clauses,

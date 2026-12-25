@@ -336,7 +336,8 @@ impl Solver {
         }
 
         self.inproc_rounds += 1;
-        self.inproc_limit = self.conflicts + 2500 + (self.inproc_rounds * 750).min(6000);
+        let delta = ((2500 + (self.inproc_rounds * 750).min(6000)) as f64 * self.cfg.inproc_scale) as u64;
+        self.inproc_limit = self.conflicts + delta.max(500);
     }
 
     // -------------------------------------------------------------------------
@@ -973,21 +974,36 @@ impl Solver {
         }
 
         if cands.is_empty() {
-            // Reset vivified bit on core/irredundant clauses for next cycle.
+            // Reset vivified bit only on irredundant and short core clauses for next cycle.
             for &cref in &self.clause_refs {
                 let base = cref as usize;
                 let meta = self.arena[base + 1];
-                if !meta_is_deleted(meta) && (!meta_is_learnt(meta) || meta_lbd(meta) <= 4) {
+                let len = self.arena[base];
+                if !meta_is_deleted(meta)
+                    && (!meta_is_learnt(meta) || (meta_lbd(meta) <= 2 && len <= 8))
+                {
                     self.arena[base + 1] = meta & !FLAG_VIVIFIED;
                 }
             }
             self.vivify_rounds += 1;
-            self.vivify_limit = self.conflicts + 2000 + (self.vivify_rounds * 500).min(4000);
+            self.last_viv_props = self.propagations;
+            let base_delta = if self.vivify_rounds < 4 {
+                2000 + (self.vivify_rounds * 500).min(4000)
+            } else {
+                4000 + (self.vivify_rounds * 1000).min(12_000)
+            };
+            let delta = (base_delta as f64 * self.cfg.inproc_scale) as u64;
+            self.vivify_limit = self.conflicts + delta.max(500);
             return;
         }
         cands.sort_unstable();
 
-        let prop_budget = (self.propagations / 8).clamp(50_000, 250_000);
+        let prop_budget = if self.vivify_rounds < 4 {
+            (self.propagations / 8).clamp(50_000, 250_000)
+        } else {
+            let delta_props = self.propagations.saturating_sub(self.last_viv_props);
+            (delta_props / 12).clamp(30_000, 150_000)
+        };
         let start_props = self.propagations;
         let mut lits = Vec::with_capacity(64);
         let mut kept = Vec::with_capacity(64);
@@ -1160,7 +1176,14 @@ impl Solver {
         }
 
         self.vivify_rounds += 1;
-        self.vivify_limit = self.conflicts + 2000 + (self.vivify_rounds * 500).min(4000);
+        self.last_viv_props = self.propagations;
+        let base_delta = if self.vivify_rounds < 4 {
+            2000 + (self.vivify_rounds * 500).min(4000)
+        } else {
+            4000 + (self.vivify_rounds * 1000).min(12_000)
+        };
+        let delta = (base_delta as f64 * self.cfg.inproc_scale) as u64;
+        self.vivify_limit = self.conflicts + delta.max(500);
     }
 
     // -------------------------------------------------------------------------
@@ -1781,7 +1804,8 @@ impl Solver {
 
         if eliminated_now == 0 {
             self.bve_rounds += 1;
-            self.bve_limit = self.conflicts + 4000 + (self.bve_rounds * 1500).min(8000);
+            let delta = ((4000 + (self.bve_rounds * 1500).min(8000)) as f64 * self.cfg.inproc_scale) as u64;
+        self.bve_limit = self.conflicts + delta.max(1000);
             return;
         }
 
@@ -1872,7 +1896,8 @@ impl Solver {
         }
 
         self.bve_rounds += 1;
-        self.bve_limit = self.conflicts + 4000 + (self.bve_rounds * 1500).min(8000);
+        let delta = ((4000 + (self.bve_rounds * 1500).min(8000)) as f64 * self.cfg.inproc_scale) as u64;
+        self.bve_limit = self.conflicts + delta.max(1000);
     }
 }
 

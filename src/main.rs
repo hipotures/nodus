@@ -217,11 +217,14 @@ fn main() {
                 base_config: SolverConfig::default(),
             };
             let mut ps = PortfolioSolver::new(inst.n_vars, pcfg);
+            if let Some(pub_) = telemetry.take() {
+                ps.attach_telemetry(pub_);
+            }
             for cl in &inst.clauses {
                 ps.add_clause(cl);
             }
             let status = ps.solve(budget);
-            let st = ps.stats();
+            let mut st = ps.stats();
             let mv = if status == SolveStatus::Sat {
                 (0..inst.n_vars as u32)
                     .map(|v| ps.value(Lit::pos(v)))
@@ -229,7 +232,10 @@ fn main() {
             } else {
                 Vec::new()
             };
-            if let Some(ref mut pub_) = telemetry {
+            if let Some(pub_) = ps.telemetry_mut() {
+                // Report aggregate 16-core totals on terminal portfolio telemetry.
+                st.conflicts = st.agg_conflicts.max(st.conflicts);
+                st.propagations = st.agg_propagations.max(st.propagations);
                 let _ = pub_.emit_terminal(status, &st);
             }
             (status, st, mv)
