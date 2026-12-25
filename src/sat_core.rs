@@ -173,15 +173,15 @@ impl Default for SolverConfig {
             stable_only: false,
             focused_only: false,
             initial_phase: -1,
-            restart_min_confs: 50,
-            restart_lbd_factor: 0.8,
+            restart_min_confs: 10,
+            restart_lbd_factor: 0.90,
             luby_base: 100,
             rephase_offset: 0,
-            vsids_decay_stable: 0.99,
+            vsids_decay_stable: 0.95,
             vsids_decay_focused: 0.95,
             activity_jitter: 0.0,
             inproc_scale: 1.0,
-            mode_span_init: 1000,
+            mode_span_init: 2000,
             enable_shrink: true,
             enable_reason_bump: false,
             chrono_threshold: 100,
@@ -751,6 +751,7 @@ pub struct Solver {
     shrink_mark: Vec<u32>,
     shrink_stamp: u32,
     shrink_buf: Vec<u32>,
+    shrink_sorted: Vec<u32>,
     has_out_of_order_levels: bool,
     shrink_removed: u64,
     chrono_backtracks: u64,
@@ -930,6 +931,7 @@ impl Solver {
             shrink_mark: vec![0; n_vars],
             shrink_stamp: 0,
             shrink_buf: Vec::with_capacity(64),
+            shrink_sorted: Vec::with_capacity(64),
             has_out_of_order_levels: false,
             shrink_removed: 0,
             chrono_backtracks: 0,
@@ -3140,13 +3142,15 @@ impl Solver {
         }
         // Sort a scratch copy of `learnt[1..]` by level descending so we NEVER disturb
         // `self.learnt` order (and VMTF bump order) unless at least one block shrinks.
-        let mut sorted: Vec<u32> = self.learnt[1..].to_vec();
+        self.shrink_sorted.clear();
+        self.shrink_sorted.extend_from_slice(&self.learnt[1..]);
         let vardata = &self.vardata;
-        sorted.sort_unstable_by(|&a, &b| {
+        self.shrink_sorted.sort_unstable_by(|&a, &b| {
             vardata[(b >> 1) as usize]
                 .level
                 .cmp(&vardata[(a >> 1) as usize].level)
         });
+        let sorted = std::mem::take(&mut self.shrink_sorted);
 
         let keep_stamp = self.next_shrink_stamp();
         for &l in &self.learnt {
@@ -3274,6 +3278,7 @@ impl Solver {
             self.learnt.clear();
             self.learnt.extend_from_slice(&self.shrink_buf);
         }
+        self.shrink_sorted = sorted;
     }
 
     /// Kissat-style reason-side VSIDS bumping: bump non-level-0 literals appearing in the
@@ -3674,8 +3679,8 @@ impl Solver {
             self.lrat_del_ids.clear();
         }
         const CORE_BUDGET: usize = 6000;
-        // Align Tier-2 glue bound with Kissat 4.x: 10 in Stable mode, 6 in Focused mode.
-        let tier2_lbd: u16 = if self.stable { 10 } else { 6 };
+        // Tier-2 glue bound: 12 in Stable mode, 8 in Focused mode to retain mid-LBD clauses on deep proofs.
+        let tier2_lbd: u16 = if self.stable { 12 } else { 8 };
         let mut core_cands: Vec<(u8, u32, usize)> = Vec::new();
         let mut cands: Vec<(u16, u32, usize)> = Vec::new();
         for &cref in &self.clause_refs {
