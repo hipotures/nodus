@@ -815,10 +815,15 @@ pub struct Solver {
     pub(crate) explicit_xors: Vec<XorEq>,
     pub(crate) xor_matrices: Vec<XorMatrix>,
     pub(crate) xor_watches: Vec<Vec<XorWatch>>,
+    pub(crate) xor_var_locs: Vec<Vec<(u16, u8)>>,
+    pub(crate) xor_sync_cursor: usize,
+    pub(crate) xor_init_conflicts: u64,
     pub(crate) in_xor: Vec<bool>,
     pub(crate) has_xor_matrices: bool,
     pub(crate) xor_initialized: bool,
     xor_reason_buf: Vec<u32>,
+    pub(crate) xor_extra_watches: Vec<(usize, XorWatch)>,
+    pub(crate) xor_check_rows: Vec<usize>,
     pub(crate) xor_extracted_eqs: u64,
     pub(crate) xor_components: u64,
     pub(crate) xor_props: u64,
@@ -987,10 +992,15 @@ impl Solver {
             explicit_xors: Vec::new(),
             xor_matrices: Vec::new(),
             xor_watches: vec![Vec::new(); n_vars],
+            xor_var_locs: vec![Vec::new(); n_vars],
+            xor_sync_cursor: 0,
+            xor_init_conflicts: 0,
             in_xor: vec![false; n_vars],
             has_xor_matrices: false,
             xor_initialized: false,
             xor_reason_buf: Vec::with_capacity(64),
+            xor_extra_watches: Vec::with_capacity(32),
+            xor_check_rows: Vec::with_capacity(16),
             xor_extracted_eqs: 0,
             xor_components: 0,
             xor_props: 0,
@@ -1248,6 +1258,7 @@ impl Solver {
         self.eliminated.resize(n_vars, false);
         self.is_ext_var.resize(n_vars, false);
         self.xor_watches.resize_with(n_vars, Vec::new);
+        self.xor_var_locs.resize_with(n_vars, Vec::new);
         self.in_xor.resize(n_vars, false);
         if self.lrat.is_some() {
             self.unit_id.resize(n_vars, 0);
@@ -2108,6 +2119,9 @@ impl Solver {
                                 return SolveStatus::Unsat;
                             }
                         }
+                        if !PROOF && self.has_xor_matrices {
+                            self.maybe_retire_unproductive_xors();
+                        }
                         if !PROOF
                             && self.cfg.enable_inproc
                             && self.conflicts >= self.cfg.gear2_conflict_threshold
@@ -2559,8 +2573,11 @@ impl Solver {
             }
             let p = unsafe { *self.trail.get_unchecked(self.qhead_xor) };
             self.qhead_xor += 1;
-            if let Some(cfl) = self.propagate_xor_var(p >> 1) {
-                return Some(cfl);
+            let pv = (p >> 1) as usize;
+            if unsafe { *self.in_xor.get_unchecked(pv) } {
+                if let Some(cfl) = self.propagate_xor_var(p >> 1) {
+                    return Some(cfl);
+                }
             }
         }
     }
@@ -2772,6 +2789,9 @@ impl Solver {
             return;
         }
         let limit = self.trail_lim[target_level as usize];
+        if self.has_xor_matrices && self.xor_sync_cursor > limit {
+            self.xor_unassign_from(limit);
+        }
         if self.has_out_of_order_levels {
             let mut keep_w = limit;
             for i in limit..self.trail.len() {
@@ -3004,8 +3024,7 @@ impl Solver {
             let mut cols = Vec::new();
             {
                 let mat = &self.xor_matrices[m_id as usize];
-                let row = &mat.rows[r_id as usize];
-                row.for_each_col(|c| {
+                mat.for_each_row_col(r_id as usize, |c| {
                     let u = mat.col_to_var[c] as usize;
                     if u != v {
                         cols.push(u);
@@ -3051,8 +3070,7 @@ impl Solver {
             let mut cols = Vec::new();
             {
                 let mat = &self.xor_matrices[m_id as usize];
-                let row = &mat.rows[r_id as usize];
-                row.for_each_col(|c| {
+                mat.for_each_row_col(r_id as usize, |c| {
                     let u = mat.col_to_var[c] as usize;
                     if u != v {
                         cols.push(u);
@@ -3639,9 +3657,8 @@ impl Solver {
             } else if r.is_xor() {
                 let (m_id, r_id) = r.xor_ids();
                 let mat = &self.xor_matrices[m_id as usize];
-                let row = &mat.rows[r_id as usize];
                 let mut cols = Vec::new();
-                row.for_each_col(|c| {
+                mat.for_each_row_col(r_id as usize, |c| {
                     let u = mat.col_to_var[c] as usize;
                     if u != v {
                         cols.push(u);

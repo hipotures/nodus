@@ -76,12 +76,13 @@ pub struct XorEq {
 pub(crate) struct XorWatch {
     pub(crate) mat_id: u16,
     pub(crate) row_id: u16,
+    /// Precomputed local column index of the watched variable inside `mat`.
+    pub(crate) col: u32,
 }
 
-/// Single row of a bit-packed GF(2) matrix.
-#[derive(Clone)]
-pub(crate) struct XorRow {
-    pub(crate) blocks: Vec<AlignedBlock512>,
+/// Compact per-row metadata stored separately from bit-vector storage for cache locality.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct XorRowMeta {
     pub(crate) rhs: bool,
     /// Local column index of the unique RREF pivot.
     pub(crate) watch0: u32,
@@ -90,77 +91,59 @@ pub(crate) struct XorRow {
     pub(crate) active: bool,
 }
 
-impl XorRow {
-    #[inline]
-    pub(crate) fn get_bit(&self, col: usize) -> bool {
-        let blk = col >> 9;
-        let word = (col >> 6) & 7;
-        let bit = col & 63;
-        ((self.blocks[blk].0[word] >> bit) & 1) != 0
-    }
-
-    #[inline]
-    pub(crate) fn toggle_bit(&mut self, col: usize) {
-        let blk = col >> 9;
-        let word = (col >> 6) & 7;
-        let bit = col & 63;
-        self.blocks[blk].0[word] ^= 1u64 << bit;
-    }
-
-    /// Iterate over all set local column indices in this row.
-    #[inline]
-    pub(crate) fn for_each_col<F: FnMut(usize)>(&self, mut f: F) {
-        for (b_idx, blk) in self.blocks.iter().enumerate() {
-            let b_base = b_idx << 9;
-            for (w_idx, &word) in blk.0.iter().enumerate() {
-                let mut w = word;
-                if w == 0 {
-                    continue;
-                }
-                let w_base = b_base | (w_idx << 6);
-                while w != 0 {
-                    let tz = w.trailing_zeros() as usize;
-                    f(w_base | tz);
-                    w &= w - 1;
-                }
-            }
-        }
-    }
-
-    /// Find first set column index, if any.
-    fn first_set_col(&self) -> Option<usize> {
-        for (b_idx, blk) in self.blocks.iter().enumerate() {
-            let b_base = b_idx << 9;
-            for (w_idx, &word) in blk.0.iter().enumerate() {
-                if word != 0 {
-                    return Some(b_base | (w_idx << 6) | (word.trailing_zeros() as usize));
-                }
-            }
-        }
-        None
-    }
-
-    /// Count number of set bits in this row.
-    fn popcount(&self) -> usize {
-        let mut c = 0usize;
-        for blk in &self.blocks {
-            for &w in &blk.0 {
-                c += w.count_ones() as usize;
-            }
-        }
-        c
-    }
-}
-
-/// Bit-packed GF(2) matrix for one connected component of XOR equations.
+/// Flat contiguous bit-packed GF(2) matrix for one connected component of XOR equations.
+///
+/// Uses an inline single-`u64` row representation whenever `col_to_var.len() <= 64`
+/// (zero per-row heap indirection, single-cycle `^=` and `trailing_zeros`), and a flat
+/// contiguous `AlignedBlock512` slab with AVX-512 `VPXORQ` for wider components.
 pub(crate) struct XorMatrix {
     pub(crate) col_to_var: Vec<u32>,
-    pub(crate) rows: Vec<XorRow>,
+    pub(crate) meta: Vec<XorRowMeta>,
+    /// Row-major `u64` words used when `stride == 0` (`col_to_var.len() <= 64`).
+    pub(crate) rows_u64: Vec<u64>,
+    /// Bitmask of currently unassigned columns (`stride == 0`), synced via `xor_sync_trail`.
+    pub(crate) unass_u64: u64,
+    /// Bitmask of currently true-assigned columns (`stride == 0`), synced via `xor_sync_trail`.
+    pub(crate) true_u64: u64,
+    /// Flat row-major 512-bit blocks used when `stride > 0` (`col_to_var.len() > 64`).
+    pub(crate) blocks: Vec<AlignedBlock512>,
+    /// Blocks per row (`0` means fast inline `u64` storage in `rows_u64`).
+    pub(crate) stride: usize,
 }
 
 impl XorMatrix {
-    /// Build a matrix from a component's equations, run initial RREF using AVX-512 `VPXORQ`,
-    /// and return `(matrix, level0_units, ok)`.
+    /// Iterate over all set local column indices in row `r`.
+    #[inline]
+    pub(crate) fn for_each_row_col<F: FnMut(usize)>(&self, r: usize, mut f: F) {
+        if self.stride == 0 {
+            let mut w = unsafe { *self.rows_u64.get_unchecked(r) };
+            while w != 0 {
+                f(w.trailing_zeros() as usize);
+                w &= w - 1;
+            }
+        } else {
+            let base = r * self.stride;
+            for b_idx in 0..self.stride {
+                let b_base = b_idx << 9;
+                let blk = unsafe { self.blocks.get_unchecked(base + b_idx) };
+                for (w_idx, &word) in blk.0.iter().enumerate() {
+                    let mut w = word;
+                    if w == 0 {
+                        continue;
+                    }
+                    let w_base = b_base | (w_idx << 6);
+                    while w != 0 {
+                        let tz = w.trailing_zeros() as usize;
+                        f(w_base | tz);
+                        w &= w - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Build a matrix from a component's equations, run initial RREF (single-`u64` fast path
+    /// or AVX-512 `VPXORQ`), and return `(matrix, level0_units, ok)`.
     /// If `ok == false`, the component is immediately UNSAT (`0 = 1`) at level 0.
     fn build_and_rref(eqs: &[XorEq], values: &[i8]) -> (Self, Vec<u32>, bool) {
         // Collect unique unassigned variables in this component.
@@ -176,131 +159,245 @@ impl XorMatrix {
         vars.dedup();
 
         let n_cols = vars.len();
-        let n_blocks = (n_cols + 511) / 512;
-        let mut rows: Vec<XorRow> = Vec::with_capacity(eqs.len());
+        let n_rows = eqs.len();
+        let compact = n_cols <= 64;
+        let stride = if compact { 0 } else { (n_cols + 511) / 512 };
 
-        for eq in eqs {
-            let mut row = XorRow {
-                blocks: vec![AlignedBlock512::default(); n_blocks.max(1)],
-                rhs: eq.rhs,
-                watch0: u32::MAX,
-                watch1: u32::MAX,
-                active: true,
-            };
+        let mut rows_u64 = if compact { vec![0u64; n_rows] } else { Vec::new() };
+        let mut blocks = if compact {
+            Vec::new()
+        } else {
+            vec![AlignedBlock512::default(); n_rows * stride]
+        };
+        let mut rhs_vec = vec![false; n_rows];
+
+        for (r, eq) in eqs.iter().enumerate() {
+            let mut rhs = eq.rhs;
             for &v in &eq.vars {
                 let val = values[(v as usize) << 1];
                 if val > 0 {
-                    row.rhs = !row.rhs;
+                    rhs = !rhs;
                 } else if val == 0 {
                     let col = vars.binary_search(&v).unwrap();
-                    row.toggle_bit(col);
+                    if compact {
+                        rows_u64[r] ^= 1u64 << col;
+                    } else {
+                        let blk = col >> 9;
+                        let word = (col >> 6) & 7;
+                        let bit = col & 63;
+                        blocks[r * stride + blk].0[word] ^= 1u64 << bit;
+                    }
                 }
             }
-            rows.push(row);
+            rhs_vec[r] = rhs;
         }
 
         // Full Gauss-Jordan RREF over GF(2).
-        let n_rows = rows.len();
         let mut piv_row = 0usize;
         let mut piv_cols: Vec<usize> = Vec::with_capacity(n_rows);
 
-        for col in 0..n_cols {
-            if piv_row >= n_rows {
-                break;
-            }
-            // Find a row >= piv_row with bit `col` set.
-            let mut found = None;
-            for r in piv_row..n_rows {
-                if rows[r].get_bit(col) {
-                    found = Some(r);
+        if compact {
+            for col in 0..n_cols {
+                if piv_row >= n_rows {
                     break;
                 }
-            }
-            let Some(fr) = found else {
-                continue;
-            };
-            if fr != piv_row {
-                rows.swap(fr, piv_row);
-            }
-
-            // Eliminate `col` from ALL other rows (both above and below) using AVX-512 VPXORQ.
-            let (before, rest) = rows.split_at_mut(piv_row);
-            let (pivot_slice, after) = rest.split_at_mut(1);
-            let piv = &pivot_slice[0];
-
-            for r in before.iter_mut() {
-                if r.get_bit(col) {
-                    xor_rows(&mut r.blocks, &piv.blocks);
-                    r.rhs ^= piv.rhs;
+                let mask = 1u64 << col;
+                let mut found = None;
+                for r in piv_row..n_rows {
+                    if (rows_u64[r] & mask) != 0 {
+                        found = Some(r);
+                        break;
+                    }
                 }
-            }
-            for r in after.iter_mut() {
-                if r.get_bit(col) {
-                    xor_rows(&mut r.blocks, &piv.blocks);
-                    r.rhs ^= piv.rhs;
+                let Some(fr) = found else { continue };
+                if fr != piv_row {
+                    rows_u64.swap(fr, piv_row);
+                    rhs_vec.swap(fr, piv_row);
                 }
+                let pw = rows_u64[piv_row];
+                let pr = rhs_vec[piv_row];
+                for r in 0..n_rows {
+                    if r != piv_row && (rows_u64[r] & mask) != 0 {
+                        rows_u64[r] ^= pw;
+                        rhs_vec[r] ^= pr;
+                    }
+                }
+                piv_cols.push(col);
+                piv_row += 1;
             }
-
-            piv_cols.push(col);
-            piv_row += 1;
+        } else {
+            for col in 0..n_cols {
+                if piv_row >= n_rows {
+                    break;
+                }
+                let blk = col >> 9;
+                let word = (col >> 6) & 7;
+                let bit = col & 63;
+                let mask = 1u64 << bit;
+                let mut found = None;
+                for r in piv_row..n_rows {
+                    if (blocks[r * stride + blk].0[word] & mask) != 0 {
+                        found = Some(r);
+                        break;
+                    }
+                }
+                let Some(fr) = found else { continue };
+                if fr != piv_row {
+                    for s in 0..stride {
+                        blocks.swap(fr * stride + s, piv_row * stride + s);
+                    }
+                    rhs_vec.swap(fr, piv_row);
+                }
+                let pr = rhs_vec[piv_row];
+                let p_off = piv_row * stride;
+                let (before, rest) = blocks.split_at_mut(p_off);
+                let (piv_slice, after) = rest.split_at_mut(stride);
+                for r in 0..piv_row {
+                    let r_off = r * stride;
+                    if (before[r_off + blk].0[word] & mask) != 0 {
+                        xor_rows(&mut before[r_off..r_off + stride], piv_slice);
+                        rhs_vec[r] ^= pr;
+                    }
+                }
+                for off in 0..(n_rows - piv_row - 1) {
+                    let r = piv_row + 1 + off;
+                    let r_off = off * stride;
+                    if (after[r_off + blk].0[word] & mask) != 0 {
+                        xor_rows(&mut after[r_off..r_off + stride], piv_slice);
+                        rhs_vec[r] ^= pr;
+                    }
+                }
+                piv_cols.push(col);
+                piv_row += 1;
+            }
         }
 
-        // Inspect resulting rows for 0=1 contradictions, 1-var units, and active watched rows.
+        // Pack surviving active rows into compact contiguous slab.
         let mut units: Vec<u32> = Vec::new();
-        let mut active_rows: Vec<XorRow> = Vec::with_capacity(piv_row);
+        let mut active_meta: Vec<XorRowMeta> = Vec::with_capacity(piv_row);
+        let mut active_u64: Vec<u64> = if compact { Vec::with_capacity(piv_row) } else { Vec::new() };
+        let mut active_blocks: Vec<AlignedBlock512> = if compact {
+            Vec::new()
+        } else {
+            Vec::with_capacity(piv_row * stride)
+        };
 
-        for (r_idx, mut row) in rows.into_iter().enumerate() {
-            let pop = row.popcount();
-            if pop == 0 {
-                if row.rhs {
-                    return (
-                        Self {
-                            col_to_var: vars,
-                            rows: Vec::new(),
-                        },
-                        Vec::new(),
-                        false,
-                    );
+        for r_idx in 0..n_rows {
+            let rhs = rhs_vec[r_idx];
+            if compact {
+                let w = rows_u64[r_idx];
+                let pop = w.count_ones() as usize;
+                if pop == 0 {
+                    if rhs {
+                        return (
+                            Self { col_to_var: vars, meta: Vec::new(), rows_u64: Vec::new(), unass_u64: 0, true_u64: 0, blocks: Vec::new(), stride },
+                            Vec::new(),
+                            false,
+                        );
+                    }
+                    continue;
                 }
-                continue; // 0 = 0 redundant row
-            }
-            if pop == 1 {
-                let col = row.first_set_col().unwrap();
-                let v = vars[col];
-                let lit = if row.rhs { v << 1 } else { (v << 1) | 1 };
-                units.push(lit);
-                continue;
-            }
-            // Active row with >= 2 variables: `watch0` is the unique RREF pivot.
-            let pcol = piv_cols[r_idx];
-            debug_assert!(row.get_bit(pcol));
-            let mut w1 = u32::MAX;
-            row.for_each_col(|c| {
-                if c != pcol && w1 == u32::MAX {
-                    w1 = c as u32;
+                if pop == 1 {
+                    let col = w.trailing_zeros() as usize;
+                    let v = vars[col];
+                    units.push(if rhs { v << 1 } else { (v << 1) | 1 });
+                    continue;
                 }
-            });
-            debug_assert_ne!(w1, u32::MAX);
-            row.watch0 = pcol as u32;
-            row.watch1 = w1;
-            row.active = true;
-            active_rows.push(row);
+                let pcol = piv_cols[r_idx];
+                let rest = w & !(1u64 << pcol);
+                let w1 = rest.trailing_zeros();
+                debug_assert!(w1 < 64);
+                active_u64.push(w);
+                active_meta.push(XorRowMeta {
+                    rhs,
+                    watch0: pcol as u32,
+                    watch1: w1,
+                    active: true,
+                });
+            } else {
+                let row_slice = &blocks[r_idx * stride..(r_idx + 1) * stride];
+                let mut pop = 0usize;
+                let mut first = usize::MAX;
+                for (b_idx, blk) in row_slice.iter().enumerate() {
+                    let b_base = b_idx << 9;
+                    for (w_idx, &word) in blk.0.iter().enumerate() {
+                        if word != 0 {
+                            pop += word.count_ones() as usize;
+                            if first == usize::MAX {
+                                first = b_base | (w_idx << 6) | (word.trailing_zeros() as usize);
+                            }
+                        }
+                    }
+                }
+                if pop == 0 {
+                    if rhs {
+                        return (
+                            Self { col_to_var: vars, meta: Vec::new(), rows_u64: Vec::new(), unass_u64: 0, true_u64: 0, blocks: Vec::new(), stride },
+                            Vec::new(),
+                            false,
+                        );
+                    }
+                    continue;
+                }
+                if pop == 1 {
+                    let v = vars[first];
+                    units.push(if rhs { v << 1 } else { (v << 1) | 1 });
+                    continue;
+                }
+                let pcol = piv_cols[r_idx];
+                let mut w1 = u32::MAX;
+                'find_w1: for (b_idx, blk) in row_slice.iter().enumerate() {
+                    let b_base = b_idx << 9;
+                    for (w_idx, &word) in blk.0.iter().enumerate() {
+                        let mut w = word;
+                        let w_base = b_base | (w_idx << 6);
+                        while w != 0 {
+                            let c = w_base | (w.trailing_zeros() as usize);
+                            if c != pcol {
+                                w1 = c as u32;
+                                break 'find_w1;
+                            }
+                            w &= w - 1;
+                        }
+                    }
+                }
+                debug_assert_ne!(w1, u32::MAX);
+                active_blocks.extend_from_slice(row_slice);
+                active_meta.push(XorRowMeta {
+                    rhs,
+                    watch0: pcol as u32,
+                    watch1: w1,
+                    active: true,
+                });
+            }
+        }
+
+        let mut unass_u64 = 0u64;
+        let mut true_u64 = 0u64;
+        if compact {
+            for (c, &v) in vars.iter().enumerate() {
+                let val = values[(v as usize) << 1];
+                if val == 0 {
+                    unass_u64 |= 1u64 << c;
+                } else if val > 0 {
+                    true_u64 |= 1u64 << c;
+                }
+            }
         }
 
         (
             Self {
                 col_to_var: vars,
-                rows: active_rows,
+                meta: active_meta,
+                rows_u64: active_u64,
+                unass_u64,
+                true_u64,
+                blocks: active_blocks,
+                stride,
             },
             units,
             true,
         )
-    }
-
-    /// Find local column index for global variable `var`.
-    #[inline]
-    pub(crate) fn var_to_col(&self, var: u32) -> Option<usize> {
-        self.col_to_var.binary_search(&var).ok()
     }
 }
 
@@ -574,20 +671,33 @@ impl Solver {
                 return;
             }
             all_units.extend_from_slice(&units);
-            if mat.rows.is_empty() || mat.rows.len() > 65535 {
+            if mat.meta.is_empty() || mat.meta.len() > 65535 {
                 continue;
             }
 
             let mat_id = self.xor_matrices.len() as u16;
-            for (r_idx, row) in mat.rows.iter().enumerate() {
+            for (r_idx, row) in mat.meta.iter().enumerate() {
                 if !row.active {
                     continue;
                 }
                 let row_id = r_idx as u16;
                 let v0 = mat.col_to_var[row.watch0 as usize] as usize;
                 let v1 = mat.col_to_var[row.watch1 as usize] as usize;
-                self.xor_watches[v0].push(XorWatch { mat_id, row_id });
-                self.xor_watches[v1].push(XorWatch { mat_id, row_id });
+                self.xor_watches[v0].push(XorWatch {
+                    mat_id,
+                    row_id,
+                    col: row.watch0,
+                });
+                self.xor_watches[v1].push(XorWatch {
+                    mat_id,
+                    row_id,
+                    col: row.watch1,
+                });
+            }
+            if mat.stride == 0 {
+                for (c, &v) in mat.col_to_var.iter().enumerate() {
+                    self.xor_var_locs[v as usize].push((mat_id, c as u8));
+                }
             }
             for &v in &mat.col_to_var {
                 self.in_xor[v as usize] = true;
@@ -598,6 +708,8 @@ impl Solver {
         if !self.xor_matrices.is_empty() {
             self.has_xor_matrices = true;
             self.qhead_xor = self.trail.len();
+            self.xor_sync_cursor = self.trail.len();
+            self.xor_init_conflicts = self.conflicts;
         }
 
         // Enqueue any level-0 units discovered by RREF.
@@ -620,15 +732,105 @@ impl Solver {
         }
     }
 
-    /// Propagate a single newly-assigned literal `p` through `xor_watches[p >> 1]`.
-    /// Called from `propagate_inner` when `self.has_xor_matrices` is true.
+    /// Retire redundant extracted-clause XOR matrices at decision level 0 when dynamic
+    /// Gauss-Jordan propagation yields low conflict return on high-fanout multi-component
+    /// formulas (e.g., dense mux+XOR circuit encodings), unlocking BVE/SCC/chrono.
+    ///
+    /// Never retires when explicit `add_xor` constraints are present (they have no backing clauses).
+    pub(crate) fn maybe_retire_unproductive_xors(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.has_xor_matrices || !self.explicit_xors.is_empty() {
+            return;
+        }
+        let elapsed = self.conflicts.saturating_sub(self.xor_init_conflicts);
+        if elapsed < 2_000 || self.xor_matrices.len() < 16 {
+            return;
+        }
+        // Keep dynamic Gauss-Jordan active if it contributes >= 10% of conflicts.
+        if self.xor_conflicts.saturating_mul(10) >= elapsed {
+            return;
+        }
+        // Clear level-0 reasons so no trail entry retains a dangling `Reason::Xor`.
+        for &lit in &self.trail {
+            self.vardata[(lit >> 1) as usize].reason = Reason::DECISION;
+        }
+        self.xor_matrices.clear();
+        for ws in &mut self.xor_watches {
+            ws.clear();
+        }
+        for locs in &mut self.xor_var_locs {
+            locs.clear();
+        }
+        self.in_xor.fill(false);
+        self.has_xor_matrices = false;
+        self.xor_sync_cursor = 0;
+    }
+
+    /// Sync newly enqueued trail literals (`xor_sync_cursor..trail.len()`) into compact
+    /// `XorMatrix::{unass_u64, true_u64}` masks so watch/parity checks run in 1-2 CPU cycles.
+    #[inline]
+    pub(crate) fn xor_sync_trail(&mut self) {
+        let tlen = self.trail.len();
+        let mut idx = self.xor_sync_cursor;
+        while idx < tlen {
+            let p = unsafe { *self.trail.get_unchecked(idx) };
+            idx += 1;
+            let v = (p >> 1) as usize;
+            if !unsafe { *self.in_xor.get_unchecked(v) } {
+                continue;
+            }
+            let is_true = (p & 1) == 0;
+            for &(mat_id, col) in unsafe { self.xor_var_locs.get_unchecked(v) } {
+                let mat = unsafe { self.xor_matrices.get_unchecked_mut(mat_id as usize) };
+                let bit = 1u64 << col;
+                mat.unass_u64 &= !bit;
+                if is_true {
+                    mat.true_u64 |= bit;
+                } else {
+                    mat.true_u64 &= !bit;
+                }
+            }
+        }
+        self.xor_sync_cursor = tlen;
+    }
+
+    /// Restore compact `XorMatrix::{unass_u64, true_u64}` masks for trail entries removed at `limit`.
+    #[inline]
+    pub(crate) fn xor_unassign_from(&mut self, limit: usize) {
+        if self.xor_sync_cursor <= limit {
+            return;
+        }
+        for i in limit..self.xor_sync_cursor {
+            let p = unsafe { *self.trail.get_unchecked(i) };
+            let v = (p >> 1) as usize;
+            if !unsafe { *self.in_xor.get_unchecked(v) } {
+                continue;
+            }
+            for &(mat_id, col) in unsafe { self.xor_var_locs.get_unchecked(v) } {
+                let mat = unsafe { self.xor_matrices.get_unchecked_mut(mat_id as usize) };
+                let bit = 1u64 << col;
+                mat.unass_u64 |= bit;
+                mat.true_u64 &= !bit;
+            }
+        }
+        self.xor_sync_cursor = limit;
+    }
+
+    /// Propagate a single newly-assigned literal's variable through `xor_watches[var]`.
+    /// Uses precomputed `XorWatch::col` (zero `binary_search`), 2-cycle `unass_u64`/`true_u64`
+    /// bitmask checks for `<= 64`-col components, and reusable scratch buffers.
     pub(crate) fn propagate_xor_var(&mut self, var: u32) -> Option<Conflict> {
         let vi = var as usize;
         if self.xor_watches[vi].is_empty() {
             return None;
         }
+        if self.xor_sync_cursor < self.trail.len() {
+            self.xor_sync_trail();
+        }
 
         let mut ws = std::mem::take(&mut self.xor_watches[vi]);
+        let mut extra_watches = std::mem::take(&mut self.xor_extra_watches);
+        let mut check_rows = std::mem::take(&mut self.xor_check_rows);
         let mut i = 0usize;
         let mut j = 0usize;
         let mut confl: Option<Conflict> = None;
@@ -639,58 +841,62 @@ impl Solver {
 
             let mat_id = w.mat_id as usize;
             let row_id = w.row_id as usize;
+            let cu = w.col;
 
-            let (col, is_w0, is_w1) = {
-                let mat = &self.xor_matrices[mat_id];
-                let row = &mat.rows[row_id];
+            let (is_w0, is_w1) = {
+                let mat = unsafe { self.xor_matrices.get_unchecked(mat_id) };
+                let row = unsafe { mat.meta.get_unchecked(row_id) };
                 if !row.active {
                     continue;
                 }
-                let Some(c) = mat.var_to_col(var) else {
-                    continue;
-                };
-                let cu = c as u32;
-                (c, row.watch0 == cu, row.watch1 == cu)
+                (row.watch0 == cu, row.watch1 == cu)
             };
 
             if !is_w0 && !is_w1 {
-                // Stale watch (watch moved during an earlier pivot) -> drop it.
                 continue;
             }
 
             if is_w1 {
-                // Non-pivot watched variable became assigned.
                 let mut new_w1: Option<usize> = None;
                 {
-                    let mat = &self.xor_matrices[mat_id];
-                    let row = &mat.rows[row_id];
-                    let w0 = row.watch0 as usize;
-                    let col_to_var = &mat.col_to_var;
-                    let values = &self.values;
-                    row.for_each_col(|c| {
-                        if new_w1.is_none() && c != w0 {
-                            let gv = col_to_var[c] as usize;
-                            if values[gv << 1] == 0 {
-                                new_w1 = Some(c);
-                            }
+                    let mat = unsafe { self.xor_matrices.get_unchecked(mat_id) };
+                    let w0 = unsafe { mat.meta.get_unchecked(row_id) }.watch0 as usize;
+                    if mat.stride == 0 {
+                        let rw = unsafe { *mat.rows_u64.get_unchecked(row_id) };
+                        let cand = rw & mat.unass_u64 & !(1u64 << w0);
+                        if cand != 0 {
+                            new_w1 = Some(cand.trailing_zeros() as usize);
                         }
-                    });
+                    } else {
+                        let col_to_var = &mat.col_to_var;
+                        let values = &self.values;
+                        mat.for_each_row_col(row_id, |c| {
+                            if new_w1.is_none() && c != w0 {
+                                let gv = unsafe { *col_to_var.get_unchecked(c) } as usize;
+                                if unsafe { *values.get_unchecked(gv << 1) } == 0 {
+                                    new_w1 = Some(c);
+                                }
+                            }
+                        });
+                    }
                 }
 
                 if let Some(nw1) = new_w1 {
                     let nw1_var = {
-                        let mat = &mut self.xor_matrices[mat_id];
-                        mat.rows[row_id].watch1 = nw1 as u32;
-                        mat.col_to_var[nw1] as usize
+                        let mat = unsafe { self.xor_matrices.get_unchecked_mut(mat_id) };
+                        unsafe { mat.meta.get_unchecked_mut(row_id) }.watch1 = nw1 as u32;
+                        (unsafe { *mat.col_to_var.get_unchecked(nw1) }) as usize
                     };
-                    self.xor_watches[nw1_var].push(w);
-                    continue; // watch moved off `var`
+                    self.xor_watches[nw1_var].push(XorWatch {
+                        mat_id: w.mat_id,
+                        row_id: w.row_id,
+                        col: nw1 as u32,
+                    });
+                    continue;
                 }
 
-                // Keep watch on `var`; check propagation / conflict on `watch0`.
                 ws[j] = w;
                 j += 1;
-
                 if let Some(cfl) = self.eval_xor_row_unit_or_confl(mat_id, row_id, None) {
                     confl = Some(cfl);
                     break;
@@ -700,27 +906,38 @@ impl Solver {
                 let mut unass_first: Option<usize> = None;
                 let mut unass_second: Option<usize> = None;
                 {
-                    let mat = &self.xor_matrices[mat_id];
-                    let row = &mat.rows[row_id];
-                    let col_to_var = &mat.col_to_var;
-                    let values = &self.values;
-                    row.for_each_col(|c| {
-                        if unass_second.is_none() {
-                            let gv = col_to_var[c] as usize;
-                            if values[gv << 1] == 0 {
-                                if unass_first.is_none() {
-                                    unass_first = Some(c);
-                                } else {
-                                    unass_second = Some(c);
-                                }
+                    let mat = unsafe { self.xor_matrices.get_unchecked(mat_id) };
+                    if mat.stride == 0 {
+                        let rw = unsafe { *mat.rows_u64.get_unchecked(row_id) };
+                        let cand = rw & mat.unass_u64;
+                        if cand != 0 {
+                            let c0 = cand.trailing_zeros() as usize;
+                            unass_first = Some(c0);
+                            let rest = cand & (cand - 1);
+                            if rest != 0 {
+                                unass_second = Some(rest.trailing_zeros() as usize);
                             }
                         }
-                    });
+                    } else {
+                        let col_to_var = &mat.col_to_var;
+                        let values = &self.values;
+                        mat.for_each_row_col(row_id, |c| {
+                            if unass_second.is_none() {
+                                let gv = unsafe { *col_to_var.get_unchecked(c) } as usize;
+                                if unsafe { *values.get_unchecked(gv << 1) } == 0 {
+                                    if unass_first.is_none() {
+                                        unass_first = Some(c);
+                                    } else {
+                                        unass_second = Some(c);
+                                    }
+                                }
+                            }
+                        });
+                    }
                 }
 
                 match (unass_first, unass_second) {
                     (None, _) => {
-                        // All variables assigned: check parity for conflict.
                         ws[j] = w;
                         j += 1;
                         if let Some(cfl) = self.eval_xor_row_all_assigned(mat_id, row_id) {
@@ -729,7 +946,6 @@ impl Solver {
                         }
                     }
                     (Some(only_col), None) => {
-                        // Exactly 1 unassigned variable (`only_col`): propagate without pivoting!
                         ws[j] = w;
                         j += 1;
                         if let Some(cfl) =
@@ -740,141 +956,191 @@ impl Solver {
                         }
                     }
                     (Some(new_piv), Some(new_w1)) => {
-                        // Pivot in-place on `new_piv` using AVX-512 VPXORQ!
-                        let _ = col;
-                        let mut extra_watches: Vec<(usize, XorWatch)> = Vec::new();
-                        let mut check_rows: Vec<usize> = Vec::new();
+                        extra_watches.clear();
+                        check_rows.clear();
 
                         {
-                            let mat = &mut self.xor_matrices[mat_id];
-                            let n_rows = mat.rows.len();
+                            let mat = unsafe { self.xor_matrices.get_unchecked_mut(mat_id) };
+                            let n_rows = mat.meta.len();
                             let col_to_var = &mat.col_to_var;
                             let values = &self.values;
 
-                            // Update pivot row's watches.
-                            mat.rows[row_id].watch0 = new_piv as u32;
+                            mat.meta[row_id].watch0 = new_piv as u32;
                             let piv_var = col_to_var[new_piv] as usize;
-                            extra_watches.push((piv_var, w));
+                            extra_watches.push((
+                                piv_var,
+                                XorWatch {
+                                    mat_id: w.mat_id,
+                                    row_id: w.row_id,
+                                    col: new_piv as u32,
+                                },
+                            ));
 
-                            let old_w1 = mat.rows[row_id].watch1;
+                            let old_w1 = mat.meta[row_id].watch1;
                             if old_w1 == u32::MAX
                                 || old_w1 == new_piv as u32
                                 || values[(col_to_var[old_w1 as usize] as usize) << 1] != 0
                             {
-                                mat.rows[row_id].watch1 = new_w1 as u32;
+                                mat.meta[row_id].watch1 = new_w1 as u32;
                                 let w1_var = col_to_var[new_w1] as usize;
-                                extra_watches.push((w1_var, w));
+                                extra_watches.push((
+                                    w1_var,
+                                    XorWatch {
+                                        mat_id: w.mat_id,
+                                        row_id: w.row_id,
+                                        col: new_w1 as u32,
+                                    },
+                                ));
                             }
 
-                            // Eliminate `new_piv` from all other active rows.
-                            let (before, rest) = mat.rows.split_at_mut(row_id);
-                            let (piv_slice, after) = rest.split_at_mut(1);
-                            let piv_row = &piv_slice[0];
+                            let piv_rhs = mat.meta[row_id].rhs;
 
-                            for (r_idx, r) in before.iter_mut().enumerate() {
-                                if r.active && r.get_bit(new_piv) {
-                                    xor_rows(&mut r.blocks, &piv_row.blocks);
-                                    r.rhs ^= piv_row.rhs;
-                                    if r.watch1 == u32::MAX || !r.get_bit(r.watch1 as usize) {
-                                        let rw0 = r.watch0 as usize;
-                                        let mut rep = None;
-                                        r.for_each_col(|c| {
-                                            if rep.is_none() && c != rw0 {
-                                                let gv = col_to_var[c] as usize;
-                                                if values[gv << 1] == 0 {
-                                                    rep = Some(c);
-                                                }
-                                            }
-                                        });
-                                        if let Some(rc) = rep {
-                                            r.watch1 = rc as u32;
+                            if mat.stride == 0 {
+                                let piv_word = mat.rows_u64[row_id];
+                                let piv_mask = 1u64 << new_piv;
+                                let unass = mat.unass_u64;
+                                for r_idx in 0..n_rows {
+                                    if r_idx == row_id || !mat.meta[r_idx].active {
+                                        continue;
+                                    }
+                                    let mut rw = mat.rows_u64[r_idx];
+                                    if (rw & piv_mask) == 0 {
+                                        continue;
+                                    }
+                                    rw ^= piv_word;
+                                    mat.rows_u64[r_idx] = rw;
+                                    mat.meta[r_idx].rhs ^= piv_rhs;
+
+                                    let rw1 = mat.meta[r_idx].watch1;
+                                    if rw1 == u32::MAX || (rw & (1u64 << rw1)) == 0 {
+                                        let rw0 = mat.meta[r_idx].watch0 as usize;
+                                        let other = rw & !(1u64 << rw0);
+                                        let cand = other & unass;
+                                        if cand != 0 {
+                                            let rc = cand.trailing_zeros() as usize;
+                                            mat.meta[r_idx].watch1 = rc as u32;
                                             extra_watches.push((
                                                 col_to_var[rc] as usize,
                                                 XorWatch {
-                                                    mat_id: mat_id as u16,
+                                                    mat_id: w.mat_id,
                                                     row_id: r_idx as u16,
+                                                    col: rc as u32,
                                                 },
                                             ));
                                         } else {
-                                            // No unassigned non-pivot left in `r`: check for propagation/conflict!
-                                            // Pick any other set col as watch1 so watch1 stays valid if backtracked.
-                                            let mut any_other = None;
-                                            r.for_each_col(|c| {
-                                                if any_other.is_none() && c != rw0 {
-                                                    any_other = Some(c);
-                                                }
-                                            });
-                                            if let Some(ac) = any_other {
-                                                r.watch1 = ac as u32;
+                                            if other != 0 {
+                                                let ac = other.trailing_zeros() as usize;
+                                                mat.meta[r_idx].watch1 = ac as u32;
                                                 extra_watches.push((
                                                     col_to_var[ac] as usize,
                                                     XorWatch {
-                                                        mat_id: mat_id as u16,
+                                                        mat_id: w.mat_id,
                                                         row_id: r_idx as u16,
+                                                        col: ac as u32,
                                                     },
                                                 ));
                                             } else {
-                                                r.watch1 = u32::MAX;
+                                                mat.meta[r_idx].watch1 = u32::MAX;
                                             }
                                             check_rows.push(r_idx);
                                         }
                                     }
                                 }
-                            }
+                            } else {
+                                let stride = mat.stride;
+                                let blk = new_piv >> 9;
+                                let word = (new_piv >> 6) & 7;
+                                let bit = new_piv & 63;
+                                let piv_mask = 1u64 << bit;
+                                let p_off = row_id * stride;
+                                let (before, rest) = mat.blocks.split_at_mut(p_off);
+                                let (piv_slice, after) = rest.split_at_mut(stride);
 
-                            for (off, r) in after.iter_mut().enumerate() {
-                                let r_idx = row_id + 1 + off;
-                                debug_assert!(r_idx < n_rows);
-                                if r.active && r.get_bit(new_piv) {
-                                    xor_rows(&mut r.blocks, &piv_row.blocks);
-                                    r.rhs ^= piv_row.rhs;
-                                    if r.watch1 == u32::MAX || !r.get_bit(r.watch1 as usize) {
-                                        let rw0 = r.watch0 as usize;
+                                let mut update_wide_row = |r_idx: usize, row_blocks: &mut [AlignedBlock512]| {
+                                    if !mat.meta[r_idx].active
+                                        || (row_blocks[blk].0[word] & piv_mask) == 0
+                                    {
+                                        return;
+                                    }
+                                    xor_rows(row_blocks, piv_slice);
+                                    mat.meta[r_idx].rhs ^= piv_rhs;
+                                    let rw1 = mat.meta[r_idx].watch1;
+                                    let rw1_valid = rw1 != u32::MAX && {
+                                        let c = rw1 as usize;
+                                        ((row_blocks[c >> 9].0[(c >> 6) & 7] >> (c & 63)) & 1) != 0
+                                    };
+                                    if !rw1_valid {
+                                        let rw0 = mat.meta[r_idx].watch0 as usize;
                                         let mut rep = None;
-                                        r.for_each_col(|c| {
-                                            if rep.is_none() && c != rw0 {
-                                                let gv = col_to_var[c] as usize;
-                                                if values[gv << 1] == 0 {
-                                                    rep = Some(c);
+                                        let mut any_other = None;
+                                        for (bi, b) in row_blocks.iter().enumerate() {
+                                            let b_base = bi << 9;
+                                            for (wi, &wd) in b.0.iter().enumerate() {
+                                                let mut ww = wd;
+                                                let w_base = b_base | (wi << 6);
+                                                while ww != 0 {
+                                                    let c = w_base | (ww.trailing_zeros() as usize);
+                                                    if c != rw0 {
+                                                        if any_other.is_none() {
+                                                            any_other = Some(c);
+                                                        }
+                                                        if values[(col_to_var[c] as usize) << 1] == 0 {
+                                                            rep = Some(c);
+                                                            break;
+                                                        }
+                                                    }
+                                                    ww &= ww - 1;
+                                                }
+                                                if rep.is_some() {
+                                                    break;
                                                 }
                                             }
-                                        });
+                                            if rep.is_some() {
+                                                break;
+                                            }
+                                        }
                                         if let Some(rc) = rep {
-                                            r.watch1 = rc as u32;
+                                            mat.meta[r_idx].watch1 = rc as u32;
                                             extra_watches.push((
                                                 col_to_var[rc] as usize,
                                                 XorWatch {
-                                                    mat_id: mat_id as u16,
+                                                    mat_id: w.mat_id,
                                                     row_id: r_idx as u16,
+                                                    col: rc as u32,
                                                 },
                                             ));
                                         } else {
-                                            let mut any_other = None;
-                                            r.for_each_col(|c| {
-                                                if any_other.is_none() && c != rw0 {
-                                                    any_other = Some(c);
-                                                }
-                                            });
                                             if let Some(ac) = any_other {
-                                                r.watch1 = ac as u32;
+                                                mat.meta[r_idx].watch1 = ac as u32;
                                                 extra_watches.push((
                                                     col_to_var[ac] as usize,
                                                     XorWatch {
-                                                        mat_id: mat_id as u16,
+                                                        mat_id: w.mat_id,
                                                         row_id: r_idx as u16,
+                                                        col: ac as u32,
                                                     },
                                                 ));
                                             } else {
-                                                r.watch1 = u32::MAX;
+                                                mat.meta[r_idx].watch1 = u32::MAX;
                                             }
                                             check_rows.push(r_idx);
                                         }
                                     }
+                                };
+
+                                for r_idx in 0..row_id {
+                                    let r_off = r_idx * stride;
+                                    update_wide_row(r_idx, &mut before[r_off..r_off + stride]);
+                                }
+                                for off in 0..(n_rows - row_id - 1) {
+                                    let r_idx = row_id + 1 + off;
+                                    let r_off = off * stride;
+                                    update_wide_row(r_idx, &mut after[r_off..r_off + stride]);
                                 }
                             }
                         }
 
-                        for (gv, xw) in extra_watches {
+                        for &(gv, xw) in &extra_watches {
                             if gv == vi {
                                 ws.push(xw);
                             } else {
@@ -882,7 +1148,7 @@ impl Solver {
                             }
                         }
 
-                        for r_idx in check_rows {
+                        for &r_idx in &check_rows {
                             if let Some(cfl) = self.eval_xor_row_unit_or_confl(mat_id, r_idx, None)
                             {
                                 confl = Some(cfl);
@@ -904,6 +1170,8 @@ impl Solver {
         }
         ws.truncate(j);
         self.xor_watches[vi] = ws;
+        self.xor_extra_watches = extra_watches;
+        self.xor_check_rows = check_rows;
         confl
     }
 
@@ -915,20 +1183,29 @@ impl Solver {
         row_id: usize,
         override_target: Option<usize>,
     ) -> Option<Conflict> {
+        if self.xor_sync_cursor < self.trail.len() {
+            self.xor_sync_trail();
+        }
         let (target_var, rhs, par) = {
-            let mat = &self.xor_matrices[mat_id];
-            let row = &mat.rows[row_id];
-            let target_col = override_target.unwrap_or(row.watch0 as usize);
-            let mut par = false;
-            row.for_each_col(|c| {
-                if c != target_col {
-                    let gv = mat.col_to_var[c] as usize;
-                    if self.values[gv << 1] > 0 {
-                        par = !par;
+            let mat = unsafe { self.xor_matrices.get_unchecked(mat_id) };
+            let meta = unsafe { mat.meta.get_unchecked(row_id) };
+            let target_col = override_target.unwrap_or(meta.watch0 as usize);
+            let par = if mat.stride == 0 {
+                let rw = unsafe { *mat.rows_u64.get_unchecked(row_id) } & !(1u64 << target_col);
+                ((rw & mat.true_u64).count_ones() & 1) != 0
+            } else {
+                let mut p = false;
+                mat.for_each_row_col(row_id, |c| {
+                    if c != target_col {
+                        let gv = unsafe { *mat.col_to_var.get_unchecked(c) } as usize;
+                        if unsafe { *self.values.get_unchecked(gv << 1) } > 0 {
+                            p = !p;
+                        }
                     }
-                }
-            });
-            (mat.col_to_var[target_col], row.rhs, par)
+                });
+                p
+            };
+            (mat.col_to_var[target_col], meta.rhs, par)
         };
 
         let needed_true = par ^ rhs;
@@ -943,30 +1220,36 @@ impl Solver {
             self.xor_props += 1;
             self.enqueue(lit, Reason::xor(mat_id as u16, row_id as u16));
             None
+        } else if (cur_val > 0) != needed_true {
+            self.xor_conflicts += 1;
+            Some(Conflict::Xor(mat_id as u16, row_id as u16))
         } else {
-            let is_true = cur_val > 0;
-            if is_true != needed_true {
-                self.xor_conflicts += 1;
-                Some(Conflict::Xor(mat_id as u16, row_id as u16))
-            } else {
-                None
-            }
+            None
         }
     }
 
     /// Evaluate a row where ALL columns are assigned; returns `Some(Conflict::Xor)` on parity mismatch.
     fn eval_xor_row_all_assigned(&mut self, mat_id: usize, row_id: usize) -> Option<Conflict> {
+        if self.xor_sync_cursor < self.trail.len() {
+            self.xor_sync_trail();
+        }
         let (rhs, par) = {
-            let mat = &self.xor_matrices[mat_id];
-            let row = &mat.rows[row_id];
-            let mut par = false;
-            row.for_each_col(|c| {
-                let gv = mat.col_to_var[c] as usize;
-                if self.values[gv << 1] > 0 {
-                    par = !par;
-                }
-            });
-            (row.rhs, par)
+            let mat = unsafe { self.xor_matrices.get_unchecked(mat_id) };
+            let meta = unsafe { mat.meta.get_unchecked(row_id) };
+            let par = if mat.stride == 0 {
+                let rw = unsafe { *mat.rows_u64.get_unchecked(row_id) };
+                ((rw & mat.true_u64).count_ones() & 1) != 0
+            } else {
+                let mut p = false;
+                mat.for_each_row_col(row_id, |c| {
+                    let gv = unsafe { *mat.col_to_var.get_unchecked(c) } as usize;
+                    if unsafe { *self.values.get_unchecked(gv << 1) } > 0 {
+                        p = !p;
+                    }
+                });
+                p
+            };
+            (meta.rhs, par)
         };
         if par != rhs {
             self.xor_conflicts += 1;
@@ -987,8 +1270,7 @@ impl Solver {
     ) {
         out.clear();
         let mat = &self.xor_matrices[mat_id as usize];
-        let row = &mat.rows[row_id as usize];
-        row.for_each_col(|c| {
+        mat.for_each_row_col(row_id as usize, |c| {
             let v = mat.col_to_var[c];
             if skip_var == Some(v) {
                 return;

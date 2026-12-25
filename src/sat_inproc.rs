@@ -935,6 +935,9 @@ impl Solver {
             return;
         }
         let limit = self.trail_lim[target_level as usize];
+        if self.has_xor_matrices && self.xor_sync_cursor > limit {
+            self.xor_unassign_from(limit);
+        }
         let stable = self.stable;
         for &lit in self.trail[limit..].iter().rev() {
             let v = (lit >> 1) as usize;
@@ -990,9 +993,8 @@ impl Solver {
             } else if r.is_xor() {
                 let (m_id, r_id) = r.xor_ids();
                 let mat = &self.xor_matrices[m_id as usize];
-                let row = &mat.rows[r_id as usize];
                 let mut cols = Vec::new();
-                row.for_each_col(|c| cols.push(mat.col_to_var[c] as usize));
+                mat.for_each_row_col(r_id as usize, |c| cols.push(mat.col_to_var[c] as usize));
                 for u in cols {
                     if self.vardata[u].level > 0 && self.seen[u] == 0 {
                         self.seen[u] = 1;
