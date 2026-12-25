@@ -377,6 +377,12 @@ impl Solver {
                 return;
             }
         }
+        if self.inproc_rounds < 6 || (self.inproc_rounds & 3) == 0 {
+            self.run_sweep();
+            if !self.ok {
+                return;
+            }
+        }
 
         self.inproc_subsumption_avx512();
         if !self.ok {

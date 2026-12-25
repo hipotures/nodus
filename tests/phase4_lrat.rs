@@ -778,3 +778,89 @@ fn test_lrat_probe_failed_literals_and_dominator_hbr() {
     ];
     run_case("probe_dominator_hbr", 9, &cl_hbr, true, true);
 }
+
+#[test]
+fn test_lrat_sweep_equiv_and_unit_proofs() {
+    let run_sweep_case = |label: &str, n_vars: usize, clauses: &[Vec<Lit>], expect_equiv: bool| {
+        let buf = SharedBuf::default();
+        let writer = LratWriter::new(Box::new(buf.clone()));
+        let mut s = Solver::new(
+            n_vars,
+            SolverConfig {
+                enable_congruence: false,
+                enable_factor: false,
+                ..Default::default()
+            },
+        );
+        s.attach_lrat(writer);
+        for cl in clauses {
+            s.add_clause(cl);
+        }
+        let st = s.solve(SolveBudget::default());
+        assert_eq!(st, SolveStatus::Unsat, "{label}: expected UNSAT");
+        s.flush_lrat().unwrap();
+        let stats = s.stats();
+        if expect_equiv {
+            assert!(
+                stats.swept_equivs > 0 || stats.swept_units > 0,
+                "{label}: expected swept_equivs > 0 or swept_units > 0, got eq={} u={}",
+                stats.swept_equivs,
+                stats.swept_units
+            );
+        } else {
+            assert!(
+                stats.swept_units > 0 || stats.swept_equivs > 0,
+                "{label}: expected sweep to fire, got eq={} u={}",
+                stats.swept_equivs,
+                stats.swept_units
+            );
+        }
+        let proof_text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        verify_lrat_strict(n_vars, clauses, &proof_text)
+            .unwrap_or_else(|e| panic!("{label}: strict LRAT failed: {e}"));
+        let lrat_check = PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/home/user".into()))
+            .join("bin/lrat-check");
+        if lrat_check.exists() {
+            let tmp_dir = env::temp_dir().join(format!("nodus_lrat_sweep_{label}"));
+            let _ = fs::create_dir_all(&tmp_dir);
+            let cnf_path = tmp_dir.join("case.cnf");
+            let lrat_path = tmp_dir.join("case.lrat");
+            let mut dimacs = format!("p cnf {n_vars} {}\n", clauses.len());
+            for cl in clauses {
+                for &l in cl {
+                    dimacs.push_str(&format!("{} ", l.to_dimacs()));
+                }
+                dimacs.push_str("0\n");
+            }
+            fs::write(&cnf_path, dimacs).unwrap();
+            fs::write(&lrat_path, &proof_text).unwrap();
+            let out = Command::new(&lrat_check)
+                .arg(&cnf_path)
+                .arg(&lrat_path)
+                .output()
+                .expect("failed to execute lrat-check");
+            let _ = fs::remove_dir_all(&tmp_dir);
+            assert!(
+                out.status.success(),
+                "{label}: lrat-check failed: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    };
+
+    // Multi-conflict XOR cancellation miter with ZERO binary clauses (so probing skips it
+    // and Kitten sweeping MUST prove it via multi-step local CDCL + certified LRAT proof!):
+    // x = a ^ b, y = x ^ b  (=> y <=> a), plus (a ^ y) forced true via a ternary-only gadget
+    // using helper `d` so `a != y` has zero binary clauses.
+    let (a, b, x, y, p, q) = (0u32, 1u32, 2u32, 3u32, 4u32, 5u32);
+    let mut cl_xor = Vec::new();
+    push_xor_gate(&mut cl_xor, x, &[a, b]);
+    push_xor_gate(&mut cl_xor, y, &[x, b]);
+    // Encode `y != a` as ternary clauses using helper `p`: forbids y == a for both p=0 and p=1.
+    cl_xor.push(vec![Lit::pos(y), Lit::pos(a), Lit::pos(p)]);
+    cl_xor.push(vec![Lit::neg(y), Lit::neg(a), Lit::pos(p)]);
+    cl_xor.push(vec![Lit::pos(y), Lit::pos(a), Lit::neg(p)]);
+    cl_xor.push(vec![Lit::neg(y), Lit::neg(a), Lit::neg(p)]);
+    let _ = q;
+    run_sweep_case("sweep_xor_cancel_miter", 5, &cl_xor, true);
+}

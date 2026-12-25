@@ -600,3 +600,111 @@ fn fuzz_high_binary_mux_implications_probe_hbr_vs_kissat() {
     }
     assert!(sat_cnt > 0 && unsat_cnt > 0, "sat={sat_cnt}, unsat={unsat_cnt}");
 }
+
+#[test]
+fn fuzz_sweep_miter_and_cyclic_circuits_vs_kissat() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/user".into());
+    let kissat = Path::new(&home).join("bin/kissat");
+
+    let mut state = 0x5EE9_C12C_017E_0002u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    for trial in 0..40usize {
+        // Construct equivalent/miter subcircuits (absorption, XOR cancellation, cyclic binary)
+        // plus random ternary clauses so sweeping fires heavily on both SAT and UNSAT.
+        let n_inputs = 12usize;
+        let mut next_v = n_inputs as u32;
+        let mut clauses: Vec<Vec<Lit>> = Vec::new();
+        for i in 0..6u32 {
+            let a = i % (n_inputs as u32);
+            let b = (i + 3) % (n_inputs as u32);
+            let mid = next_v;
+            let out = next_v + 1;
+            next_v += 2;
+            if (i & 1) == 0 {
+                // mid = a | b, out = a & mid  (=> out <=> a)
+                clauses.push(vec![Lit::neg(mid), Lit::pos(a), Lit::pos(b)]);
+                clauses.push(vec![Lit::pos(mid), Lit::neg(a)]);
+                clauses.push(vec![Lit::pos(mid), Lit::neg(b)]);
+                clauses.push(vec![Lit::neg(out), Lit::pos(a)]);
+                clauses.push(vec![Lit::neg(out), Lit::pos(mid)]);
+                clauses.push(vec![Lit::pos(out), Lit::neg(a), Lit::neg(mid)]);
+            } else {
+                // mid = a ^ b, out = mid ^ b  (=> out <=> a)
+                clauses.push(vec![Lit::pos(mid), Lit::pos(a), Lit::neg(b)]);
+                clauses.push(vec![Lit::pos(mid), Lit::neg(a), Lit::pos(b)]);
+                clauses.push(vec![Lit::neg(mid), Lit::pos(a), Lit::pos(b)]);
+                clauses.push(vec![Lit::neg(mid), Lit::neg(a), Lit::neg(b)]);
+                clauses.push(vec![Lit::pos(out), Lit::pos(mid), Lit::neg(b)]);
+                clauses.push(vec![Lit::pos(out), Lit::neg(mid), Lit::pos(b)]);
+                clauses.push(vec![Lit::neg(out), Lit::pos(mid), Lit::pos(b)]);
+                clauses.push(vec![Lit::neg(out), Lit::neg(mid), Lit::neg(b)]);
+            }
+            if trial % 3 == 0 && i == 0 {
+                // Miter contradiction on odd trials
+                clauses.push(vec![Lit::pos(out), Lit::pos(a)]);
+                clauses.push(vec![Lit::neg(out), Lit::neg(a)]);
+            }
+        }
+        let n_vars = next_v as usize;
+        // Add random ternary clauses over inputs & outputs
+        let n_tri = 25 + (next_u64() as usize) % 25;
+        for _ in 0..n_tri {
+            let mut lits = Vec::with_capacity(3);
+            while lits.len() < 3 {
+                let v = (next_u64() as u32) % (n_vars as u32);
+                if !lits.iter().any(|x: &Lit| x.var_idx() == v as usize) {
+                    lits.push(Lit::from_var(v, (next_u64() & 1) != 0));
+                }
+            }
+            clauses.push(lits);
+        }
+
+        let st_1t = solve_and_verify_1t(
+            n_vars,
+            &clauses,
+            SolverConfig {
+                gear2_conflict_threshold: 0,
+                seed: 9000 + trial as u64,
+                ..Default::default()
+            },
+            5000,
+        );
+        let st_pf = solve_and_verify_pf(n_vars, &clauses, 4, false, 5000);
+        assert_eq!(st_1t, st_pf, "sweep trial {trial}: 1T != 4T portfolio");
+
+        if kissat.exists() {
+            let mut dimacs = format!("p cnf {n_vars} {}\n", clauses.len());
+            for cl in &clauses {
+                for &l in cl {
+                    dimacs.push_str(&format!("{} ", l.to_dimacs()));
+                }
+                dimacs.push_str("0\n");
+            }
+            let mut child = Command::new(&kissat)
+                .arg("-q")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(dimacs.as_bytes()).unwrap();
+            let k_st = match child.wait().unwrap().code() {
+                Some(10) => SolveStatus::Sat,
+                Some(20) => SolveStatus::Unsat,
+                _ => SolveStatus::Interrupted,
+            };
+            if k_st != SolveStatus::Interrupted {
+                assert_eq!(st_1t, k_st, "sweep trial {trial}: nodus != kissat");
+            }
+        }
+    }
+}

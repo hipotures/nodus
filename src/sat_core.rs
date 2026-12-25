@@ -219,6 +219,8 @@ pub struct SolverStats {
     pub bve_eliminated: u64,
     pub factored_vars: u64,
     pub congruent_merged: u64,
+    pub swept_units: u64,
+    pub swept_equivs: u64,
     pub prefork_ms: f64,
     pub xor_extracted_eqs: u64,
     pub xor_components: u64,
@@ -809,6 +811,8 @@ pub struct Solver {
     pub(crate) bve_eliminated: u64,
     pub(crate) factored_vars: u64,
     pub(crate) congruent_merged: u64,
+    pub(crate) swept_units: u64,
+    pub(crate) swept_equivs: u64,
     pub(crate) prefork_ms: f64,
 
     // Phase 3 XOR Gauss-Jordan state & stats
@@ -989,6 +993,8 @@ impl Solver {
             bve_eliminated: 0,
             factored_vars: 0,
             congruent_merged: 0,
+            swept_units: 0,
+            swept_equivs: 0,
             prefork_ms: 0.0,
             explicit_xors: Vec::new(),
             xor_matrices: Vec::new(),
@@ -1076,8 +1082,6 @@ impl Solver {
         self.lrat = Some(writer);
         self.cfg.enable_inproc = false;
         self.cfg.enable_bve = false;
-        self.cfg.enable_factor = true;
-        self.cfg.enable_congruence = true;
         self.cfg.enable_xor = false;
         self.unit_id.resize(self.n_vars, 0);
         self.bin_ids.resize_with(2 * self.n_vars, Vec::new);
@@ -1787,6 +1791,10 @@ impl Solver {
             if !self.ok {
                 return SolveStatus::Unsat;
             }
+            self.run_sweep_impl::<true>();
+            if !self.ok {
+                return SolveStatus::Unsat;
+            }
         }
         // If explicit `add_xor` constraints were supplied, initialize AVX-512 Gauss-Jordan
         // immediately before search (zero overhead for pure DIMACS Gear-1 CNFs).
@@ -2460,6 +2468,8 @@ impl Solver {
             bve_eliminated: self.bve_eliminated,
             factored_vars: self.factored_vars,
             congruent_merged: self.congruent_merged,
+            swept_units: self.swept_units,
+            swept_equivs: self.swept_equivs,
             prefork_ms: self.prefork_ms,
             xor_extracted_eqs: self.xor_extracted_eqs,
             xor_components: self.xor_components,
@@ -3728,8 +3738,8 @@ impl Solver {
             self.lrat_del_ids.clear();
         }
         const CORE_BUDGET: usize = 6000;
-        // Tier-2 glue bound: 12 in Stable mode, 8 in Focused mode to retain mid-LBD clauses on deep proofs.
-        let tier2_lbd: u16 = if self.stable { 12 } else { 8 };
+        // Align Tier-2 glue bound with Kissat 4.x: 10 in Stable mode, 6 in Focused mode.
+        let tier2_lbd: u16 = if self.stable { 10 } else { 6 };
         let mut core_cands: Vec<(u8, u32, usize)> = Vec::new();
         let mut cands: Vec<(u16, u32, usize)> = Vec::new();
         for &cref in &self.clause_refs {
