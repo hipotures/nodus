@@ -721,14 +721,22 @@ impl Solver {
             for i in 0..deg {
                 let v = self.bin_watches[ui][i];
                 let vi = v as usize;
-                if self.eliminated[vi >> 1] || self.values[vi] != 0 {
+                if v == u
+                    || v == (u ^ 1)
+                    || self.eliminated[vi >> 1]
+                    || self.values[vi] != 0
+                    || mark[vi] != stamp
+                {
                     continue;
                 }
                 let bw_v = &self.bin_watches[vi];
                 work += bw_v.len() + 1;
                 for &w in bw_v {
-                    if w != v && mark[w as usize] == stamp {
-                        // Mark `w` as transitively implied; clear mark so we don't duplicate.
+                    if w != v && w != u && w != (u ^ 1) && mark[w as usize] == stamp {
+                        // Mark `w` as transitively implied; clear mark so `w` is neither
+                        // duplicated nor subsequently used as a witness to remove `v`.
+                        // Excluding `u`/`u^1` from both `v` and `w` guarantees no removed edge
+                        // `(u, w)` or contrapositive `(w^1, u^1)` can equal a witness edge.
                         mark[w as usize] = 0;
                         to_remove.push(w);
                     }
