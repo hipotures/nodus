@@ -259,15 +259,19 @@ impl Solver {
     /// Removes all `FLAG_DELETED` clauses and strengthens against level-0 units.
     pub(crate) fn compact_clauses_level0(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
+        let pre_trail_len = self.trail.len();
         for &lit in &self.trail {
             self.vardata[(lit >> 1) as usize].reason = Reason::DECISION;
         }
-        let mut new_arena = Vec::with_capacity(self.arena.len());
-        let mut new_refs = Vec::with_capacity(self.clause_refs.len());
+        let mut new_arena = std::mem::take(&mut self.compact_arena_scratch);
+        new_arena.clear();
+        let mut new_refs = std::mem::take(&mut self.compact_refs_scratch);
+        new_refs.clear();
+        let mut tmp = std::mem::take(&mut self.compact_tmp_scratch);
+        tmp.clear();
         for ws in &mut self.watches {
             ws.clear();
         }
-        let mut tmp = Vec::with_capacity(64);
         let mut live_learnt = 0usize;
 
         for idx in 0..self.clause_refs.len() {
@@ -321,8 +325,7 @@ impl Solver {
             }
         }
 
-        self.arena = new_arena;
-        self.clause_refs = new_refs;
+        self.swap_compacted_arena(new_arena, new_refs, tmp, pre_trail_len);
         self.learnt_live = live_learnt;
     }
 
@@ -377,7 +380,18 @@ impl Solver {
             self.compute_formula_profile();
         }
 
-        let tr = self.inproc_transitive_reduction();
+        let mut tr = 0usize;
+        if self.inproc_rounds < 4 || self.inproc_rounds >= self.tr_next_round {
+            tr = self.inproc_transitive_reduction();
+            if self.inproc_rounds >= 4 {
+                if tr > 0 {
+                    self.tr_backoff = 1;
+                } else {
+                    self.tr_backoff = (self.tr_backoff * 2).min(8);
+                }
+                self.tr_next_round = self.inproc_rounds + self.tr_backoff;
+            }
+        }
         let t2 = std::time::Instant::now();
 
         let hbr_before = self.probe_hbr;
@@ -389,6 +403,7 @@ impl Solver {
             self.ok = false;
             return;
         }
+        let mut need_compact = merged > 0;
         // If the most recent probing round derived level-0 units AND added binary edges
         // early in search, run a fast follow-up SCC pass. Skip on unproductive rounds.
         if self.last_probe_units > 0 && self.probe_hbr > hbr_before && self.inproc_rounds < 8 {
@@ -396,17 +411,23 @@ impl Solver {
             if !self.ok {
                 return;
             }
-            if m2 > 0 && self.propagate().is_some() {
-                self.ok = false;
-                return;
+            if m2 > 0 {
+                need_compact = true;
+                if self.propagate().is_some() {
+                    self.ok = false;
+                    return;
+                }
             }
         }
         let t3 = std::time::Instant::now();
 
         if self.cfg.enable_congruence && self.inproc_rounds == 0 {
-            self.run_congruence();
+            let cg = self.run_congruence();
             if !self.ok {
                 return;
+            }
+            if cg > 0 {
+                need_compact = true;
             }
         }
         // Auto-probe a single bounded sweep round on high-binary CNFs during search (`!PROOF`),
@@ -422,6 +443,7 @@ impl Solver {
                 return;
             }
             if found > 0 {
+                need_compact = true;
                 self.auto_sweep_active = true;
                 self.sweep_backoff = 1;
                 self.sweep_next_round = self.inproc_rounds + 1;
@@ -434,6 +456,7 @@ impl Solver {
                 return;
             }
             if found > 0 {
+                need_compact = true;
                 self.sweep_backoff = 1;
             } else {
                 self.sweep_backoff = (self.sweep_backoff * 2).min(16);
@@ -441,16 +464,29 @@ impl Solver {
             self.sweep_next_round = self.inproc_rounds + self.sweep_backoff;
         }
 
-        self.inproc_subsumption_avx512();
-        if !self.ok {
-            return;
+        if self.inproc_rounds < 4 || self.inproc_rounds >= self.sub_next_round {
+            let sub_before = self.subsumed + self.ssr_strengthened;
+            self.inproc_subsumption_avx512();
+            if !self.ok {
+                return;
+            }
+            if self.inproc_rounds >= 4 {
+                if self.subsumed + self.ssr_strengthened > sub_before {
+                    self.sub_backoff = 1;
+                } else {
+                    self.sub_backoff = (self.sub_backoff * 2).min(8);
+                }
+                self.sub_next_round = self.inproc_rounds + self.sub_backoff;
+            }
         }
         let t4 = std::time::Instant::now();
 
-        self.compact_clauses_level0();
-        if !self.ok || self.propagate().is_some() {
-            self.ok = false;
-            return;
+        if need_compact || self.dirty_deleted_words > 0 || self.trail.len() != self.dirty_lvl0_trail {
+            self.compact_clauses_level0();
+            if !self.ok || self.propagate().is_some() {
+                self.ok = false;
+                return;
+            }
         }
         let t5 = std::time::Instant::now();
 
@@ -1666,9 +1702,16 @@ impl Solver {
     // 4. Tiered Vivification (Learnt @ >= 2000, Irredundant @ >= 8000)
     // -------------------------------------------------------------------------
 
-    fn trace_decisions(&mut self, seeds: &[u32], extra_lit: Option<u32>) -> Vec<u32> {
+    fn trace_decisions(
+        &mut self,
+        seeds: &[u32],
+        extra_lit: Option<u32>,
+        stack: &mut Vec<usize>,
+        cols: &mut Vec<usize>,
+        out: &mut Vec<u32>,
+    ) {
         self.seen_list.clear();
-        let mut stack: Vec<usize> = Vec::with_capacity(32);
+        stack.clear();
         for &lit in seeds {
             let v = (lit >> 1) as usize;
             if self.vardata[v].level > 0 && self.seen[v] == 0 {
@@ -1677,7 +1720,7 @@ impl Solver {
                 stack.push(v);
             }
         }
-        let mut out = Vec::with_capacity(16);
+        out.clear();
         if let Some(l) = extra_lit {
             out.push(l);
         }
@@ -1700,9 +1743,9 @@ impl Solver {
             } else if r.is_xor() {
                 let (m_id, r_id) = r.xor_ids();
                 let mat = &self.xor_matrices[m_id as usize];
-                let mut cols = Vec::new();
+                cols.clear();
                 mat.for_each_row_col(r_id as usize, |c| cols.push(mat.col_to_var[c] as usize));
-                for u in cols {
+                for &u in cols.iter() {
                     if self.vardata[u].level > 0 && self.seen[u] == 0 {
                         self.seen[u] = 1;
                         self.seen_list.push(u);
@@ -1727,7 +1770,6 @@ impl Solver {
             self.seen[v] = 0;
         }
         self.seen_list.clear();
-        out
     }
 
     /// Run tiered vivification:
@@ -1796,6 +1838,10 @@ impl Solver {
         let start_props = self.propagations;
         let mut lits = Vec::with_capacity(64);
         let mut kept = Vec::with_capacity(64);
+        let mut implied_buf = Vec::with_capacity(64);
+        let mut seeds_buf = Vec::with_capacity(64);
+        let mut trace_stack = Vec::with_capacity(32);
+        let mut trace_cols = Vec::with_capacity(32);
         let mut any_deleted = false;
 
         for &(_, _, _, cref) in &cands {
@@ -1828,6 +1874,7 @@ impl Solver {
             }
             if sat0 {
                 self.arena[base + 1] |= FLAG_DELETED;
+                self.dirty_deleted_words += CLAUSE_HDR_WORDS + len;
                 if is_learnt {
                     self.learnt_live -= 1;
                 }
@@ -1842,7 +1889,7 @@ impl Solver {
             });
 
             kept.clear();
-            let mut implied_clause: Option<Vec<u32>> = None;
+            let mut has_implied = false;
             let mut dropped_any = lits.len() < len;
 
             for &lit in &lits {
@@ -1852,12 +1899,19 @@ impl Solver {
                         continue;
                     }
                     1 => {
-                        let res = if self.vardata[(lit >> 1) as usize].level == 0 {
-                            vec![lit]
+                        if self.vardata[(lit >> 1) as usize].level == 0 {
+                            implied_buf.clear();
+                            implied_buf.push(lit);
                         } else {
-                            self.trace_decisions(&[lit], Some(lit))
-                        };
-                        implied_clause = Some(res);
+                            self.trace_decisions(
+                                &[lit],
+                                Some(lit),
+                                &mut trace_stack,
+                                &mut trace_cols,
+                                &mut implied_buf,
+                            );
+                        }
+                        has_implied = true;
                         break;
                     }
                     _ => {
@@ -1865,22 +1919,43 @@ impl Solver {
                         self.trail_lim.push(self.trail.len());
                         self.enqueue(lit ^ 1, Reason::DECISION);
                         if let Some(confl) = self.propagate_inner::<true, false>(cref) {
-                            let res = match confl {
-                                Conflict::Binary(a, b) => self.trace_decisions(&[a, b], None),
+                            match confl {
+                                Conflict::Binary(a, b) => {
+                                    self.trace_decisions(
+                                        &[a, b],
+                                        None,
+                                        &mut trace_stack,
+                                        &mut trace_cols,
+                                        &mut implied_buf,
+                                    );
+                                }
                                 Conflict::Clause(cc) => {
                                     let cb = cc as usize;
                                     let cl = self.arena[cb] as usize;
                                     let cs = cb + CLAUSE_HDR_WORDS;
-                                    let seeds: Vec<u32> = self.arena[cs..cs + cl].to_vec();
-                                    self.trace_decisions(&seeds, None)
+                                    seeds_buf.clear();
+                                    seeds_buf.extend_from_slice(&self.arena[cs..cs + cl]);
+                                    self.trace_decisions(
+                                        &seeds_buf,
+                                        None,
+                                        &mut trace_stack,
+                                        &mut trace_cols,
+                                        &mut implied_buf,
+                                    );
                                 }
                                 Conflict::Xor(m_id, r_id) => {
-                                    let mut seeds = Vec::new();
-                                    self.materialize_xor_reason(m_id, r_id, None, &mut seeds);
-                                    self.trace_decisions(&seeds, None)
+                                    seeds_buf.clear();
+                                    self.materialize_xor_reason(m_id, r_id, None, &mut seeds_buf);
+                                    self.trace_decisions(
+                                        &seeds_buf,
+                                        None,
+                                        &mut trace_stack,
+                                        &mut trace_cols,
+                                        &mut implied_buf,
+                                    );
                                 }
-                            };
-                            implied_clause = Some(res);
+                            }
+                            has_implied = true;
                             break;
                         }
                     }
@@ -1889,26 +1964,28 @@ impl Solver {
 
             self.backtrack_no_phase(0);
 
-            let new_lits = if let Some(imp) = implied_clause {
-                if imp.len() >= len {
+            let new_lits: &[u32] = if has_implied {
+                if implied_buf.len() >= len {
                     // Clause is redundant w.r.t. F \ {C}: delete ONLY if learnt.
                     if is_learnt {
                         self.arena[base + 1] |= FLAG_DELETED;
+                        self.dirty_deleted_words += CLAUSE_HDR_WORDS + len;
                         self.learnt_live -= 1;
                         self.viv_deleted += 1;
                         any_deleted = true;
                     }
                     continue;
                 }
-                imp
+                &implied_buf
             } else if dropped_any {
-                kept.clone()
+                &kept
             } else {
                 continue;
             };
 
             // Strictly shorter clause: safely replace C.
             self.arena[base + 1] |= FLAG_DELETED;
+            self.dirty_deleted_words += CLAUSE_HDR_WORDS + len;
             if is_learnt {
                 self.learnt_live -= 1;
             }
@@ -2241,6 +2318,7 @@ impl Solver {
         if flip_cnt == 0 {
             // Exact subsumption: A ⊆ B -> delete B.
             self.arena[b_base + 1] |= FLAG_DELETED;
+            self.dirty_deleted_words += CLAUSE_HDR_WORDS + b_len;
             if meta_is_learnt(b_meta) {
                 self.learnt_live = self.learnt_live.saturating_sub(1);
             }
@@ -2259,12 +2337,15 @@ impl Solver {
             let l0 = self.arena[b_start];
             let l1 = self.arena[b_start + 1];
             self.arena[b_base + 1] |= FLAG_DELETED;
+            self.dirty_deleted_words += CLAUSE_HDR_WORDS + b_len;
             if meta_is_learnt(b_meta) {
                 self.learnt_live = self.learnt_live.saturating_sub(1);
             }
             *b_sig_slot = 0;
             self.attach_binary_dedup(l0, l1);
         } else {
+            // Force compaction so watches stay consistent if `flip_pos` was 0 or 1.
+            self.dirty_deleted_words += 1;
             if meta_is_learnt(b_meta) && meta_lbd(b_meta) > new_len as u16 {
                 self.arena[b_base + 1] = meta_set_lbd(b_meta, new_len as u16);
             }
@@ -2791,6 +2872,7 @@ impl Solver {
             let touches = (0..len).any(|k| elim_set[(self.arena[start + k] >> 1) as usize]);
             if touches {
                 self.arena[base + 1] |= FLAG_DELETED;
+                self.dirty_deleted_words += CLAUSE_HDR_WORDS + len;
                 if meta_is_learnt(meta) {
                     self.learnt_live = self.learnt_live.saturating_sub(1);
                 }
@@ -3358,7 +3440,9 @@ impl Solver {
                 debug_assert_eq!(fc.lits.len(), 2);
                 del_bins.insert((fc.lits[0], fc.lits[1]));
             } else if fc.orig_cref < u32::MAX - 1 {
-                self.arena[fc.orig_cref as usize + 1] |= FLAG_DELETED;
+                let cbase = fc.orig_cref as usize;
+                self.arena[cbase + 1] |= FLAG_DELETED;
+                self.dirty_deleted_words += CLAUSE_HDR_WORDS + self.arena[cbase] as usize;
             }
         }
         if !del_bins.is_empty() {

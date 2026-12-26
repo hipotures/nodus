@@ -816,6 +816,18 @@ pub struct Solver {
     pub(crate) auto_sweep_probed: bool,
     pub(crate) auto_sweep_active: bool,
 
+    // Arena compaction & inprocessing backoff economics
+    pub(crate) dirty_deleted_words: usize,
+    pub(crate) dirty_lvl0_trail: usize,
+    pub(crate) sub_backoff: u64,
+    pub(crate) sub_next_round: u64,
+    pub(crate) tr_backoff: u64,
+    pub(crate) tr_next_round: u64,
+    pub(crate) compact_arena_scratch: Vec<u32>,
+    pub(crate) compact_refs_scratch: Vec<u32>,
+    pub(crate) compact_tmp_scratch: Vec<u32>,
+    xor_cols_scratch: Vec<usize>,
+
     // Phase 2 inprocessing schedules & stats
     pub(crate) inproc_limit: u64,
     pub(crate) inproc_rounds: u64,
@@ -1013,6 +1025,16 @@ impl Solver {
             zero_probe_rounds: 0,
             auto_sweep_probed: false,
             auto_sweep_active: false,
+            dirty_deleted_words: 0,
+            dirty_lvl0_trail: 0,
+            sub_backoff: 1,
+            sub_next_round: 0,
+            tr_backoff: 1,
+            tr_next_round: 0,
+            compact_arena_scratch: Vec::new(),
+            compact_refs_scratch: Vec::new(),
+            compact_tmp_scratch: Vec::with_capacity(64),
+            xor_cols_scratch: Vec::with_capacity(64),
             inproc_limit: g2,
             inproc_rounds: 0,
             sweep_next_round: 4,
@@ -3132,6 +3154,7 @@ impl Solver {
             let a = self.arena[start + 1];
             let b = self.arena[start + 2];
             self.arena[base + 1] = meta | FLAG_DELETED;
+            self.dirty_deleted_words += CLAUSE_HDR_WORDS + len;
             if meta_is_learnt(meta) {
                 self.learnt_live -= 1;
             }
@@ -3202,9 +3225,10 @@ impl Solver {
             self.is_redundant_var((r.payload() >> 1) as usize, abs_levels)
         } else if r.is_xor() {
             let (m_id, r_id) = r.xor_ids();
-            let mut cols = Vec::new();
+            let base_len = self.xor_cols_scratch.len();
             {
                 let mat = &self.xor_matrices[m_id as usize];
+                let cols = &mut self.xor_cols_scratch;
                 mat.for_each_row_col(r_id as usize, |c| {
                     let u = mat.col_to_var[c] as usize;
                     if u != v {
@@ -3212,13 +3236,16 @@ impl Solver {
                     }
                 });
             }
+            let end_len = self.xor_cols_scratch.len();
             let mut all_ok = true;
-            for u in cols {
+            for idx in base_len..end_len {
+                let u = self.xor_cols_scratch[idx];
                 if !self.is_redundant_var(u, abs_levels) {
                     all_ok = false;
                     break;
                 }
             }
+            self.xor_cols_scratch.truncate(base_len);
             all_ok
         } else {
             let base = r.payload() as usize;
@@ -3248,9 +3275,10 @@ impl Solver {
             self.is_redundant_var((r.payload() >> 1) as usize, abs_levels)
         } else if r.is_xor() {
             let (m_id, r_id) = r.xor_ids();
-            let mut cols = Vec::new();
+            let base_len = self.xor_cols_scratch.len();
             {
                 let mat = &self.xor_matrices[m_id as usize];
+                let cols = &mut self.xor_cols_scratch;
                 mat.for_each_row_col(r_id as usize, |c| {
                     let u = mat.col_to_var[c] as usize;
                     if u != v {
@@ -3258,12 +3286,17 @@ impl Solver {
                     }
                 });
             }
-            for u in cols {
+            let end_len = self.xor_cols_scratch.len();
+            let mut all_ok = true;
+            for idx in base_len..end_len {
+                let u = self.xor_cols_scratch[idx];
                 if !self.is_redundant_var(u, abs_levels) {
-                    return false;
+                    all_ok = false;
+                    break;
                 }
             }
-            true
+            self.xor_cols_scratch.truncate(base_len);
+            all_ok
         } else {
             let base = r.payload() as usize;
             let len = self.arena[base] as usize;
@@ -3843,20 +3876,26 @@ impl Solver {
                 }
             } else if r.is_xor() {
                 let (m_id, r_id) = r.xor_ids();
-                let mat = &self.xor_matrices[m_id as usize];
-                let mut cols = Vec::new();
-                mat.for_each_row_col(r_id as usize, |c| {
-                    let u = mat.col_to_var[c] as usize;
-                    if u != v {
-                        cols.push(u);
-                    }
-                });
-                for u in cols {
+                let base_len = self.xor_cols_scratch.len();
+                {
+                    let mat = &self.xor_matrices[m_id as usize];
+                    let cols = &mut self.xor_cols_scratch;
+                    mat.for_each_row_col(r_id as usize, |c| {
+                        let u = mat.col_to_var[c] as usize;
+                        if u != v {
+                            cols.push(u);
+                        }
+                    });
+                }
+                let end_len = self.xor_cols_scratch.len();
+                for idx in base_len..end_len {
+                    let u = self.xor_cols_scratch[idx];
                     if self.vardata[u].level > 0 && self.seen[u] == 0 {
                         self.seen[u] = 1;
                         self.seen_list.push(u);
                     }
                 }
+                self.xor_cols_scratch.truncate(base_len);
             } else {
                 let base = r.payload() as usize;
                 let len = self.arena[base] as usize;
@@ -3877,22 +3916,51 @@ impl Solver {
         self.seen_list.clear();
     }
 
+    /// Finalize an arena compaction pass, reusing scratch allocations and shrinking only
+    /// when peak dead capacity exceeds 2x the live footprint above 256K words.
+    pub(crate) fn swap_compacted_arena(
+        &mut self,
+        mut new_arena: Vec<u32>,
+        mut new_refs: Vec<u32>,
+        tmp: Vec<u32>,
+        pre_trail_len: usize,
+    ) {
+        std::mem::swap(&mut self.arena, &mut new_arena);
+        std::mem::swap(&mut self.clause_refs, &mut new_refs);
+        let live_words = self.arena.len();
+        if self.arena.capacity() > live_words.saturating_mul(2) && self.arena.capacity() > 262_144 {
+            self.arena.shrink_to(live_words + live_words / 4);
+        }
+        if new_arena.capacity() > live_words.saturating_mul(2) && new_arena.capacity() > 262_144 {
+            new_arena = Vec::with_capacity(live_words + live_words / 4);
+        }
+        self.compact_arena_scratch = new_arena;
+        self.compact_refs_scratch = new_refs;
+        self.compact_tmp_scratch = tmp;
+        self.dirty_deleted_words = 0;
+        self.dirty_lvl0_trail = pre_trail_len;
+    }
+
     pub(crate) fn reduce_db_and_compact<const PROOF: bool>(&mut self) {
         // Must only be called at decision level 0.
         if PROOF {
             self.lrat_del_ids.clear();
         }
-        const CORE_BUDGET: usize = 6000;
         self.update_tier_limits();
         let mode = self.stable as usize;
         let tier1_lbd: u16 = self.tier1[mode];
         let tier2_lbd: u16 = self.tier2[mode];
+        let mut irred_long = 0usize;
         let mut core_cands: Vec<(u8, u32, usize)> = Vec::new();
         let mut cands: Vec<(u16, u32, usize)> = Vec::new();
         for &cref in &self.clause_refs {
             let base = cref as usize;
             let meta = self.arena[base + 1];
-            if !meta_is_learnt(meta) || meta_is_deleted(meta) {
+            if meta_is_deleted(meta) {
+                continue;
+            }
+            if !meta_is_learnt(meta) {
+                irred_long += 1;
                 continue;
             }
             let lbd = meta_lbd(meta);
@@ -3903,7 +3971,7 @@ impl Solver {
                     continue; // Truly short core ternary clauses remain permanent
                 }
                 // Decay Core usage counter so stale core clauses are demoted first once
-                // Core exceeds CORE_BUDGET (preserving zero regression on short runs).
+                // Core exceeds `core_budget` (preserving zero regression on short runs).
                 self.arena[base + 1] = meta_set_used(meta, used.saturating_sub(1));
                 core_cands.push((used, len, base));
                 continue;
@@ -3914,11 +3982,12 @@ impl Solver {
             }
             cands.push((lbd, len, base));
         }
+        let core_budget = (irred_long / 4).clamp(4000, 12_000);
         // Bound Core tier size (Kissat/CaDiCaL-style): demote oldest/longest Core clauses
-        // beyond CORE_BUDGET to Tier-2 with one grace cycle before eviction.
-        if core_cands.len() > CORE_BUDGET {
+        // beyond `core_budget` to Tier-2 with one grace cycle before eviction.
+        if core_cands.len() > core_budget {
             core_cands.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-            let excess = core_cands.len() - CORE_BUDGET;
+            let excess = core_cands.len() - core_budget;
             let demote_lbd = (tier1_lbd + 1).min(tier2_lbd);
             for &(_, _, base) in &core_cands[..excess] {
                 let meta = self.arena[base + 1];
@@ -3929,19 +3998,24 @@ impl Solver {
         let drop_cnt = (cands.len() * 2) / 3;
         for &(_, _, base) in &cands[..drop_cnt] {
             self.arena[base + 1] |= FLAG_DELETED;
+            self.dirty_deleted_words += CLAUSE_HDR_WORDS + self.arena[base] as usize;
         }
 
         // Clear level-0 reasons so arena compaction can never leave dangling crefs.
+        let pre_trail_len = self.trail.len();
         for &lit in &self.trail {
             self.vardata[(lit >> 1) as usize].reason = Reason::DECISION;
         }
 
-        let mut new_arena = Vec::with_capacity(self.arena.len());
-        let mut new_refs = Vec::with_capacity(self.clause_refs.len());
+        let mut new_arena = std::mem::take(&mut self.compact_arena_scratch);
+        new_arena.clear();
+        let mut new_refs = std::mem::take(&mut self.compact_refs_scratch);
+        new_refs.clear();
+        let mut tmp = std::mem::take(&mut self.compact_tmp_scratch);
+        tmp.clear();
         for ws in &mut self.watches {
             ws.clear();
         }
-        let mut tmp = Vec::with_capacity(64);
         let mut live_learnt = 0usize;
 
         for idx in 0..self.clause_refs.len() {
@@ -4055,11 +4129,12 @@ impl Solver {
             self.lrat_del_ids.clear();
         }
 
-        self.arena = new_arena;
-        self.clause_refs = new_refs;
+        self.swap_compacted_arena(new_arena, new_refs, tmp, pre_trail_len);
         self.learnt_live = live_learnt;
         self.reduce_count += 1;
-        self.reduce_limit = self.conflicts + (900 + 200 * self.reduce_count).min(4000);
+        let base_int = 900 + 200 * self.reduce_count;
+        let deep_cap = ((self.conflicts as f64).sqrt() as u64 * 10).clamp(4000, 8000);
+        self.reduce_limit = self.conflicts + base_int.min(deep_cap);
     }
 
     fn rephase(&mut self) {
@@ -4097,20 +4172,16 @@ impl Solver {
         let tlen = self.trail.len();
         if tlen > self.target_trail_len {
             self.target_trail_len = tlen;
-            for v in 0..self.n_vars {
-                let a = self.values[v << 1];
-                if a != 0 {
-                    self.target_phase[v] = a;
-                }
+            for &lit in &self.trail {
+                let v = (lit >> 1) as usize;
+                self.target_phase[v] = if (lit & 1) == 0 { 1 } else { -1 };
             }
         }
         if tlen > self.best_trail_len {
             self.best_trail_len = tlen;
-            for v in 0..self.n_vars {
-                let a = self.values[v << 1];
-                if a != 0 {
-                    self.best_phase[v] = a;
-                }
+            for &lit in &self.trail {
+                let v = (lit >> 1) as usize;
+                self.best_phase[v] = if (lit & 1) == 0 { 1 } else { -1 };
             }
         }
     }
