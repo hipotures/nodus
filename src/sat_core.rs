@@ -2239,13 +2239,15 @@ impl Solver {
                     && !self.xor_initialized
                     && self.conflicts >= self.cfg.gear2_conflict_threshold;
                 let inproc_due = xor_due
-                    || (!PROOF
-                        && self.cfg.enable_inproc
+                    || (self.cfg.enable_inproc
                         && self.conflicts >= self.cfg.gear2_conflict_threshold
-                        && (self.conflicts >= self.inproc_limit
-                            || self.conflicts >= self.vivify_limit
-                            || (self.cfg.enable_factor && self.conflicts >= self.factor_limit)
-                            || (self.cfg.enable_bve && self.conflicts >= self.bve_limit)));
+                        && (self.conflicts >= self.vivify_limit
+                            || (!PROOF
+                                && (self.conflicts >= self.inproc_limit
+                                    || (self.cfg.enable_factor
+                                        && self.conflicts >= self.factor_limit)
+                                    || (self.cfg.enable_bve
+                                        && self.conflicts >= self.bve_limit)))));
 
                 let should_restart = if self.conflicts >= self.reduce_limit || inproc_due {
                     true
@@ -2406,23 +2408,25 @@ impl Solver {
                         if !PROOF && self.has_xor_matrices {
                             self.maybe_retire_unproductive_xors();
                         }
-                        if !PROOF
-                            && self.cfg.enable_inproc
+                        if self.cfg.enable_inproc
                             && self.conflicts >= self.cfg.gear2_conflict_threshold
                         {
-                            if self.conflicts >= self.inproc_limit {
+                            if !PROOF && self.conflicts >= self.inproc_limit {
                                 self.run_big_and_subsumption();
                                 if !self.ok {
                                     return SolveStatus::Unsat;
                                 }
                             }
                             if self.conflicts >= self.vivify_limit {
-                                self.run_vivify();
+                                self.run_vivify_impl::<PROOF>();
                                 if !self.ok {
                                     return SolveStatus::Unsat;
                                 }
                             }
-                            if self.cfg.enable_factor && self.conflicts >= self.factor_limit {
+                            if !PROOF
+                                && self.cfg.enable_factor
+                                && self.conflicts >= self.factor_limit
+                            {
                                 if self.cfg.enable_congruence {
                                     self.run_congruence();
                                     if !self.ok {
@@ -2441,7 +2445,7 @@ impl Solver {
                                     }
                                 }
                             }
-                            if self.cfg.enable_bve && self.conflicts >= self.bve_limit {
+                            if !PROOF && self.cfg.enable_bve && self.conflicts >= self.bve_limit {
                                 self.run_bve();
                                 if !self.ok {
                                     return SolveStatus::Unsat;

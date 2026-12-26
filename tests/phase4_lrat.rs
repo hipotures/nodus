@@ -1127,3 +1127,60 @@ fn test_lrat_probe_re_cfl_failed_literal() {
         let _ = fs::remove_file(&tmp_cnf);
     }
 }
+
+#[test]
+fn test_lrat_vivify_php76_during_search() {
+    // Pigeonhole PHP(7,6): 7 pigeons into 6 holes (42 vars, 133 clauses).
+    // With congruence/factor/sweep disabled, CDCL exceeds the Gear-2 vivification threshold
+    // (>= 2000 conflicts) and exercises `run_vivify_impl::<true>()` end-to-end.
+    let pigeons = 7usize;
+    let holes = 6usize;
+    let n_vars = pigeons * holes;
+    let v = |p: usize, h: usize| -> u32 { (p * holes + h) as u32 };
+    let mut cl: Vec<Vec<Lit>> = Vec::new();
+    for p in 0..pigeons {
+        cl.push((0..holes).map(|h| Lit::pos(v(p, h))).collect());
+    }
+    for h in 0..holes {
+        for p1 in 0..pigeons {
+            for p2 in (p1 + 1)..pigeons {
+                cl.push(vec![Lit::neg(v(p1, h)), Lit::neg(v(p2, h))]);
+            }
+        }
+    }
+
+    let buf = SharedBuf::default();
+    let mut s = Solver::new(
+        n_vars,
+        SolverConfig {
+            enable_inproc: true,
+            enable_congruence: false,
+            enable_factor: false,
+            enable_sweep: false,
+            ..Default::default()
+        },
+    );
+    s.attach_lrat(LratWriter::new(Box::new(buf.clone())));
+    for c in &cl {
+        s.add_clause(c);
+    }
+    assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
+    s.flush_lrat().unwrap();
+
+    let proof_text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    verify_lrat_strict(n_vars, &cl, &proof_text)
+        .unwrap_or_else(|e| panic!("strict LRAT failed on vivify PHP(7,6) test: {e}"));
+    if let Some(ref bin) = lrat_check_bin() {
+        let tmp_cnf = env::temp_dir().join(format!("nodus_vivify_php76_{}.cnf", std::process::id()));
+        let mut dimacs = format!("p cnf {n_vars} {}\n", cl.len());
+        for c in &cl {
+            for &l in c {
+                dimacs.push_str(&format!("{} ", l.to_dimacs()));
+            }
+            dimacs.push_str("0\n");
+        }
+        fs::write(&tmp_cnf, dimacs).unwrap();
+        run_external_lrat_check(bin, &tmp_cnf, &proof_text, "vivify_php76");
+        let _ = fs::remove_file(&tmp_cnf);
+    }
+}

@@ -1877,14 +1877,145 @@ impl Solver {
         self.seen_list.clear();
     }
 
+    /// Read and zero the 2-word LRAT clause ID suffix of a clause marked `FLAG_DELETED`
+    /// so subsequent `reduce_db_and_compact::<true>` passes never emit duplicate deletions.
+    #[inline]
+    fn take_clause_id_for_delete(&mut self, base: usize, len: usize) -> u64 {
+        let pos = base + CLAUSE_HDR_WORDS + len;
+        let id = (self.arena[pos] as u64) | ((self.arena[pos + 1] as u64) << 32);
+        self.arena[pos] = 0;
+        self.arena[pos + 1] = 0;
+        id
+    }
+
+    /// Build a strictly ordered LRAT RUP hint chain across all active vivification decision
+    /// levels `1..=cur_lvl`.
+    ///
+    /// Every decision variable has `reason.is_decision()` and its negation is already present
+    /// in the derived clause, so expanding only non-decision propagated literals yields a
+    /// self-contained chain ending at `final_cid`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_vivify_rup_chain(
+        &self,
+        seed_false_lits: &[u32],
+        final_cid: u64,
+        trail_pos: &[usize],
+        cone_mark: &mut [u32],
+        cone_stamp: &mut u32,
+        lvl0_ids: &mut Vec<u64>,
+        cone_pos: &mut Vec<usize>,
+        out_hints: &mut Vec<u64>,
+    ) {
+        *cone_stamp = cone_stamp.wrapping_add(1);
+        if *cone_stamp == 0 {
+            cone_mark.fill(0);
+            *cone_stamp = 1;
+        }
+        let st = *cone_stamp;
+        lvl0_ids.clear();
+        cone_pos.clear();
+        out_hints.clear();
+
+        for &fl in seed_false_lits {
+            let fv = (fl >> 1) as usize;
+            let lv = self.vardata[fv].level;
+            if lv == 0 {
+                let uid = self.unit_id[fv];
+                if uid != 0 && !lvl0_ids.contains(&uid) {
+                    lvl0_ids.push(uid);
+                }
+            } else if !self.vardata[fv].reason.is_decision() && cone_mark[fv] != st {
+                cone_mark[fv] = st;
+                cone_pos.push(trail_pos[fv]);
+            }
+        }
+
+        let mut qi = 0usize;
+        while qi < cone_pos.len() {
+            let pos = cone_pos[qi];
+            qi += 1;
+            let lit = self.trail[pos];
+            let v = (lit >> 1) as usize;
+            let r = self.vardata[v].reason;
+            if r.is_binary() {
+                let other = r.payload();
+                let ov = (other >> 1) as usize;
+                if self.vardata[ov].level == 0 {
+                    let uid = self.unit_id[ov];
+                    if uid != 0 && !lvl0_ids.contains(&uid) {
+                        lvl0_ids.push(uid);
+                    }
+                } else if !self.vardata[ov].reason.is_decision() && cone_mark[ov] != st {
+                    cone_mark[ov] = st;
+                    cone_pos.push(trail_pos[ov]);
+                }
+            } else if r.is_clause() {
+                let cref = r.payload();
+                let base = cref as usize;
+                let len = self.arena[base] as usize;
+                let start = base + CLAUSE_HDR_WORDS;
+                for k in 0..len {
+                    let fl = self.arena[start + k];
+                    if fl == lit {
+                        continue;
+                    }
+                    let fv = (fl >> 1) as usize;
+                    if self.vardata[fv].level == 0 {
+                        let uid = self.unit_id[fv];
+                        if uid != 0 && !lvl0_ids.contains(&uid) {
+                            lvl0_ids.push(uid);
+                        }
+                    } else if !self.vardata[fv].reason.is_decision() && cone_mark[fv] != st {
+                        cone_mark[fv] = st;
+                        cone_pos.push(trail_pos[fv]);
+                    }
+                }
+            }
+        }
+
+        out_hints.extend_from_slice(lvl0_ids);
+        cone_pos.sort_unstable();
+        for &pos in cone_pos.iter() {
+            let lit = self.trail[pos];
+            let v = (lit >> 1) as usize;
+            let r = self.vardata[v].reason;
+            let cid = if r.is_binary() {
+                self.find_binary_id(r.payload(), lit)
+            } else if r.is_clause() {
+                self.clause_id(r.payload())
+            } else {
+                continue;
+            };
+            out_hints.push(cid);
+        }
+        out_hints.push(final_cid);
+    }
+
     /// Run tiered vivification:
     /// - Tier A (`learnt`, `lbd <= 6`): active when `conflicts >= 2000`.
     /// - Tier B (`irredundant`, strictly shorter replacement only): active when `conflicts >= 8000`.
-    pub(crate) fn run_vivify(&mut self) {
+    ///
+    /// When `PROOF == true`, emits exact LRAT RUP hints for every strengthened clause and derived
+    /// unit, registers the new ID before deleting the old clause ID, and preserves 2-word arena
+    /// clause IDs by detaching deleted watches lazily until `reduce_db_and_compact::<true>`.
+    pub(crate) fn run_vivify_impl<const PROOF: bool>(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
-        if !self.ok || self.propagate().is_some() {
+        if !self.ok {
+            return;
+        }
+        let pre_entry = self.trail.len();
+        if let Some(cfl) = self.propagate() {
+            if PROOF {
+                self.log_level0_props_and_conflict(pre_entry, Some(&cfl));
+            }
             self.ok = false;
             return;
+        }
+        if PROOF && self.trail.len() > pre_entry {
+            self.log_level0_props_and_conflict(pre_entry, None);
+        }
+        if PROOF {
+            self.lrat_del_ids.clear();
         }
 
         let allow_irred = self.conflicts >= 8000;
@@ -1954,6 +2085,16 @@ impl Solver {
         let mut deleted_crefs: Vec<(u32, u32, u32)> = Vec::new();
         let mut any_deleted = false;
 
+        // LRAT RUP chain scratch (compiled out completely when PROOF == false).
+        let mut dropped_lits: Vec<u32> = if PROOF { Vec::with_capacity(32) } else { Vec::new() };
+        let mut rup_seed_buf: Vec<u32> = if PROOF { Vec::with_capacity(32) } else { Vec::new() };
+        let mut trail_pos: Vec<usize> = if PROOF { vec![0usize; self.n_vars] } else { Vec::new() };
+        let mut cone_mark: Vec<u32> = if PROOF { vec![0u32; self.n_vars] } else { Vec::new() };
+        let mut cone_stamp = 0u32;
+        let mut lvl0_ids: Vec<u64> = if PROOF { Vec::with_capacity(16) } else { Vec::new() };
+        let mut cone_pos: Vec<usize> = if PROOF { Vec::with_capacity(64) } else { Vec::new() };
+        let mut hint_buf: Vec<u64> = if PROOF { Vec::with_capacity(64) } else { Vec::new() };
+
         for &(_, _, _, cref) in &cands {
             if !self.ok || self.propagations - start_props >= prop_budget {
                 break;
@@ -1970,6 +2111,9 @@ impl Solver {
             let start = base + CLAUSE_HDR_WORDS;
 
             lits.clear();
+            if PROOF {
+                dropped_lits.clear();
+            }
             let mut sat0 = false;
             for k in 0..len {
                 let l = self.arena[start + k];
@@ -1978,7 +2122,12 @@ impl Solver {
                         sat0 = true;
                         break;
                     }
-                    -1 => continue,
+                    -1 => {
+                        if PROOF {
+                            dropped_lits.push(l);
+                        }
+                        continue;
+                    }
                     _ => lits.push(l),
                 }
             }
@@ -1993,6 +2142,12 @@ impl Solver {
                 self.viv_deleted += 1;
                 deleted_crefs.push((cref, d0, d1));
                 any_deleted = true;
+                if PROOF {
+                    let old_id = self.take_clause_id_for_delete(base, len);
+                    if old_id != 0 {
+                        self.lrat_del_ids.push(old_id);
+                    }
+                }
                 continue;
             }
 
@@ -2004,15 +2159,25 @@ impl Solver {
             kept.clear();
             let mut has_implied = false;
             let mut dropped_any = lits.len() < len;
+            let mut case_a_lit: Option<u32> = None;
+            let mut case_b_confl: Option<(u32, u32, bool)> = None;
+            let mut lvl0_sat_during_loop = false;
 
             for &lit in &lits {
                 match self.eval(lit) {
                     -1 => {
                         dropped_any = true;
+                        if PROOF {
+                            dropped_lits.push(lit);
+                        }
                         continue;
                     }
                     1 => {
                         if self.vardata[(lit >> 1) as usize].level == 0 {
+                            if PROOF {
+                                lvl0_sat_during_loop = true;
+                                break;
+                            }
                             implied_buf.clear();
                             implied_buf.push(lit);
                         } else {
@@ -2023,6 +2188,9 @@ impl Solver {
                                 &mut trace_cols,
                                 &mut implied_buf,
                             );
+                            if PROOF {
+                                case_a_lit = Some(lit);
+                            }
                         }
                         has_implied = true;
                         break;
@@ -2041,6 +2209,9 @@ impl Solver {
                                         &mut trace_cols,
                                         &mut implied_buf,
                                     );
+                                    if PROOF {
+                                        case_b_confl = Some((a, b, false));
+                                    }
                                 }
                                 Conflict::Clause(cc) => {
                                     let cb = cc as usize;
@@ -2055,22 +2226,126 @@ impl Solver {
                                         &mut trace_cols,
                                         &mut implied_buf,
                                     );
+                                    if PROOF {
+                                        case_b_confl = Some((cc, 0, true));
+                                    }
                                 }
                                 Conflict::Xor(m_id, r_id) => {
-                                    seeds_buf.clear();
-                                    self.materialize_xor_reason(m_id, r_id, None, &mut seeds_buf);
-                                    self.trace_decisions(
-                                        &seeds_buf,
-                                        None,
-                                        &mut trace_stack,
-                                        &mut trace_cols,
-                                        &mut implied_buf,
-                                    );
+                                    if PROOF {
+                                        unreachable!("XOR disabled when PROOF == true");
+                                    } else {
+                                        seeds_buf.clear();
+                                        self.materialize_xor_reason(m_id, r_id, None, &mut seeds_buf);
+                                        self.trace_decisions(
+                                            &seeds_buf,
+                                            None,
+                                            &mut trace_stack,
+                                            &mut trace_cols,
+                                            &mut implied_buf,
+                                        );
+                                    }
                                 }
                             }
                             has_implied = true;
                             break;
                         }
+                    }
+                }
+            }
+
+            if PROOF && lvl0_sat_during_loop {
+                self.backtrack_no_phase(0);
+                let d0 = self.arena[start];
+                let d1 = self.arena[start + 1];
+                self.arena[base + 1] |= FLAG_DELETED;
+                self.dirty_deleted_words += CLAUSE_HDR_WORDS + len;
+                if is_learnt {
+                    self.learnt_live -= 1;
+                }
+                self.viv_deleted += 1;
+                deleted_crefs.push((cref, d0, d1));
+                any_deleted = true;
+                let old_id = self.take_clause_id_for_delete(base, len);
+                if old_id != 0 {
+                    self.lrat_del_ids.push(old_id);
+                }
+                continue;
+            }
+
+            if PROOF {
+                let will_replace = if has_implied {
+                    implied_buf.len() < len
+                } else {
+                    dropped_any
+                };
+                if will_replace {
+                    let lvl0_len = self.trail_lim.first().copied().unwrap_or(self.trail.len());
+                    for (idx, &tl) in self.trail[lvl0_len..].iter().enumerate() {
+                        trail_pos[(tl >> 1) as usize] = lvl0_len + idx;
+                    }
+                    if let Some(imp_lit) = case_a_lit {
+                        let r = self.vardata[(imp_lit >> 1) as usize].reason;
+                        let final_cid = if r.is_binary() {
+                            rup_seed_buf.clear();
+                            rup_seed_buf.push(r.payload());
+                            self.find_binary_id(r.payload(), imp_lit)
+                        } else if r.is_clause() {
+                            let cr = r.payload();
+                            let cb = cr as usize;
+                            let cl = self.arena[cb] as usize;
+                            let cs = cb + CLAUSE_HDR_WORDS;
+                            rup_seed_buf.clear();
+                            for k in 0..cl {
+                                let q = self.arena[cs + k];
+                                if q != imp_lit {
+                                    rup_seed_buf.push(q);
+                                }
+                            }
+                            self.clause_id(cr)
+                        } else {
+                            unreachable!("vivify implied literal must have binary/clause reason");
+                        };
+                        self.build_vivify_rup_chain(
+                            &rup_seed_buf,
+                            final_cid,
+                            &trail_pos,
+                            &mut cone_mark,
+                            &mut cone_stamp,
+                            &mut lvl0_ids,
+                            &mut cone_pos,
+                            &mut hint_buf,
+                        );
+                    } else if let Some((a, b, is_clause)) = case_b_confl {
+                        let final_cid = if is_clause {
+                            self.clause_id(a)
+                        } else {
+                            seeds_buf.clear();
+                            seeds_buf.push(a);
+                            seeds_buf.push(b);
+                            self.find_binary_id(a, b)
+                        };
+                        self.build_vivify_rup_chain(
+                            &seeds_buf,
+                            final_cid,
+                            &trail_pos,
+                            &mut cone_mark,
+                            &mut cone_stamp,
+                            &mut lvl0_ids,
+                            &mut cone_pos,
+                            &mut hint_buf,
+                        );
+                    } else {
+                        let orig_cid = self.clause_id(cref);
+                        self.build_vivify_rup_chain(
+                            &dropped_lits,
+                            orig_cid,
+                            &trail_pos,
+                            &mut cone_mark,
+                            &mut cone_stamp,
+                            &mut lvl0_ids,
+                            &mut cone_pos,
+                            &mut hint_buf,
+                        );
                     }
                 }
             }
@@ -2089,6 +2364,12 @@ impl Solver {
                         self.viv_deleted += 1;
                         deleted_crefs.push((cref, d0, d1));
                         any_deleted = true;
+                        if PROOF {
+                            let old_id = self.take_clause_id_for_delete(base, len);
+                            if old_id != 0 {
+                                self.lrat_del_ids.push(old_id);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -2099,7 +2380,7 @@ impl Solver {
                 continue;
             };
 
-            // Strictly shorter clause: safely replace C.
+            // Strictly shorter clause: safely replace C (emit add BEFORE delete in PROOF mode).
             let d0 = self.arena[start];
             let d1 = self.arena[start + 1];
             self.arena[base + 1] |= FLAG_DELETED;
@@ -2110,9 +2391,22 @@ impl Solver {
             self.viv_strengthened += 1;
             deleted_crefs.push((cref, d0, d1));
             any_deleted = true;
+            let old_id = if PROOF {
+                self.take_clause_id_for_delete(base, len)
+            } else {
+                0
+            };
 
             match new_lits.len() {
                 0 => {
+                    if PROOF {
+                        let eid = self.alloc_clause_id();
+                        if let Some(ref mut w) = self.lrat {
+                            w.add_clause(eid, &[], &hint_buf);
+                        }
+                        self.lrat_empty_emitted = true;
+                        self.lrat_del_ids.clear();
+                    }
                     self.ok = false;
                     return;
                 }
@@ -2121,20 +2415,73 @@ impl Solver {
                     let u = new_lits[0];
                     match self.eval(u) {
                         -1 => {
+                            if PROOF {
+                                let uid = self.alloc_clause_id();
+                                if let Some(ref mut w) = self.lrat {
+                                    w.add_clause(uid, &[u], &hint_buf);
+                                }
+                                let u_existing = self.unit_id[(u >> 1) as usize];
+                                debug_assert!(u_existing != 0);
+                                let eid = self.alloc_clause_id();
+                                if let Some(ref mut w) = self.lrat {
+                                    w.add_clause(eid, &[], &[u_existing, uid]);
+                                }
+                                self.lrat_empty_emitted = true;
+                                self.lrat_del_ids.clear();
+                            }
                             self.ok = false;
                             return;
                         }
                         0 => {
+                            if PROOF {
+                                let uid = self.alloc_clause_id();
+                                if let Some(ref mut w) = self.lrat {
+                                    w.add_clause(uid, &[u], &hint_buf);
+                                }
+                                self.unit_id[(u >> 1) as usize] = uid;
+                                if old_id != 0 {
+                                    self.lrat_del_ids.push(old_id);
+                                }
+                            }
+                            let pre = self.trail.len();
                             self.enqueue(u, Reason::DECISION);
-                            if self.propagate_inner::<true, false>(u32::MAX).is_some() {
+                            if let Some(cfl0) = self.propagate_inner::<true, false>(u32::MAX) {
+                                if PROOF {
+                                    self.log_level0_props_and_conflict(pre, Some(&cfl0));
+                                    self.lrat_del_ids.clear();
+                                }
                                 self.ok = false;
                                 return;
                             }
+                            if PROOF && self.trail.len() > pre {
+                                self.log_level0_props_and_conflict(pre, None);
+                            }
                         }
-                        _ => {}
+                        _ => {
+                            if PROOF && old_id != 0 {
+                                self.lrat_del_ids.push(old_id);
+                            }
+                        }
                     }
                 }
-                2 => self.attach_binary_dedup(new_lits[0], new_lits[1]),
+                2 => {
+                    if PROOF {
+                        let (a, b) = (new_lits[0], new_lits[1]);
+                        if !self.has_binary(a, b) {
+                            let new_id = self.alloc_clause_id();
+                            if let Some(ref mut w) = self.lrat {
+                                w.add_clause(new_id, &[a, b], &hint_buf);
+                            }
+                            let inserted = self.attach_binary_dedup_proof(a, b, new_id);
+                            debug_assert!(inserted);
+                        }
+                        if old_id != 0 {
+                            self.lrat_del_ids.push(old_id);
+                        }
+                    } else {
+                        self.attach_binary_dedup(new_lits[0], new_lits[1]);
+                    }
+                }
                 _ => {
                     let new_lbd = old_lbd.min(new_lits.len() as u16);
                     let flags = (if is_learnt { 1 } else { 0 }) | 4;
@@ -2143,6 +2490,16 @@ impl Solver {
                     self.arena
                         .push(pack_meta(new_lbd, if is_learnt { 1 } else { 0 }, flags));
                     self.arena.extend_from_slice(&new_lits);
+                    if PROOF {
+                        let new_id = self.alloc_clause_id();
+                        if let Some(ref mut w) = self.lrat {
+                            w.add_clause(new_id, new_lits, &hint_buf);
+                        }
+                        Self::push_clause_id_words(&mut self.arena, new_id);
+                        if old_id != 0 {
+                            self.lrat_del_ids.push(old_id);
+                        }
+                    }
                     self.clause_refs.push(nc);
                     if is_learnt {
                         self.learnt_live += 1;
@@ -2153,23 +2510,40 @@ impl Solver {
         }
 
         if any_deleted {
-            let need_full_compact = self.dirty_deleted_words.saturating_mul(5) >= self.arena.len()
-                || self.trail.len() != self.dirty_lvl0_trail
-                || deleted_crefs.len() >= 64;
-            if need_full_compact {
-                self.compact_clauses_level0();
-                if !self.ok || self.propagate().is_some() {
-                    self.ok = false;
-                    return;
-                }
-            } else {
-                // Lazy targeted watch detach: safe at level 0 after clearing level-0 reasons.
+            if PROOF {
+                // Keep 2-word LRAT clause IDs in `arena` intact until `reduce_db_and_compact::<true>`.
                 for &lit in &self.trail {
                     self.vardata[(lit >> 1) as usize].reason = Reason::DECISION;
                 }
                 for (dc, l0, l1) in deleted_crefs {
                     self.detach_watch(l0, dc);
                     self.detach_watch(l1, dc);
+                }
+                if !self.lrat_del_ids.is_empty() {
+                    if let Some(ref mut w) = self.lrat {
+                        w.delete_clauses(&self.lrat_del_ids);
+                    }
+                    self.lrat_del_ids.clear();
+                }
+            } else {
+                let need_full_compact = self.dirty_deleted_words.saturating_mul(5) >= self.arena.len()
+                    || self.trail.len() != self.dirty_lvl0_trail
+                    || deleted_crefs.len() >= 64;
+                if need_full_compact {
+                    self.compact_clauses_level0();
+                    if !self.ok || self.propagate().is_some() {
+                        self.ok = false;
+                        return;
+                    }
+                } else {
+                    // Lazy targeted watch detach: safe at level 0 after clearing level-0 reasons.
+                    for &lit in &self.trail {
+                        self.vardata[(lit >> 1) as usize].reason = Reason::DECISION;
+                    }
+                    for (dc, l0, l1) in deleted_crefs {
+                        self.detach_watch(l0, dc);
+                        self.detach_watch(l1, dc);
+                    }
                 }
             }
         }
@@ -5063,4 +5437,167 @@ where
     }
 
     None
+}
+
+#[cfg(test)]
+mod vivify_lrat_tests {
+    use super::*;
+    use crate::sat_core::{Lit, SolverConfig};
+    use crate::sat_proof::LratWriter;
+    use std::env;
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct MemBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for MemBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn verify_with_ext_lrat_check(n_vars: usize, clauses: &[Vec<Lit>], proof: &str, tag: &str) {
+        let last_line = proof
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .expect("expected non-empty LRAT proof");
+        let toks: Vec<&str> = last_line.split_whitespace().collect();
+        assert_eq!(toks.get(1), Some(&"0"), "last LRAT line must be empty clause, got '{last_line}'");
+
+        let home = match env::var_os("HOME") {
+            Some(h) => PathBuf::from(h),
+            None => return,
+        };
+        let bin = home.join("bin").join("lrat-check");
+        if !bin.is_file() {
+            return;
+        }
+        let pid = std::process::id();
+        let cnf_path = env::temp_dir().join(format!("nodus_viv_test_{tag}_{pid}.cnf"));
+        let proof_path = env::temp_dir().join(format!("nodus_viv_test_{tag}_{pid}.lrat"));
+        let mut dimacs = format!("p cnf {n_vars} {}\n", clauses.len());
+        for cl in clauses {
+            for &l in cl {
+                dimacs.push_str(&format!("{} ", l.to_dimacs()));
+            }
+            dimacs.push_str("0\n");
+        }
+        fs::write(&cnf_path, dimacs).unwrap();
+        fs::write(&proof_path, proof).unwrap();
+        let out = Command::new(&bin)
+            .arg(&cnf_path)
+            .arg(&proof_path)
+            .output()
+            .expect("failed to invoke lrat-check");
+        let _ = fs::remove_file(&cnf_path);
+        let _ = fs::remove_file(&proof_path);
+        assert!(
+            out.status.success(),
+            "lrat-check failed on {tag}:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn test_vivify_lrat_all_cases() {
+        // Deterministically exercises in one pass (sorted by (tier, lbd, len, cref)):
+        // 1. learnt (len 3): redundant copy of clause 9 -> direct delete (no add emitted)
+        // 2. clause 7 (len 3, Case B): ~v0,~v5 conflict via clauses 4,5 -> binary (v5 v v0)
+        // 3. clause 9 (len 3): kept intact (no other copy remains after learnt is deleted)
+        // 4. clause 6 (len 4, Case A): ~v0 implies v2 -> binary (v2 v v0)
+        // 5. clause 8 (len 4, Case C): ~v0 drops v3 at level 1 -> ternary (v0 v v4 v v6)
+        // 6. clause 12 (len 5, unit + level-0 UNSAT): ~v8 conflicts via 10,11 -> unit v8
+        //    which propagates 13 -> v6 and conflicts with 14 -> empty clause.
+        let n_vars = 14usize;
+        let orig = vec![
+            // 1: (v0 v v1)
+            vec![Lit::pos(0), Lit::pos(1)],
+            // 2: (~v1 v v2)
+            vec![Lit::neg(1), Lit::pos(2)],
+            // 3: (~v2 v ~v3)
+            vec![Lit::neg(2), Lit::neg(3)],
+            // 4: (v5 v ~v2 v v10)
+            vec![Lit::pos(5), Lit::neg(2), Lit::pos(10)],
+            // 5: (~v10 v ~v2)
+            vec![Lit::neg(10), Lit::neg(2)],
+            // 6 (Case A, len 4): (v0 v v2 v v6 v v7)
+            vec![Lit::pos(0), Lit::pos(2), Lit::pos(6), Lit::pos(7)],
+            // 7 (Case B, len 3): (v0 v v5 v v6)
+            vec![Lit::pos(0), Lit::pos(5), Lit::pos(6)],
+            // 8 (Case C, len 4): (v0 v v4 v v3 v v6)
+            vec![Lit::pos(0), Lit::pos(4), Lit::pos(3), Lit::pos(6)],
+            // 9 (isolated redundant learnt copy target, len 3): (v11 v v12 v v13)
+            vec![Lit::pos(11), Lit::pos(12), Lit::pos(13)],
+            // 10, 11 (unit trigger on v8): (v8 v v9) and (v8 v ~v9)
+            vec![Lit::pos(8), Lit::pos(9)],
+            vec![Lit::pos(8), Lit::neg(9)],
+            // 12 (unit derivation clause, len 5): (v8 v v6 v v7 v v3 v v4)
+            vec![Lit::pos(8), Lit::pos(6), Lit::pos(7), Lit::pos(3), Lit::pos(4)],
+            // 13, 14 (level-0 UNSAT once v8 is derived): (~v8 v v6) and (~v8 v ~v6)
+            vec![Lit::neg(8), Lit::pos(6)],
+            vec![Lit::neg(8), Lit::neg(6)],
+        ];
+
+        let buf = MemBuf::default();
+        let cfg = SolverConfig {
+            enable_congruence: false,
+            enable_factor: false,
+            enable_sweep: false,
+            enable_inproc: true,
+            ..Default::default()
+        };
+        let mut s = Solver::new(n_vars, cfg);
+        s.attach_lrat(LratWriter::new(Box::new(buf.clone())));
+        for cl in &orig {
+            s.add_clause(cl);
+        }
+        // Register a redundant 3-literal learnt clause identical to isolated clause 9 via RUP hint [9].
+        let learnt_lits = [Lit::pos(11).0, Lit::pos(12).0, Lit::pos(13).0];
+        let learnt_id = s.alloc_clause_id();
+        if let Some(ref mut w) = s.lrat {
+            w.add_clause(learnt_id, &learnt_lits, &[9]);
+        }
+        let lc = s.arena.len() as u32;
+        s.arena.push(3);
+        s.arena.push(pack_meta(2, 1, (FLAG_LEARNT >> 24) as u8));
+        s.arena.extend_from_slice(&learnt_lits);
+        Solver::push_clause_id_words(&mut s.arena, learnt_id);
+        s.clause_refs.push(lc);
+        s.learnt_live += 1;
+        s.attach_clause(lc, learnt_lits[0], learnt_lits[1]);
+
+        s.heap.activity[0] = 100.0;
+        s.heap.activity[8] = 90.0;
+        s.heap.activity[11] = 85.0;
+        s.heap.activity[4] = 80.0;
+        s.heap.activity[5] = 75.0;
+        s.heap.activity[2] = 70.0;
+        s.heap.activity[12] = 60.0;
+        s.heap.activity[3] = 50.0;
+        s.heap.activity[6] = 20.0;
+        s.heap.activity[7] = 10.0;
+        s.heap.activity[10] = 5.0;
+        s.heap.activity[13] = 1.0;
+
+        s.conflicts = 8000;
+        s.run_vivify_impl::<true>();
+        assert!(!s.ok, "expected level-0 UNSAT after deriving unit v8");
+        assert!(s.lrat_empty_emitted, "expected empty clause emitted on level-0 UNSAT");
+        assert!(s.viv_deleted >= 1, "expected redundant learnt deletion, got {}", s.viv_deleted);
+        assert!(s.viv_strengthened >= 4, "expected Case A/B/C + unit strengthenings, got {}", s.viv_strengthened);
+        assert!(s.viv_units >= 1, "expected unit derivation, got {}", s.viv_units);
+        s.flush_lrat().unwrap();
+        let proof = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        verify_with_ext_lrat_check(n_vars, &orig, &proof, "viv_all_cases");
+    }
 }
