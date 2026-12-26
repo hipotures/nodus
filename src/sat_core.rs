@@ -135,6 +135,7 @@ pub struct SolverConfig {
     pub enable_bve: bool,
     pub enable_factor: bool,
     pub enable_congruence: bool,
+    pub enable_sweep: bool,
     pub enable_xor: bool,
     pub gear2_conflict_threshold: u64,
     pub seed: u64,
@@ -157,6 +158,10 @@ pub struct SolverConfig {
     /// Chronological backtracking threshold (`conflict_lvl - jump_lvl > chrono_threshold`).
     /// Set to `u32::MAX` to disable chronological backtracking.
     pub chrono_threshold: u32,
+    /// Tier-2 LBD retention bound in Stable mode (default: `12`).
+    pub tier2_lbd_stable: u16,
+    /// Tier-2 LBD retention bound in Focused mode (default: `6`).
+    pub tier2_lbd_focused: u16,
 }
 
 impl Default for SolverConfig {
@@ -166,6 +171,7 @@ impl Default for SolverConfig {
             enable_bve: true,
             enable_factor: true,
             enable_congruence: true,
+            enable_sweep: false,
             enable_xor: true,
             gear2_conflict_threshold: 1500,
             seed: 0x9E37_79B9_7F4A_7C15,
@@ -185,6 +191,8 @@ impl Default for SolverConfig {
             enable_shrink: true,
             enable_reason_bump: false,
             chrono_threshold: 100,
+            tier2_lbd_stable: 12,
+            tier2_lbd_focused: 8,
         }
     }
 }
@@ -792,6 +800,8 @@ pub struct Solver {
     // Phase 2 inprocessing schedules & stats
     pub(crate) inproc_limit: u64,
     pub(crate) inproc_rounds: u64,
+    pub(crate) sweep_next_round: u64,
+    pub(crate) sweep_backoff: u64,
     pub(crate) vivify_limit: u64,
     pub(crate) vivify_rounds: u64,
     pub(crate) last_viv_props: u64,
@@ -974,6 +984,8 @@ impl Solver {
             luby_idx: 0,
             inproc_limit: g2,
             inproc_rounds: 0,
+            sweep_next_round: 4,
+            sweep_backoff: 2,
             vivify_limit: g2.max(2000),
             vivify_rounds: 0,
             last_viv_props: 0,
@@ -3738,8 +3750,11 @@ impl Solver {
             self.lrat_del_ids.clear();
         }
         const CORE_BUDGET: usize = 6000;
-        // Align Tier-2 glue bound with Kissat 4.x: 10 in Stable mode, 6 in Focused mode.
-        let tier2_lbd: u16 = if self.stable { 10 } else { 6 };
+        let tier2_lbd: u16 = if self.stable {
+            self.cfg.tier2_lbd_stable
+        } else {
+            self.cfg.tier2_lbd_focused
+        };
         let mut core_cands: Vec<(u8, u32, usize)> = Vec::new();
         let mut cands: Vec<(u16, u32, usize)> = Vec::new();
         for &cref in &self.clause_refs {

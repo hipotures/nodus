@@ -358,7 +358,7 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
     match tid % 16 {
         // ---- Workers 0..7 (CCD0): orthogonal CDCL regimes tuned from Phase 1 ablations ----
         1 => {
-            // Stable-first, positive phase, Luby 64, decay 0.955, deep mode span.
+            // Stable-first, positive phase, Luby 64, decay 0.955, deep mode span, tier2 12/8, sweep.
             cfg.initial_stable = true;
             cfg.initial_phase = 1;
             cfg.luby_base = 64;
@@ -368,9 +368,12 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.vsids_decay_focused = 0.95;
             cfg.mode_span_init = 2500;
             cfg.gear2_conflict_threshold = 1800;
+            cfg.tier2_lbd_stable = 12;
+            cfg.tier2_lbd_focused = 8;
+            cfg.enable_sweep = true;
         }
         2 => {
-            // Focused-first, fast Glucose restarts (10/0.92), decay 0.95, rephase 1.
+            // Focused-first, fast Glucose restarts (10/0.92), decay 0.95, rephase 1, tier2 10/6.
             cfg.initial_stable = false;
             cfg.initial_phase = -1;
             cfg.restart_min_confs = 10;
@@ -379,9 +382,11 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.vsids_decay_focused = 0.94;
             cfg.rephase_offset = 1;
             cfg.mode_span_init = 1500;
+            cfg.tier2_lbd_stable = 10;
+            cfg.tier2_lbd_focused = 6;
         }
         3 => {
-            // Focused-first, deep mode span (3500), positive phase, restarts 15/0.86.
+            // Focused-first, deep mode span (3500), positive phase, restarts 15/0.86, tier2 10/6, sweep.
             cfg.initial_stable = false;
             cfg.initial_phase = 1;
             cfg.restart_min_confs = 15;
@@ -390,9 +395,12 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.gear2_conflict_threshold = 1200;
             cfg.mode_span_init = 3500;
             cfg.rephase_offset = 2;
+            cfg.tier2_lbd_stable = 10;
+            cfg.tier2_lbd_focused = 6;
+            cfg.enable_sweep = true;
         }
         4 => {
-            // Stable-first, seeded alternating phase, Luby 96, decay 0.97, rephase 3.
+            // Stable-first, seeded alternating phase, Luby 96, decay 0.97, rephase 3, tier2 12/8.
             cfg.initial_stable = true;
             cfg.initial_phase = 0;
             cfg.luby_base = 96;
@@ -401,9 +409,11 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.vsids_decay_stable = 0.97;
             cfg.rephase_offset = 3;
             cfg.mode_span_init = 2200;
+            cfg.tier2_lbd_stable = 12;
+            cfg.tier2_lbd_focused = 8;
         }
         5 => {
-            // Orthogonal reason-side VSIDS/VMTF bumping with tight Glucose restarts.
+            // Orthogonal reason-side VSIDS/VMTF bumping with tight Glucose restarts, tier2 10/6, sweep.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
             cfg.enable_reason_bump = true;
@@ -414,9 +424,12 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.vsids_decay_focused = 0.94;
             cfg.rephase_offset = 1;
             cfg.gear2_conflict_threshold = 1600;
+            cfg.tier2_lbd_stable = 10;
+            cfg.tier2_lbd_focused = 6;
+            cfg.enable_sweep = true;
         }
         6 => {
-            // Stable-first, negative phase, Luby 128, decay 0.985, lighter inproc.
+            // Stable-first, negative phase, Luby 128, decay 0.985, lighter inproc, tier2 12/8.
             cfg.initial_stable = true;
             cfg.initial_phase = -1;
             cfg.luby_base = 128;
@@ -426,9 +439,11 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.mode_span_init = 2800;
             cfg.inproc_scale = 1.2;
             cfg.gear2_conflict_threshold = 1500;
+            cfg.tier2_lbd_stable = 12;
+            cfg.tier2_lbd_focused = 8;
         }
         7 => {
-            // Focused-first, positive phase, aggressive inproc (0.65x), Luby 48, decay 0.95.
+            // Focused-first, positive phase, aggressive inproc (0.65x), Luby 48, tier2 12/8, sweep.
             cfg.initial_stable = false;
             cfg.initial_phase = 1;
             cfg.restart_min_confs = 10;
@@ -439,10 +454,13 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.mode_span_init = 1800;
             cfg.gear2_conflict_threshold = 1000;
             cfg.inproc_scale = 0.65;
+            cfg.tier2_lbd_stable = 12;
+            cfg.tier2_lbd_focused = 8;
+            cfg.enable_sweep = true;
         }
         // ---- Workers 8..15 (CCD1): complementary fast/deep/non-chrono/stable regimes ----
         8 => {
-            // Focused-first, very fast restarts (8/0.92), Luby 32, decay 0.945, seeded phase.
+            // Focused-first, very fast restarts (8/0.92), Luby 32, decay 0.945, tier2 10/6.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
             cfg.restart_min_confs = 8;
@@ -453,9 +471,11 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.rephase_offset = 2;
             cfg.mode_span_init = 1200;
             cfg.inproc_scale = 0.8;
+            cfg.tier2_lbd_stable = 10;
+            cfg.tier2_lbd_focused = 6;
         }
         9 => {
-            // Stable-first, positive phase, Luby 80, decay 0.965, patient Glucose (45/0.82).
+            // Stable-first, positive phase, Luby 80, decay 0.965, patient Glucose, tier2 12/8, sweep.
             cfg.initial_stable = true;
             cfg.initial_phase = 1;
             cfg.restart_min_confs = 45;
@@ -466,9 +486,12 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.mode_span_init = 3000;
             cfg.gear2_conflict_threshold = 1400;
             cfg.inproc_scale = 1.05;
+            cfg.tier2_lbd_stable = 12;
+            cfg.tier2_lbd_focused = 8;
+            cfg.enable_sweep = true;
         }
         10 => {
-            // Focused-first, negative phase, long-horizon mode (4000), decay 0.975, Glucose 30/0.84.
+            // Focused-first, negative phase, long-horizon mode (4000), decay 0.975, tier2 12/8.
             cfg.initial_stable = false;
             cfg.initial_phase = -1;
             cfg.mode_span_init = 4000;
@@ -478,9 +501,11 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.vsids_decay_stable = 0.975;
             cfg.gear2_conflict_threshold = 1700;
             cfg.inproc_scale = 1.0;
+            cfg.tier2_lbd_stable = 12;
+            cfg.tier2_lbd_focused = 8;
         }
         11 => {
-            // Stable-first, negative phase, Luby 56, decay 0.955, aggressive inproc (0.70x).
+            // Stable-first, negative phase, Luby 56, decay 0.955, aggressive inproc, tier2 12/8, sweep.
             cfg.initial_stable = true;
             cfg.initial_phase = -1;
             cfg.luby_base = 56;
@@ -492,9 +517,12 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.mode_span_init = 2000;
             cfg.inproc_scale = 0.70;
             cfg.gear2_conflict_threshold = 1100;
+            cfg.tier2_lbd_stable = 12;
+            cfg.tier2_lbd_focused = 8;
+            cfg.enable_sweep = true;
         }
         12 => {
-            // Focused-first, seeded phase, Luby 100, decay 0.96, Glucose 20/0.87, lighter inproc.
+            // Focused-first, seeded phase, Luby 100, decay 0.96, lighter inproc, tier2 10/6.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
             cfg.restart_min_confs = 20;
@@ -505,9 +533,11 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.rephase_offset = 3;
             cfg.inproc_scale = 1.25;
             cfg.gear2_conflict_threshold = 1900;
+            cfg.tier2_lbd_stable = 10;
+            cfg.tier2_lbd_focused = 6;
         }
         13 => {
-            // Stable-first, positive phase, Luby 140, decay 0.99, Glucose 60/0.78, rephase 0.
+            // Stable-first, positive phase, Luby 140, decay 0.99, patient Glucose, tier2 12/8, sweep.
             cfg.initial_stable = true;
             cfg.initial_phase = 1;
             cfg.restart_min_confs = 60;
@@ -517,9 +547,12 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.mode_span_init = 3200;
             cfg.inproc_scale = 1.15;
             cfg.gear2_conflict_threshold = 1600;
+            cfg.tier2_lbd_stable = 12;
+            cfg.tier2_lbd_focused = 8;
+            cfg.enable_sweep = true;
         }
         14 => {
-            // Fast mode switching (900), negative phase, Glucose 12/0.91, Luby 40, decay 0.94.
+            // Fast mode switching (900), negative phase, Glucose 12/0.91, Luby 40, tier2 10/6.
             cfg.initial_stable = false;
             cfg.initial_phase = -1;
             cfg.mode_span_init = 900;
@@ -531,9 +564,11 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.rephase_offset = 3;
             cfg.inproc_scale = 0.9;
             cfg.gear2_conflict_threshold = 1300;
+            cfg.tier2_lbd_stable = 10;
+            cfg.tier2_lbd_focused = 6;
         }
         _ => {
-            // Pure non-chronological backjumping with deep mode span & moderate inproc.
+            // Pure non-chronological backjumping with deep mode span & moderate inproc, tier2 12/8, sweep.
             cfg.initial_stable = true;
             cfg.initial_phase = 0;
             cfg.chrono_threshold = u32::MAX;
@@ -545,6 +580,9 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.gear2_conflict_threshold = 1500;
             cfg.inproc_scale = 1.1;
             cfg.rephase_offset = 1;
+            cfg.tier2_lbd_stable = 12;
+            cfg.tier2_lbd_focused = 8;
+            cfg.enable_sweep = true;
         }
     }
     if tid >= 16 {
