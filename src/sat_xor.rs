@@ -1491,4 +1491,81 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_incremental_xor_after_direct_bve_elimination() {
+        let cfg = SolverConfig {
+            enable_xor: true,
+            enable_bve: true,
+            enable_inproc: true,
+            ..Default::default()
+        };
+
+        // 1. UNSAT variant: force direct run_bve() elimination of var 0 before init_xor_engine
+        //    marks `in_xor[0]`, then add a second explicit XOR referencing var 2.
+        let mut s = Solver::new(8, cfg);
+        s.add_xor(&[0, 1, 2], true);
+        for v in 1..8u32 {
+            s.freeze_var(v);
+        }
+        s.add_clause(&[Lit::pos(0), Lit::pos(5)]);
+        s.add_clause(&[Lit::neg(0), Lit::pos(6)]);
+        s.run_bve();
+        assert!(s.eliminated[0], "expected direct run_bve() to eliminate var 0");
+        s.add_xor(&[2, 3, 4], false);
+        s.add_clause(&[Lit::neg(5)]);
+        s.add_clause(&[Lit::neg(6)]);
+        assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
+        for mat in &s.xor_matrices {
+            for &v in &mat.col_to_var {
+                assert!(
+                    !s.eliminated[v as usize],
+                    "XorMatrix must not reference eliminated var {v}"
+                );
+            }
+        }
+
+        // 2. SAT variant: verify reconstructed model satisfies ALL explicit XORs and clauses.
+        let mut s2 = Solver::new(8, cfg);
+        s2.add_xor(&[0, 1, 2], true);
+        for v in 1..8u32 {
+            s2.freeze_var(v);
+        }
+        let extra_clauses = vec![
+            vec![Lit::pos(0), Lit::pos(5)],
+            vec![Lit::neg(0), Lit::pos(6)],
+        ];
+        for cl in &extra_clauses {
+            s2.add_clause(cl);
+        }
+        s2.run_bve();
+        assert!(s2.eliminated[0], "expected direct run_bve() to eliminate var 0");
+        s2.add_xor(&[2, 3, 4], false);
+        assert_eq!(s2.solve(SolveBudget::default()), SolveStatus::Sat);
+        for mat in &s2.xor_matrices {
+            for &v in &mat.col_to_var {
+                assert!(
+                    !s2.eliminated[v as usize],
+                    "XorMatrix must not reference eliminated var {v}"
+                );
+            }
+        }
+        let m: Vec<bool> = (0..8u32)
+            .map(|v| s2.value(Lit::pos(v)).unwrap_or(false))
+            .collect();
+        assert!(m[0] ^ m[1] ^ m[2], "first XOR violated in SAT model: {m:?}");
+        assert!(
+            !(m[2] ^ m[3] ^ m[4]),
+            "second XOR violated in SAT model: {m:?}"
+        );
+        for cl in &extra_clauses {
+            assert!(
+                cl.iter().any(|l| {
+                    let v = m[l.var_idx()];
+                    if l.is_neg() { !v } else { v }
+                }),
+                "extra clause {cl:?} violated in SAT model: {m:?}"
+            );
+        }
+    }
 }
