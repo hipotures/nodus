@@ -458,7 +458,7 @@ impl Solver {
         }
         let t3 = std::time::Instant::now();
 
-        if self.cfg.enable_congruence && self.inproc_rounds == 0 {
+        if self.cfg.enable_congruence && self.inproc_rounds == 0 && !self.post_prefork {
             let cg = self.run_congruence();
             if !self.ok {
                 return;

@@ -606,8 +606,9 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.enable_sweep = true;
         }
         4 => {
-            // Stable-first, seeded alternating phase, Luby 96, decay 0.97, rephase 3, fixed tier2 12/8 anchor.
+            // Pure-Stable anchor, seeded alternating phase, decay 0.97, rephase 3, fixed tier2 12/8.
             cfg.initial_stable = true;
+            cfg.stable_only = true;
             cfg.initial_phase = 0;
             cfg.luby_base = 96;
             cfg.restart_min_confs = 20;
@@ -636,7 +637,7 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.enable_sweep = true;
         }
         6 => {
-            // Stable-first, negative phase, Luby 128, decay 0.985, lighter inproc, tier2 12/8.
+            // Pure fast-CDCL specialist (zero inproc/factor/BVE overhead), negative phase, tier2 12/8.
             cfg.initial_stable = true;
             cfg.initial_phase = -1;
             cfg.luby_base = 128;
@@ -644,7 +645,9 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.restart_lbd_factor = 0.84;
             cfg.vsids_decay_stable = 0.985;
             cfg.mode_span_init = 2800;
-            cfg.inproc_scale = 1.2;
+            cfg.enable_inproc = false;
+            cfg.enable_factor = false;
+            cfg.enable_bve = false;
             cfg.gear2_conflict_threshold = 1500;
             cfg.tier2_lbd_stable = 12;
             cfg.tier2_lbd_focused = 8;
@@ -667,8 +670,9 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
         }
         // ---- Workers 8..15 (CCD1): complementary fast/deep/non-chrono/stable regimes ----
         8 => {
-            // Focused-first, very fast restarts (8/0.92), Luby 32, decay 0.945, fixed tier2 10/6 anchor.
+            // Pure-Focused anchor, very fast restarts (8/0.92), decay 0.935, fixed tier2 10/6.
             cfg.initial_stable = false;
+            cfg.focused_only = true;
             cfg.initial_phase = 0;
             cfg.restart_min_confs = 8;
             cfg.restart_lbd_factor = 0.92;
@@ -699,9 +703,10 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.enable_sweep = true;
         }
         10 => {
-            // Focused-first, negative phase, long-horizon mode (4000), decay 0.975, tier2 12/8.
+            // No-shrink deep-horizon specialist (4000), negative phase, decay 0.975, tier2 12/8.
             cfg.initial_stable = false;
             cfg.initial_phase = -1;
+            cfg.enable_shrink = false;
             cfg.mode_span_init = 4000;
             cfg.restart_min_confs = 30;
             cfg.restart_lbd_factor = 0.84;
@@ -730,7 +735,7 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.enable_sweep = true;
         }
         12 => {
-            // Focused-first, seeded phase, Luby 100, decay 0.96, lighter inproc, fixed tier2 10/6 anchor.
+            // Light-inproc non-factoring anchor, seeded phase, decay 0.96, fixed tier2 10/6.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
             cfg.restart_min_confs = 20;
@@ -739,7 +744,8 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.vsids_decay_stable = 0.96;
             cfg.mode_span_init = 2600;
             cfg.rephase_offset = 3;
-            cfg.inproc_scale = 1.25;
+            cfg.inproc_scale = 1.6;
+            cfg.enable_factor = false;
             cfg.gear2_conflict_threshold = 1900;
             cfg.tier2_lbd_stable = 10;
             cfg.tier2_lbd_focused = 6;
@@ -761,9 +767,10 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.enable_sweep = true;
         }
         14 => {
-            // Fast mode switching (900), negative phase, Glucose 12/0.91, Luby 40, tier2 10/6.
+            // Fast mode switching (900), non-XOR reason-bump specialist, negative phase, tier2 10/6.
             cfg.initial_stable = false;
             cfg.initial_phase = -1;
+            cfg.enable_reason_bump = true;
             cfg.mode_span_init = 900;
             cfg.restart_min_confs = 12;
             cfg.restart_lbd_factor = 0.91;
@@ -1232,6 +1239,7 @@ impl PortfolioSolver {
                             let e = csr.offsets[i + 1];
                             solver.add_simplified_clause(&csr.lits[s..e]);
                         }
+                        solver.mark_post_prefork();
                     }
                     WorkerInput::Raw(raw) => {
                         for cl in raw.iter() {

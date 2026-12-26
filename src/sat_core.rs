@@ -817,6 +817,7 @@ pub struct Solver {
     next_retier_conflicts: u64,
 
     // Self-adapting formula profile & inprocessing ROI telemetry
+    pub(crate) post_prefork: bool,
     pub(crate) profile_computed: bool,
     pub(crate) profile_bin_ratio: f64,
     pub(crate) profile_big_roots: usize,
@@ -1045,6 +1046,7 @@ impl Solver {
             tier2: [cfg.tier2_lbd_focused.max(2), cfg.tier2_lbd_stable.max(2)],
             glue_interval: 2,
             next_retier_conflicts: 2,
+            post_prefork: false,
             profile_computed: false,
             profile_bin_ratio: 0.0,
             profile_big_roots: 0,
@@ -1219,6 +1221,15 @@ impl Solver {
     /// Take ownership of the attached telemetry publisher (used by portfolio worker 0).
     pub(crate) fn take_telemetry(&mut self) -> Option<VisualisPublisher> {
         self.telemetry.take()
+    }
+
+    /// Mark this worker as initialized from a pre-fork simplified CSR snapshot
+    /// (which already ran SCC, congruence, factoring, and round-1 BVE at level 0).
+    pub(crate) fn mark_post_prefork(&mut self) {
+        self.post_prefork = true;
+        let g2 = self.cfg.gear2_conflict_threshold;
+        self.factor_limit = self.factor_limit.max(g2.max(15_000));
+        self.bve_limit = self.bve_limit.max(g2.max(10_000));
     }
 
     /// Attach a shared portfolio [`ClauseHub`] to this worker.
