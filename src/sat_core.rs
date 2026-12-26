@@ -832,6 +832,18 @@ pub struct Solver {
     pub(crate) sub_next_round: u64,
     pub(crate) tr_backoff: u64,
     pub(crate) tr_next_round: u64,
+    pub(crate) probe_backoff: u64,
+    pub(crate) probe_next_round: u64,
+    pub(crate) viv_backoff: u64,
+    pub(crate) sub_bin_cursor: usize,
+    pub(crate) sub_bin_cursor_nvars: usize,
+    pub(crate) probe_stamp: Vec<u32>,
+    pub(crate) probe_stamp_cur: u32,
+    pub(crate) probe_dom_parent: Vec<u32>,
+    pub(crate) probe_dom_depth: Vec<u32>,
+    pub(crate) probe_trail_pos: Vec<usize>,
+    pub(crate) probe_cone_mark: Vec<u32>,
+    pub(crate) probe_cone_stamp: u32,
     pub(crate) compact_arena_scratch: Vec<u32>,
     pub(crate) compact_refs_scratch: Vec<u32>,
     pub(crate) compact_tmp_scratch: Vec<u32>,
@@ -1045,6 +1057,18 @@ impl Solver {
             sub_next_round: 0,
             tr_backoff: 1,
             tr_next_round: 0,
+            probe_backoff: 1,
+            probe_next_round: 0,
+            viv_backoff: 1,
+            sub_bin_cursor: 0,
+            sub_bin_cursor_nvars: 0,
+            probe_stamp: Vec::new(),
+            probe_stamp_cur: 0,
+            probe_dom_parent: Vec::new(),
+            probe_dom_depth: Vec::new(),
+            probe_trail_pos: Vec::new(),
+            probe_cone_mark: Vec::new(),
+            probe_cone_stamp: 0,
             compact_arena_scratch: Vec::new(),
             compact_refs_scratch: Vec::new(),
             compact_tmp_scratch: Vec::with_capacity(64),
@@ -2796,7 +2820,7 @@ impl Solver {
     }
 
     #[inline]
-    fn detach_watch(&mut self, lit: u32, cref: u32) {
+    pub(crate) fn detach_watch(&mut self, lit: u32, cref: u32) {
         let ws = &mut self.watches[(lit ^ 1) as usize];
         if let Some(pos) = ws.iter().position(|w| w.cref == cref) {
             ws.swap_remove(pos);

@@ -421,27 +421,38 @@ impl Solver {
         let t2 = std::time::Instant::now();
 
         let hbr_before = self.probe_hbr;
-        self.inproc_probe_hbr();
-        if !self.ok {
-            return;
-        }
-        if self.propagate().is_some() {
-            self.ok = false;
-            return;
-        }
+        let probe_units_before = self.probe_units;
         let mut need_compact = merged > 0;
-        // If the most recent probing round derived level-0 units AND added binary edges
-        // early in search, run a fast follow-up SCC pass. Skip on unproductive rounds.
-        if self.last_probe_units > 0 && self.probe_hbr > hbr_before && self.inproc_rounds < 8 {
-            let m2 = self.inproc_tarjan_scc();
+        if self.inproc_rounds < 4 || self.inproc_rounds >= self.probe_next_round {
+            self.inproc_probe_hbr();
             if !self.ok {
                 return;
             }
-            if m2 > 0 {
-                need_compact = true;
-                if self.propagate().is_some() {
-                    self.ok = false;
+            if self.propagate().is_some() {
+                self.ok = false;
+                return;
+            }
+            if self.inproc_rounds >= 4 {
+                if self.probe_units > probe_units_before || self.probe_hbr > hbr_before {
+                    self.probe_backoff = 1;
+                } else {
+                    self.probe_backoff = (self.probe_backoff * 2).min(8);
+                }
+                self.probe_next_round = self.inproc_rounds + self.probe_backoff;
+            }
+            // If the most recent probing round derived level-0 units AND added binary edges
+            // early in search, run a fast follow-up SCC pass. Skip on unproductive rounds.
+            if self.last_probe_units > 0 && self.probe_hbr > hbr_before && self.inproc_rounds < 8 {
+                let m2 = self.inproc_tarjan_scc();
+                if !self.ok {
                     return;
+                }
+                if m2 > 0 {
+                    need_compact = true;
+                    if self.propagate().is_some() {
+                        self.ok = false;
+                        return;
+                    }
                 }
             }
         }
@@ -1134,13 +1145,18 @@ impl Solver {
         let max_hbr = if self.conflicts == 0 { 64usize } else { 64usize };
         let mut hbr_added = 0usize;
 
-        let mut probe_stamp = vec![0u32; 2 * self.n_vars];
-        let mut cur_stamp = 0u32;
-        let mut dom_parent = vec![0u32; self.n_vars];
-        let mut dom_depth = vec![0u32; self.n_vars];
-        let mut trail_pos = vec![0usize; self.n_vars];
-        let mut cone_mark = vec![0u32; self.n_vars];
-        let mut cone_stamp = 0u32;
+        let mut probe_stamp = std::mem::take(&mut self.probe_stamp);
+        probe_stamp.resize(2 * self.n_vars, 0);
+        let mut cur_stamp = self.probe_stamp_cur;
+        let mut dom_parent = std::mem::take(&mut self.probe_dom_parent);
+        dom_parent.resize(self.n_vars, 0);
+        let mut dom_depth = std::mem::take(&mut self.probe_dom_depth);
+        dom_depth.resize(self.n_vars, 0);
+        let mut trail_pos = std::mem::take(&mut self.probe_trail_pos);
+        trail_pos.resize(self.n_vars, 0);
+        let mut cone_mark = std::mem::take(&mut self.probe_cone_mark);
+        cone_mark.resize(self.n_vars, 0);
+        let mut cone_stamp = self.probe_cone_stamp;
         let mut lvl0_ids: Vec<u64> = Vec::with_capacity(16);
         let mut cone_pos: Vec<usize> = Vec::with_capacity(64);
         let mut hint_buf: Vec<u64> = Vec::with_capacity(64);
@@ -1152,6 +1168,7 @@ impl Solver {
         // `(unit_lit, hints_from_neg_probe)` for double-lookahead under PROOF == true.
         let mut common_neg_hints: Vec<(u32, Vec<u64>)> = Vec::new();
 
+        'probe: {
         for v in cands {
             if !self.ok || self.propagations - start_props >= prop_budget {
                 break;
@@ -1312,7 +1329,7 @@ impl Solver {
                             self.log_level0_props_and_conflict(pre, Some(&cfl0));
                         }
                         self.ok = false;
-                        return;
+                        break 'probe;
                     }
                     if PROOF && self.trail.len() > pre {
                         self.log_level0_props_and_conflict(pre, None);
@@ -1519,7 +1536,7 @@ impl Solver {
                             self.log_level0_props_and_conflict(pre, Some(&cfl0));
                         }
                         self.ok = false;
-                        return;
+                        break 'probe;
                     }
                     if PROOF && self.trail.len() > pre {
                         self.log_level0_props_and_conflict(pre, None);
@@ -1676,7 +1693,7 @@ impl Solver {
                                 }
                                 self.lrat_empty_emitted = true;
                                 self.ok = false;
-                                return;
+                                break 'probe;
                             }
                             0 => {
                                 let Some((_, pos_h)) = pos_proofs.iter().find(|&&(q, _)| q == u)
@@ -1707,7 +1724,7 @@ impl Solver {
                                 if let Some(cfl0) = self.propagate() {
                                     self.log_level0_props_and_conflict(pre, Some(&cfl0));
                                     self.ok = false;
-                                    return;
+                                    break 'probe;
                                 }
                                 if self.trail.len() > pre {
                                     self.log_level0_props_and_conflict(pre, None);
@@ -1721,14 +1738,14 @@ impl Solver {
                         match self.eval(u) {
                             -1 => {
                                 self.ok = false;
-                                return;
+                                break 'probe;
                             }
                             0 => {
                                 self.probe_units += 1;
                                 self.enqueue(u, Reason::DECISION);
                                 if self.propagate().is_some() {
                                     self.ok = false;
-                                    return;
+                                    break 'probe;
                                 }
                             }
                             _ => {}
@@ -1736,6 +1753,17 @@ impl Solver {
                     }
                 }
             }
+        }
+        } // 'probe
+        self.probe_stamp = probe_stamp;
+        self.probe_stamp_cur = cur_stamp;
+        self.probe_dom_parent = dom_parent;
+        self.probe_dom_depth = dom_depth;
+        self.probe_trail_pos = trail_pos;
+        self.probe_cone_mark = cone_mark;
+        self.probe_cone_stamp = cone_stamp;
+        if !self.ok {
+            return;
         }
         if !PROOF {
             let gained = self.probe_units.saturating_sub(units_before);
@@ -1860,8 +1888,9 @@ impl Solver {
         }
 
         let allow_irred = self.conflicts >= 8000;
-        let viv_tier1 = self.tier1[0];
-        let viv_tier2 = self.tier2[0];
+        let mode = self.stable as usize;
+        let viv_tier1 = self.tier1[mode];
+        let viv_tier2 = self.tier2[mode];
         let mut cands: Vec<(u8, u16, u32, u32)> = Vec::new();
         for &cref in &self.clause_refs {
             let base = cref as usize;
@@ -1913,12 +1942,16 @@ impl Solver {
             (delta_props / 12).clamp(30_000, 150_000)
         };
         let start_props = self.propagations;
+        let str_before = self.viv_strengthened;
+        let del_before = self.viv_deleted;
+        let units_before = self.viv_units;
         let mut lits = Vec::with_capacity(64);
         let mut kept = Vec::with_capacity(64);
         let mut implied_buf = Vec::with_capacity(64);
         let mut seeds_buf = Vec::with_capacity(64);
         let mut trace_stack = Vec::with_capacity(32);
         let mut trace_cols = Vec::with_capacity(32);
+        let mut deleted_crefs: Vec<(u32, u32, u32)> = Vec::new();
         let mut any_deleted = false;
 
         for &(_, _, _, cref) in &cands {
@@ -1950,12 +1983,15 @@ impl Solver {
                 }
             }
             if sat0 {
+                let d0 = self.arena[start];
+                let d1 = self.arena[start + 1];
                 self.arena[base + 1] |= FLAG_DELETED;
                 self.dirty_deleted_words += CLAUSE_HDR_WORDS + len;
                 if is_learnt {
                     self.learnt_live -= 1;
                 }
                 self.viv_deleted += 1;
+                deleted_crefs.push((cref, d0, d1));
                 any_deleted = true;
                 continue;
             }
@@ -2045,10 +2081,13 @@ impl Solver {
                 if implied_buf.len() >= len {
                     // Clause is redundant w.r.t. F \ {C}: delete ONLY if learnt.
                     if is_learnt {
+                        let d0 = self.arena[start];
+                        let d1 = self.arena[start + 1];
                         self.arena[base + 1] |= FLAG_DELETED;
                         self.dirty_deleted_words += CLAUSE_HDR_WORDS + len;
                         self.learnt_live -= 1;
                         self.viv_deleted += 1;
+                        deleted_crefs.push((cref, d0, d1));
                         any_deleted = true;
                     }
                     continue;
@@ -2061,12 +2100,15 @@ impl Solver {
             };
 
             // Strictly shorter clause: safely replace C.
+            let d0 = self.arena[start];
+            let d1 = self.arena[start + 1];
             self.arena[base + 1] |= FLAG_DELETED;
             self.dirty_deleted_words += CLAUSE_HDR_WORDS + len;
             if is_learnt {
                 self.learnt_live -= 1;
             }
             self.viv_strengthened += 1;
+            deleted_crefs.push((cref, d0, d1));
             any_deleted = true;
 
             match new_lits.len() {
@@ -2111,13 +2153,35 @@ impl Solver {
         }
 
         if any_deleted {
-            self.compact_clauses_level0();
-            if !self.ok || self.propagate().is_some() {
-                self.ok = false;
-                return;
+            let need_full_compact = self.dirty_deleted_words.saturating_mul(5) >= self.arena.len()
+                || self.trail.len() != self.dirty_lvl0_trail
+                || deleted_crefs.len() >= 64;
+            if need_full_compact {
+                self.compact_clauses_level0();
+                if !self.ok || self.propagate().is_some() {
+                    self.ok = false;
+                    return;
+                }
+            } else {
+                // Lazy targeted watch detach: safe at level 0 after clearing level-0 reasons.
+                for &lit in &self.trail {
+                    self.vardata[(lit >> 1) as usize].reason = Reason::DECISION;
+                }
+                for (dc, l0, l1) in deleted_crefs {
+                    self.detach_watch(l0, dc);
+                    self.detach_watch(l1, dc);
+                }
             }
         }
 
+        let viv_yield = self.viv_strengthened > str_before
+            || self.viv_deleted > del_before
+            || self.viv_units > units_before;
+        if viv_yield {
+            self.viv_backoff = 1;
+        } else {
+            self.viv_backoff = (self.viv_backoff * 2).min(8);
+        }
         self.vivify_rounds += 1;
         self.last_viv_props = self.propagations;
         let base_delta = if self.vivify_rounds < 4 {
@@ -2125,7 +2189,8 @@ impl Solver {
         } else {
             4000 + (self.vivify_rounds * 1000).min(12_000)
         };
-        let delta = (base_delta as f64 * self.cfg.inproc_scale) as u64;
+        let delta = ((base_delta.saturating_mul(self.viv_backoff)).min(96_000) as f64
+            * self.cfg.inproc_scale) as u64;
         self.vivify_limit = self.conflicts + delta.max(500);
     }
 
@@ -2185,19 +2250,28 @@ impl Solver {
             }
         }
 
-        // Pre-build 64-byte-aligned signature blocks ONCE per variable (eliminates thousands of rebuilds).
-        let mut occ_blocks: Vec<Vec<AlignedSigBlock>> = vec![Vec::new(); self.n_vars];
+        // Pre-build 64-byte-aligned signature blocks in a single flat CSR slab (zero per-var allocs).
+        let mut occ_block_off: Vec<usize> = Vec::with_capacity(self.n_vars + 1);
+        let mut total_blocks = 0usize;
+        occ_block_off.push(0);
+        for v in 0..self.n_vars {
+            let len = occ_list[v].len();
+            if len > 0 {
+                total_blocks += (len + 7) / 8;
+            }
+            occ_block_off.push(total_blocks);
+        }
+        let mut occ_blocks_slab: Vec<AlignedSigBlock> =
+            vec![AlignedSigBlock::default(); total_blocks];
         for v in 0..self.n_vars {
             let occ = &occ_list[v];
             if occ.is_empty() {
                 continue;
             }
-            let nb = (occ.len() + 7) / 8;
-            let mut blks = vec![AlignedSigBlock::default(); nb];
+            let base = occ_block_off[v];
             for (i, &cidx) in occ.iter().enumerate() {
-                blks[i / 8].0[i & 7] = active_sigs[cidx as usize];
+                occ_blocks_slab[base + (i / 8)].0[i & 7] = active_sigs[cidx as usize];
             }
-            occ_blocks[v] = blks;
         }
 
         let mut lit_mark = vec![0u8; 2 * self.n_vars];
@@ -2205,12 +2279,23 @@ impl Solver {
         let mut a_lits = Vec::with_capacity(32);
 
         // Pass A: binary clauses subsuming / self-subsuming long clauses via rarest variable's occ list.
+        // Uses a persistent round-robin literal cursor so large CNFs cover all variables over rounds.
         let mut bin_checked = 0usize;
         let max_bin_checks = 4096usize;
-        for p in 0..(2 * self.n_vars) as u32 {
-            if bin_checked >= max_bin_checks || !self.ok {
-                break;
+        let n_lits = 2 * self.n_vars;
+        if self.sub_bin_cursor_nvars != self.n_vars || self.sub_bin_cursor >= n_lits {
+            self.sub_bin_cursor = 0;
+            self.sub_bin_cursor_nvars = self.n_vars;
+        }
+        let mut p_idx = self.sub_bin_cursor;
+        let mut visited = 0usize;
+        while visited < n_lits && bin_checked < max_bin_checks && self.ok {
+            let p = p_idx as u32;
+            p_idx += 1;
+            if p_idx == n_lits {
+                p_idx = 0;
             }
+            visited += 1;
             let a = p ^ 1;
             let va = (a >> 1) as usize;
             if self.eliminated[va] || self.values[a as usize] != 0 {
@@ -2235,7 +2320,12 @@ impl Solver {
                 bin_checked += 1;
                 let sig_a = (1u64 << (va & 63)) | (1u64 << (vb & 63));
                 matches.clear();
-                screen_subsumption_blocks(sig_a, &occ_blocks[pick_v], occ.len(), &mut matches);
+                screen_subsumption_blocks(
+                    sig_a,
+                    &occ_blocks_slab[occ_block_off[pick_v]..occ_block_off[pick_v + 1]],
+                    occ.len(),
+                    &mut matches,
+                );
                 if matches.is_empty() {
                     continue;
                 }
@@ -2259,6 +2349,7 @@ impl Solver {
                 lit_mark[(b ^ 1) as usize] = 0;
             }
         }
+        self.sub_bin_cursor = p_idx;
 
         // Pass B: short long-clauses (len <= 8) subsuming / self-subsuming longer clauses.
         let mut order: Vec<usize> = (0..n_active)
@@ -2299,7 +2390,12 @@ impl Solver {
 
             let sig_a = active_sigs[a_idx];
             matches.clear();
-            screen_subsumption_blocks(sig_a, &occ_blocks[best_v], occ.len(), &mut matches);
+            screen_subsumption_blocks(
+                sig_a,
+                &occ_blocks_slab[occ_block_off[best_v]..occ_block_off[best_v + 1]],
+                occ.len(),
+                &mut matches,
+            );
             if matches.len() <= 1 {
                 continue;
             }
@@ -3974,6 +4070,9 @@ impl Solver {
 
                 // 2a. 2-input XOR: (v, a, b), (v, ~a, ~b) and (~v, a, ~b), (~v, ~a, b)
                 'xor2: for i in 0..pos.len() {
+                    if ticks >= tick_limit {
+                        break 'xor2;
+                    }
                     let p1_id = pos[i];
                     let c1 = &clauses[p1_id];
                     if c1.len() != 3 {
@@ -3991,18 +4090,21 @@ impl Solver {
                     if (a >> 1) == (b >> 1) {
                         continue;
                     }
+                    ticks += (pos.len() - i) as u64;
                     let Some(p2_id) = pos[(i + 1)..].iter().copied().find(|&pid| {
                         let c = &clauses[pid];
                         c.len() == 3 && c.contains(&(a ^ 1)) && c.contains(&(b ^ 1))
                     }) else {
                         continue;
                     };
+                    ticks += neg.len() as u64;
                     let Some(n1_id) = neg.iter().copied().find(|&nid| {
                         let c = &clauses[nid];
                         c.len() == 3 && c.contains(&a) && c.contains(&(b ^ 1))
                     }) else {
                         continue;
                     };
+                    ticks += neg.len() as u64;
                     let Some(n2_id) = neg.iter().copied().find(|&nid| {
                         let c = &clauses[nid];
                         c.len() == 3 && c.contains(&(a ^ 1)) && c.contains(&b)
@@ -4041,7 +4143,12 @@ impl Solver {
                 }
 
                 // 2b. ITE: (~s, ~t, v), (s, ~e, v), (~s, t, ~v), (s, e, ~v)
+                // Guard against worst-case O(pos^2 * neg^2) blowup (Kissat 4.0.4 lesson).
+                if ticks < tick_limit && pos.len() * neg.len() <= 256 {
                 'ite: for &p1 in pos {
+                    if ticks >= tick_limit {
+                        break 'ite;
+                    }
                     let c1 = &clauses[p1];
                     if c1.len() != 3 {
                         continue;
@@ -4057,6 +4164,7 @@ impl Solver {
                     for &(ns, nt) in &[(pair[0], pair[1]), (pair[1], pair[0])] {
                         let s = ns ^ 1;
                         let t = nt ^ 1;
+                        ticks += neg.len() as u64;
                         let Some(n1_id) = neg.iter().copied().find(|&nid| {
                             let c = &clauses[nid];
                             c.len() == 3 && c.contains(&ns) && c.contains(&t)
@@ -4064,6 +4172,10 @@ impl Solver {
                             continue;
                         };
                         for &p2 in pos {
+                            if ticks >= tick_limit {
+                                break 'ite;
+                            }
+                            ticks += 1;
                             if p2 == p1 {
                                 continue;
                             }
@@ -4082,6 +4194,7 @@ impl Solver {
                             {
                                 continue;
                             }
+                            ticks += neg.len() as u64;
                             let Some(n2_id) = neg.iter().copied().find(|&nid| {
                                 let c = &clauses[nid];
                                 c.len() == 3 && c.contains(&s) && c.contains(&e)
@@ -4129,17 +4242,22 @@ impl Solver {
                         }
                     }
                 }
+                }
                 if PROOF && found_contra {
                     break;
                 }
 
                 // 2c. 3-input XOR: 4 len-4 clauses in pos and 4 in neg (8-bit truth table)
-                if pos.len() >= 4 && neg.len() >= 4 {
+                if ticks < tick_limit && pos.len() >= 4 && neg.len() >= 4 {
                     'xor3: for &p0 in pos {
+                        if ticks >= tick_limit {
+                            break 'xor3;
+                        }
                         let c0 = &clauses[p0];
                         if c0.len() != 4 {
                             continue;
                         }
+                        ticks += (pos.len() + neg.len()) as u64;
                         let mut vars = [0u32; 3];
                         let mut vi = 0;
                         let mut base_pol = 0u32;
