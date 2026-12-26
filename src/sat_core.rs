@@ -158,10 +158,12 @@ pub struct SolverConfig {
     /// Chronological backtracking threshold (`conflict_lvl - jump_lvl > chrono_threshold`).
     /// Set to `u32::MAX` to disable chronological backtracking.
     pub chrono_threshold: u32,
-    /// Tier-2 LBD retention bound in Stable mode (default: `12`).
+    /// Tier-2 LBD retention bound in Stable mode (default: `12`; initial seed/fallback when `auto_tiers` is enabled).
     pub tier2_lbd_stable: u16,
-    /// Tier-2 LBD retention bound in Focused mode (default: `6`).
+    /// Tier-2 LBD retention bound in Focused mode (default: `8`; initial seed/fallback when `auto_tiers` is enabled).
     pub tier2_lbd_focused: u16,
+    /// Enable Kissat-style dynamic Tier-1 / Tier-2 glue quantile adaptation (50% / 90% of conflict-used learnt clauses).
+    pub auto_tiers: bool,
 }
 
 impl Default for SolverConfig {
@@ -193,6 +195,7 @@ impl Default for SolverConfig {
             chrono_threshold: 100,
             tier2_lbd_stable: 12,
             tier2_lbd_focused: 8,
+            auto_tiers: true,
         }
     }
 }
@@ -797,6 +800,22 @@ pub struct Solver {
     rephase_count: u64,
     luby_idx: u64,
 
+    // Dynamic Kissat-style Tier-1 / Tier-2 glue adaptation (index 0 = Focused, 1 = Stable)
+    pub(crate) used_glue: [[u64; 128]; 2],
+    pub(crate) tier1: [u16; 2],
+    pub(crate) tier2: [u16; 2],
+    glue_interval: u64,
+    next_retier_conflicts: u64,
+
+    // Self-adapting formula profile & inprocessing ROI telemetry
+    pub(crate) profile_computed: bool,
+    pub(crate) profile_bin_ratio: f64,
+    pub(crate) profile_big_roots: usize,
+    pub(crate) last_probe_units: u64,
+    pub(crate) zero_probe_rounds: u32,
+    pub(crate) auto_sweep_probed: bool,
+    pub(crate) auto_sweep_active: bool,
+
     // Phase 2 inprocessing schedules & stats
     pub(crate) inproc_limit: u64,
     pub(crate) inproc_rounds: u64,
@@ -982,6 +1001,18 @@ impl Solver {
             rephase_limit: 1000,
             rephase_count: cfg.rephase_offset,
             luby_idx: 0,
+            used_glue: [[0; 128]; 2],
+            tier1: [2, 2],
+            tier2: [cfg.tier2_lbd_focused.max(2), cfg.tier2_lbd_stable.max(2)],
+            glue_interval: 2,
+            next_retier_conflicts: 2,
+            profile_computed: false,
+            profile_bin_ratio: 0.0,
+            profile_big_roots: 0,
+            last_probe_units: 0,
+            zero_probe_rounds: 0,
+            auto_sweep_probed: false,
+            auto_sweep_active: false,
             inproc_limit: g2,
             inproc_rounds: 0,
             sweep_next_round: 4,
@@ -1952,6 +1983,12 @@ impl Solver {
 
                 self.snapshot_phases();
                 let (jump_level, lbd) = self.analyze::<PROOF>(confl);
+
+                if self.cfg.auto_tiers && self.conflicts > self.next_retier_conflicts {
+                    self.update_tier_limits();
+                    self.glue_interval = (self.glue_interval * 2).min(65_536);
+                    self.next_retier_conflicts = self.conflicts + self.glue_interval;
+                }
 
                 // Chronological backtracking (Nadel & Ryvchin / Kissat):
                 // when `confl_lvl - jump_level > chrono_threshold`, backtrack to `confl_lvl - 1`
@@ -2968,16 +3005,64 @@ impl Solver {
         self.stamp_id
     }
 
+    /// Recompute dynamic Tier-1 (50%) and Tier-2 (90%) glue limits for both modes
+    /// from conflict-used learnt clause LBD histograms (Kissat `tiers.c` algorithm).
+    fn update_tier_limits(&mut self) {
+        if !self.cfg.auto_tiers {
+            return;
+        }
+        for mode in 0..2 {
+            let used = &self.used_glue[mode];
+            let total: u64 = used.iter().sum();
+            if total < 64 {
+                continue;
+            }
+            let def_t2 = if mode == 1 {
+                self.cfg.tier2_lbd_stable
+            } else {
+                self.cfg.tier2_lbd_focused
+            };
+            let t1_lim = (total as f64) * 0.50;
+            let t2_lim = (total as f64) * 0.90;
+            let mut acc: u64 = 0;
+            let mut new_t1: Option<u16> = None;
+            let mut new_t2: Option<u16> = None;
+            for g in 0u16..=127 {
+                acc += used[g as usize];
+                if new_t1.is_none() {
+                    if (acc as f64) >= t1_lim {
+                        new_t1 = Some(g);
+                        if (acc as f64) >= t2_lim {
+                            new_t2 = Some(g);
+                            break;
+                        }
+                    }
+                } else if (acc as f64) >= t2_lim {
+                    new_t2 = Some(g);
+                    break;
+                }
+            }
+            let t1 = new_t1.unwrap_or(2).clamp(2, 6);
+            let t2 = new_t2.unwrap_or(def_t2).clamp(t1.max(6), 16);
+            self.tier1[mode] = t1;
+            self.tier2[mode] = t2;
+        }
+    }
+
     fn bump_clause(&mut self, cref: u32) {
         let base = cref as usize;
         let meta = self.arena[base + 1];
         if !meta_is_learnt(meta) {
             return;
         }
+        let mode = self.stable as usize;
+        let t1 = self.tier1[mode];
         let old_lbd = meta_lbd(meta);
-        let used_bump = if old_lbd <= 2 { 2 } else { 1 };
+        let used_bump = if old_lbd <= t1 { 2 } else { 1 };
         let mut new_meta = meta_set_used(meta, used_bump);
-        if old_lbd <= 2 {
+        if old_lbd <= t1 {
+            // Count Core usage before early return so glue-1/2 frequency is never undercounted.
+            self.used_glue[mode][old_lbd.min(127) as usize] += 1;
             self.arena[base + 1] = new_meta;
             return;
         }
@@ -2992,12 +3077,16 @@ impl Solver {
                 lbd = lbd.saturating_add(1);
             }
         }
-        if lbd < old_lbd {
+        let eff_lbd = if lbd < old_lbd {
             new_meta = meta_set_lbd(new_meta, lbd);
-            if lbd <= 2 {
+            if lbd <= t1 {
                 new_meta = meta_set_used(new_meta, 2);
             }
-        }
+            lbd
+        } else {
+            old_lbd
+        };
+        self.used_glue[mode][eff_lbd.min(127) as usize] += 1;
         self.arena[base + 1] = new_meta;
     }
 
@@ -3530,7 +3619,9 @@ impl Solver {
                     && (len - 1) >= resolvent_other;
                 let is_learnt = meta_is_learnt(meta);
                 let old_lbd = meta_lbd(meta);
-                let update_lbd = is_learnt && old_lbd > 2;
+                let mode = self.stable as usize;
+                let t1 = self.tier1[mode];
+                let update_lbd = is_learnt && old_lbd > t1;
                 let stamp = if update_lbd {
                     let st = self.next_stamp();
                     self.lbd_stamp[cur_lvl as usize] = st;
@@ -3576,14 +3667,18 @@ impl Solver {
                 }
 
                 if is_learnt {
-                    let used_bump = if old_lbd <= 2 { 2 } else { 1 };
+                    let used_bump = if old_lbd <= t1 { 2 } else { 1 };
                     let mut new_meta = meta_set_used(meta, used_bump);
-                    if update_lbd && lbd < old_lbd {
+                    let eff_lbd = if update_lbd && lbd < old_lbd {
                         new_meta = meta_set_lbd(new_meta, lbd);
-                        if lbd <= 2 {
+                        if lbd <= t1 {
                             new_meta = meta_set_used(new_meta, 2);
                         }
-                    }
+                        lbd
+                    } else {
+                        old_lbd
+                    };
+                    self.used_glue[mode][eff_lbd.min(127) as usize] += 1;
                     self.arena[base + 1] = new_meta;
                 }
 
@@ -3788,11 +3883,10 @@ impl Solver {
             self.lrat_del_ids.clear();
         }
         const CORE_BUDGET: usize = 6000;
-        let tier2_lbd: u16 = if self.stable {
-            self.cfg.tier2_lbd_stable
-        } else {
-            self.cfg.tier2_lbd_focused
-        };
+        self.update_tier_limits();
+        let mode = self.stable as usize;
+        let tier1_lbd: u16 = self.tier1[mode];
+        let tier2_lbd: u16 = self.tier2[mode];
         let mut core_cands: Vec<(u8, u32, usize)> = Vec::new();
         let mut cands: Vec<(u16, u32, usize)> = Vec::new();
         for &cref in &self.clause_refs {
@@ -3804,11 +3898,11 @@ impl Solver {
             let lbd = meta_lbd(meta);
             let len = self.arena[base];
             let used = meta_used(meta);
-            if lbd <= 2 {
+            if lbd <= tier1_lbd {
                 if len <= 3 {
-                    continue; // Truly short glue-2 ternary clauses remain permanent
+                    continue; // Truly short core ternary clauses remain permanent
                 }
-                // Decay Core usage counter so stale LBD<=2 clauses are demoted first once
+                // Decay Core usage counter so stale core clauses are demoted first once
                 // Core exceeds CORE_BUDGET (preserving zero regression on short runs).
                 self.arena[base + 1] = meta_set_used(meta, used.saturating_sub(1));
                 core_cands.push((used, len, base));
@@ -3821,13 +3915,14 @@ impl Solver {
             cands.push((lbd, len, base));
         }
         // Bound Core tier size (Kissat/CaDiCaL-style): demote oldest/longest Core clauses
-        // beyond CORE_BUDGET to Tier-2 (lbd=3, used=1) so they get one grace cycle before eviction.
+        // beyond CORE_BUDGET to Tier-2 with one grace cycle before eviction.
         if core_cands.len() > CORE_BUDGET {
             core_cands.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
             let excess = core_cands.len() - CORE_BUDGET;
+            let demote_lbd = (tier1_lbd + 1).min(tier2_lbd);
             for &(_, _, base) in &core_cands[..excess] {
                 let meta = self.arena[base + 1];
-                self.arena[base + 1] = meta_set_lbd(meta_set_used(meta, 1), 3);
+                self.arena[base + 1] = meta_set_lbd(meta_set_used(meta, 1), demote_lbd);
             }
         }
         cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));

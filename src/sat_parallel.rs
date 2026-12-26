@@ -400,7 +400,7 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.enable_sweep = true;
         }
         4 => {
-            // Stable-first, seeded alternating phase, Luby 96, decay 0.97, rephase 3, tier2 12/8.
+            // Stable-first, seeded alternating phase, Luby 96, decay 0.97, rephase 3, fixed tier2 12/8 anchor.
             cfg.initial_stable = true;
             cfg.initial_phase = 0;
             cfg.luby_base = 96;
@@ -411,6 +411,7 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.mode_span_init = 2200;
             cfg.tier2_lbd_stable = 12;
             cfg.tier2_lbd_focused = 8;
+            cfg.auto_tiers = false;
         }
         5 => {
             // Orthogonal reason-side VSIDS/VMTF bumping with tight Glucose restarts, tier2 10/6, sweep.
@@ -460,7 +461,7 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
         }
         // ---- Workers 8..15 (CCD1): complementary fast/deep/non-chrono/stable regimes ----
         8 => {
-            // Focused-first, very fast restarts (8/0.92), Luby 32, decay 0.945, tier2 10/6.
+            // Focused-first, very fast restarts (8/0.92), Luby 32, decay 0.945, fixed tier2 10/6 anchor.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
             cfg.restart_min_confs = 8;
@@ -473,6 +474,7 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.inproc_scale = 0.8;
             cfg.tier2_lbd_stable = 10;
             cfg.tier2_lbd_focused = 6;
+            cfg.auto_tiers = false;
         }
         9 => {
             // Stable-first, positive phase, Luby 80, decay 0.965, patient Glucose, tier2 12/8, sweep.
@@ -522,7 +524,7 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.enable_sweep = true;
         }
         12 => {
-            // Focused-first, seeded phase, Luby 100, decay 0.96, lighter inproc, tier2 10/6.
+            // Focused-first, seeded phase, Luby 100, decay 0.96, lighter inproc, fixed tier2 10/6 anchor.
             cfg.initial_stable = false;
             cfg.initial_phase = 0;
             cfg.restart_min_confs = 20;
@@ -535,6 +537,7 @@ pub fn diversify_config(base: SolverConfig, tid: usize) -> SolverConfig {
             cfg.gear2_conflict_threshold = 1900;
             cfg.tier2_lbd_stable = 10;
             cfg.tier2_lbd_focused = 6;
+            cfg.auto_tiers = false;
         }
         13 => {
             // Stable-first, positive phase, Luby 140, decay 0.99, patient Glucose, tier2 12/8, sweep.

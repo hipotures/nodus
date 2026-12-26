@@ -653,7 +653,18 @@ impl Solver {
         self.run_sweep_impl::<false>()
     }
 
+    /// Run a single bounded sweep round capped at `max_roots` neighborhoods (used for
+    /// auto-probing sweeping during search without committing to ongoing sweep cost).
+    pub(crate) fn run_sweep_bounded(&mut self, max_roots: usize) -> usize {
+        self.run_sweep_impl_inner::<false>(max_roots)
+    }
+
     pub(crate) fn run_sweep_impl<const PROOF: bool>(&mut self) -> usize {
+        let max_roots = if self.conflicts == 0 { 10usize } else { 12usize };
+        self.run_sweep_impl_inner::<PROOF>(max_roots)
+    }
+
+    fn run_sweep_impl_inner<const PROOF: bool>(&mut self, max_roots: usize) -> usize {
         debug_assert_eq!(self.decision_level(), 0);
         if !self.ok {
             return 0;
@@ -670,7 +681,6 @@ impl Solver {
             self.log_level0_props_and_conflict(pre_len0, None);
         }
 
-        let max_roots = if self.conflicts == 0 { 10usize } else { 12usize };
         let max_local_vars = 96usize;
         let max_local_clauses = 384usize;
         let query_ticks = 1500u64;

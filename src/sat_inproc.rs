@@ -326,6 +326,33 @@ impl Solver {
         self.learnt_live = live_learnt;
     }
 
+    /// Compute lightweight structural formula features once at Gear-2 entry to drive
+    /// automatic probing/HBR and sweep gating without manual CLI flags.
+    pub(crate) fn compute_formula_profile(&mut self) {
+        let mut big_roots = 0usize;
+        for v in 0..self.n_vars {
+            if self.eliminated[v] || self.values[v << 1] != 0 {
+                continue;
+            }
+            let out_p = self.bin_watches[v << 1].len();
+            let out_n = self.bin_watches[(v << 1) | 1].len();
+            if (out_p > 0 && out_n == 0) || (out_n > 0 && out_p == 0) {
+                big_roots += 1;
+            }
+        }
+        let mut irred_long = 0usize;
+        for &cref in &self.clause_refs {
+            let meta = self.arena[cref as usize + 1];
+            if !meta_is_deleted(meta) && !meta_is_learnt(meta) {
+                irred_long += 1;
+            }
+        }
+        let total = self.bin_clause_count + irred_long;
+        self.profile_bin_ratio = (self.bin_clause_count as f64) / (total.max(1) as f64);
+        self.profile_big_roots = big_roots;
+        self.profile_computed = true;
+    }
+
     /// Run BIG (SCC + transitive reduction + probing) and AVX-512 subsumption/SSR.
     pub(crate) fn run_big_and_subsumption(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
@@ -346,6 +373,10 @@ impl Solver {
         }
         let t1 = std::time::Instant::now();
 
+        if !self.profile_computed {
+            self.compute_formula_profile();
+        }
+
         let tr = self.inproc_transitive_reduction();
         let t2 = std::time::Instant::now();
 
@@ -358,9 +389,9 @@ impl Solver {
             self.ok = false;
             return;
         }
-        // If probing derived level-0 units or added binary edges when SCC is productive,
-        // run a fast follow-up SCC pass. Skip on routine HBR-only rounds to avoid 70+ extra passes.
-        if self.probe_units > 0 && self.probe_hbr > hbr_before && self.inproc_rounds < 8 {
+        // If the most recent probing round derived level-0 units AND added binary edges
+        // early in search, run a fast follow-up SCC pass. Skip on unproductive rounds.
+        if self.last_probe_units > 0 && self.probe_hbr > hbr_before && self.inproc_rounds < 8 {
             let m2 = self.inproc_tarjan_scc();
             if !self.ok {
                 return;
@@ -378,9 +409,26 @@ impl Solver {
                 return;
             }
         }
-        // Adaptive zero-waste gating for local SAT-sweeping when enabled during search.
-        // Re-runs immediately after a productive round and exponentially backs off (up to 16) when idle.
-        if self.cfg.enable_sweep && self.inproc_rounds >= self.sweep_next_round {
+        // Auto-probe a single bounded sweep round on high-binary CNFs during search (`!PROOF`),
+        // activating adaptive-backoff sweeping only if it yields equivalences/units.
+        if !self.cfg.enable_sweep
+            && !self.auto_sweep_probed
+            && self.profile_bin_ratio >= 0.40
+            && self.inproc_rounds == 2
+        {
+            self.auto_sweep_probed = true;
+            let found = self.run_sweep_bounded(8);
+            if !self.ok {
+                return;
+            }
+            if found > 0 {
+                self.auto_sweep_active = true;
+                self.sweep_backoff = 1;
+                self.sweep_next_round = self.inproc_rounds + 1;
+            }
+        } else if (self.cfg.enable_sweep || self.auto_sweep_active)
+            && self.inproc_rounds >= self.sweep_next_round
+        {
             let found = self.run_sweep();
             if !self.ok {
                 return;
@@ -933,11 +981,24 @@ impl Solver {
             self.log_level0_props_and_conflict(pre_len0, None);
         }
 
-        // In search mode (`!PROOF && self.conflicts > 0`), prioritize top VSIDS variables
-        // (matching `b950838` `128`-cand / `80k` budget). In level-0 / PROOF mode, mix BIG
-        // root/backbone candidates with activity candidates.
-        let mut cands: Vec<u32> = Vec::with_capacity(if PROOF || self.conflicts == 0 { 160 } else { 128 });
-        if PROOF || self.conflicts == 0 {
+        if !PROOF && !self.profile_computed {
+            self.compute_formula_profile();
+        }
+        // Adaptive probing mode:
+        // - Always use full BIG-root + dominator HBR in PROOF and level-0 modes.
+        // - During search (`!PROOF && conflicts > 0`), use BIG-root + dominator HBR while
+        //   BIG roots exist and probing is early or yielding units; decay automatically to
+        //   lightweight VSIDS-only root-anchored HBR once 2 rounds yield zero units.
+        let use_dom_hbr = PROOF
+            || self.conflicts == 0
+            || (self.profile_big_roots > 0
+                && (self.inproc_rounds < 2
+                    || self.last_probe_units > 0
+                    || (self.conflicts < 10_000 && self.zero_probe_rounds < 2)));
+        let units_before = self.probe_units;
+
+        let mut cands: Vec<u32> = Vec::with_capacity(if use_dom_hbr { 160 } else { 128 });
+        if use_dom_hbr {
             let mut root_cands: Vec<(usize, u32)> = Vec::new();
             let mut act_cands: Vec<u32> = Vec::new();
             for v in 0..self.n_vars as u32 {
@@ -1114,7 +1175,7 @@ impl Solver {
                         let cref = r.payload();
                         let base = cref as usize;
                         let len = self.arena[base] as usize;
-                        if PROOF || self.conflicts == 0 {
+                        if use_dom_hbr {
                             let start = base + CLAUSE_HDR_WORDS;
                             let mut dom = u32::MAX;
                             for k in 1..len {
@@ -1291,7 +1352,7 @@ impl Solver {
                         let cref = r.payload();
                         let base = cref as usize;
                         let len = self.arena[base] as usize;
-                        if PROOF || self.conflicts == 0 {
+                        if use_dom_hbr {
                             let start = base + CLAUSE_HDR_WORDS;
                             let mut dom = u32::MAX;
                             for k in 1..len {
@@ -1563,6 +1624,15 @@ impl Solver {
                 }
             }
         }
+        if !PROOF {
+            let gained = self.probe_units.saturating_sub(units_before);
+            self.last_probe_units = gained;
+            if gained > 0 {
+                self.zero_probe_rounds = 0;
+            } else {
+                self.zero_probe_rounds = self.zero_probe_rounds.saturating_add(1);
+            }
+        }
     }
 
     /// Backtrack cleanly to `target_level` without perturbing `saved_phase`.
@@ -1671,6 +1741,8 @@ impl Solver {
         }
 
         let allow_irred = self.conflicts >= 8000;
+        let viv_tier1 = self.tier1[0];
+        let viv_tier2 = self.tier2[0];
         let mut cands: Vec<(u8, u16, u32, u32)> = Vec::new();
         for &cref in &self.clause_refs {
             let base = cref as usize;
@@ -1681,7 +1753,7 @@ impl Solver {
             }
             let learnt = meta_is_learnt(meta);
             if learnt {
-                if meta_lbd(meta) > 6 {
+                if meta_lbd(meta) > viv_tier2 {
                     continue;
                 }
                 cands.push((0, meta_lbd(meta), len, cref));
@@ -1697,7 +1769,7 @@ impl Solver {
                 let meta = self.arena[base + 1];
                 let len = self.arena[base];
                 if !meta_is_deleted(meta)
-                    && (!meta_is_learnt(meta) || (meta_lbd(meta) <= 2 && len <= 8))
+                    && (!meta_is_learnt(meta) || (meta_lbd(meta) <= viv_tier1 && len <= 8))
                 {
                     self.arena[base + 1] = meta & !FLAG_VIVIFIED;
                 }
