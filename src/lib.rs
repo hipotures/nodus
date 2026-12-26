@@ -6,6 +6,7 @@ pub mod sat_inproc;
 pub mod sat_parallel;
 pub mod sat_proof;
 pub mod sat_sweep;
+pub mod sat_sym;
 pub mod sat_telemetry;
 pub mod sat_xor;
 

@@ -211,10 +211,12 @@ fn main() {
     let use_portfolio = threads > 1 && lrat_path.is_none();
     let (status, st, model_vals): (SolveStatus, nodus::SolverStats, Vec<Option<bool>>) =
         if use_portfolio {
+            let mut base_config = SolverConfig::default();
+            base_config.enable_sym_break = true;
             let pcfg = PortfolioConfig {
                 threads,
                 pin,
-                base_config: SolverConfig::default(),
+                base_config,
             };
             let mut ps = PortfolioSolver::new(inst.n_vars, pcfg);
             if let Some(pub_) = telemetry.take() {
@@ -250,7 +252,13 @@ fn main() {
                     nodus::sat_parallel::pin_current_thread(cpu);
                 }
             }
-            let mut solver = Solver::new(inst.n_vars, SolverConfig::default());
+            let (sym_n_vars, sym_clauses) = if lrat_path.is_none() {
+                let sym = nodus::sat_sym::break_symmetries(inst.n_vars, &inst.clauses);
+                (sym.n_vars, sym.clauses)
+            } else {
+                (inst.n_vars, Vec::new())
+            };
+            let mut solver = Solver::new(sym_n_vars, SolverConfig::default());
             if let Some(ref lp) = lrat_path {
                 let f = match File::create(lp) {
                     Ok(f) => f,
@@ -265,6 +273,9 @@ fn main() {
                 solver.attach_telemetry(pub_);
             }
             for cl in &inst.clauses {
+                solver.add_clause(cl);
+            }
+            for cl in &sym_clauses {
                 solver.add_clause(cl);
             }
             let status = solver.solve(budget);

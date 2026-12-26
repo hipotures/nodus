@@ -161,6 +161,9 @@ pub struct SolverConfig {
     pub tier2_lbd_stable: u16,
     /// Tier-2 LBD retention bound in Focused mode (default: `8`; initial seed/fallback when `auto_tiers` is enabled).
     pub tier2_lbd_focused: u16,
+    /// Enable static lex-leader symmetry breaking on standalone one-shot pure-CNF solves.
+    /// Default `false` so incremental `Solver`, assumptions, and LRAT proofs are untouched.
+    pub enable_sym_break: bool,
     /// Enable Kissat-style dynamic Tier-1 / Tier-2 glue quantile adaptation (50% / 90% of conflict-used learnt clauses).
     pub auto_tiers: bool,
 }
@@ -194,6 +197,7 @@ impl Default for SolverConfig {
             chrono_threshold: 100,
             tier2_lbd_stable: 12,
             tier2_lbd_focused: 8,
+            enable_sym_break: false,
             auto_tiers: true,
         }
     }

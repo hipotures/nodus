@@ -1251,6 +1251,25 @@ impl PortfolioSolver {
         self.model.clear();
         let solve_start = std::time::Instant::now();
 
+        // Optional per-solve static symmetry breaking (strictly pure-CNF, non-mutating:
+        // never modifies `self.clauses` or `self.n_vars`, so repeated solves remain sound).
+        let sym_owned = if self.cfg.base_config.enable_sym_break && self.xors.is_empty() {
+            let sym = crate::sat_sym::break_symmetries(self.n_vars, &self.clauses);
+            if sym.clauses.is_empty() {
+                None
+            } else {
+                let mut combined = self.clauses.clone();
+                combined.extend(sym.clauses);
+                Some((sym.n_vars, combined))
+            }
+        } else {
+            None
+        };
+        let (work_n_vars, work_clauses): (usize, &[Vec<Lit>]) = match sym_owned {
+            Some((nv, ref wc)) => (nv, wc.as_slice()),
+            None => (self.n_vars, self.clauses.as_slice()),
+        };
+
         let n_threads = self.cfg.threads.max(1);
         if n_threads == 1 {
             if self.cfg.pin != PinMode::Off {
@@ -1259,8 +1278,8 @@ impl PortfolioSolver {
                     pin_current_thread(cpu);
                 }
             }
-            let mut solver = Solver::new(self.n_vars, self.cfg.base_config);
-            for cl in &self.clauses {
+            let mut solver = Solver::new(work_n_vars, self.cfg.base_config);
+            for cl in work_clauses {
                 solver.add_clause(cl);
             }
             for (vars, rhs) in &self.xors {
@@ -1288,13 +1307,13 @@ impl PortfolioSolver {
         // and can freely exchange learnt clauses over those factored variables.
         let (prefork_master, shared_n_vars, clauses) = if self.cfg.base_config.enable_inproc
             && self.xors.is_empty()
-            && self.clauses.len() >= 2000
+            && work_clauses.len() >= 2000
         {
             let t_pf = std::time::Instant::now();
             let mut mcfg = self.cfg.base_config;
             mcfg.enable_xor = false;
-            let mut master = Solver::new(self.n_vars, mcfg);
-            for cl in &self.clauses {
+            let mut master = Solver::new(work_n_vars, mcfg);
+            for cl in work_clauses {
                 master.add_clause(cl);
             }
             if master.propagate().is_some() {
@@ -1369,7 +1388,7 @@ impl PortfolioSolver {
             let snv = csr.n_vars;
             (Some(master), snv, WorkerInput::Csr(Arc::new(csr)))
         } else {
-            (None, self.n_vars, WorkerInput::Raw(Arc::new(self.clauses.clone())))
+            (None, work_n_vars, WorkerInput::Raw(Arc::new(work_clauses.to_vec())))
         };
 
         let worker_budget = match budget.timeout_ms {
@@ -1568,7 +1587,8 @@ impl PortfolioSolver {
                         self.has_model = true;
                     }
                 } else if status == SolveStatus::Sat {
-                    self.model = model;
+                    let take = orig_n_vars.min(model.len());
+                    self.model = model[..take].to_vec();
                     self.has_model = true;
                 }
                 self.last_stats = st;
