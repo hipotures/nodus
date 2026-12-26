@@ -799,6 +799,7 @@ pub struct Solver {
     reduce_count: u64,
     fast_lbd: f64,
     slow_lbd: f64,
+    focused_confs: u64,
     ema_size: f64,
     confs_since_restart: u64,
     pub(crate) stable: bool,
@@ -1017,6 +1018,7 @@ impl Solver {
             reduce_count: 0,
             fast_lbd: 0.0,
             slow_lbd: 0.0,
+            focused_confs: 0,
             ema_size: 0.0,
             confs_since_restart: 0,
             stable: cfg.initial_stable || cfg.stable_only,
@@ -2097,16 +2099,22 @@ impl Solver {
                     self.has_out_of_order_levels = true;
                 }
 
-                let a_fast = 1.0 / (self.conflicts.min(33) as f64);
-                let a_slow = 1.0 / (self.conflicts.min(10_000) as f64);
-                self.fast_lbd += a_fast * (lbd as f64 - self.fast_lbd);
-                self.slow_lbd += a_slow * (lbd as f64 - self.slow_lbd);
+                // Mode-clean Focused LBD EMAs (Kissat `averages.c`): pause updates during Stable
+                // mode so long Stable phases cannot lift `slow_lbd` and suppress Focused restarts.
+                if !self.stable {
+                    self.focused_confs += 1;
+                    let a_fast = 1.0 / (self.focused_confs.min(33) as f64);
+                    let a_slow = 1.0 / (self.focused_confs.min(10_000) as f64);
+                    self.fast_lbd += a_fast * (lbd as f64 - self.fast_lbd);
+                    self.slow_lbd += a_slow * (lbd as f64 - self.slow_lbd);
+                }
 
                 // Stage short learnt clauses locally (zero mutex during conflict analysis).
                 // Gimsatul adaptive filter: always export units/binaries/tier1; larger clauses
                 // must beat `0.5 * slow_lbd` and `ema_size`. Never export factoring ext vars.
                 if !PROOF && self.clause_hub.is_some() {
-                    self.ema_size += a_slow * (self.learnt.len() as f64 - self.ema_size);
+                    let a_size = 1.0 / (self.conflicts.min(10_000) as f64);
+                    self.ema_size += a_size * (self.learnt.len() as f64 - self.ema_size);
                     if let Some(ref hub) = self.clause_hub {
                         let max_lbd = hub.max_export_lbd;
                         let t1 = self.tier1[self.stable as usize];
@@ -3109,7 +3117,10 @@ impl Solver {
         }
         self.stable = !self.stable;
         self.mode_switches += 1;
-        self.mode_span = ((self.mode_span as f64) * 1.4) as u64 + 500;
+        // Bound mode phase length so late search alternates Focused/Stable like Kissat
+        // instead of locking into 150k-250k conflict Stable runs.
+        let max_span = 20_000u64.max(self.cfg.mode_span_init);
+        self.mode_span = (((self.mode_span as f64) * 1.4) as u64 + 500).min(max_span);
         self.mode_limit = self.conflicts + self.mode_span;
         if self.stable {
             self.luby_idx = 0;
