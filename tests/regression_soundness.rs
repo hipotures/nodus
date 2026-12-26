@@ -857,3 +857,182 @@ fn fuzz_sweep_miter_and_cyclic_circuits_vs_kissat() {
         }
     }
 }
+
+#[test]
+fn bug4_bug5_incremental_xor_and_assumptions_compact_and_wide() {
+    // 1. Compact component (<= 64 vars): incremental add_xor + assumptions + failed core check.
+    let mut s = Solver::new(
+        8,
+        SolverConfig {
+            enable_xor: true,
+            enable_bve: true,
+            enable_factor: true,
+            ..Default::default()
+        },
+    );
+    s.add_xor(&[0, 1, 2], false);
+    s.add_xor(&[1, 2, 3], true); // => 0 ^ 3 = 1
+    assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Sat);
+    let c1 = s.stats().xor_components;
+    assert_eq!(c1, 1);
+
+    // Assumptions forcing 0 = false, 3 = false contradict 0 ^ 3 = 1.
+    let st_assump = s.solve_with_assumptions(&[Lit::neg(0), Lit::neg(3)], SolveBudget::default());
+    assert_eq!(st_assump, SolveStatus::Unsat);
+    let core = s.failed_assumptions();
+    assert!(!core.is_empty(), "expected non-empty failed assumptions core");
+
+    // Incremental add_xor must rebuild cleanly without duplicating xor_components.
+    s.add_xor(&[3, 4, 5], false);
+    let st_sat = s.solve(SolveBudget::default());
+    assert_eq!(st_sat, SolveStatus::Sat);
+    let b = |v: u32| s.value(Lit::pos(v)).unwrap();
+    assert_eq!(b(0) ^ b(1) ^ b(2), false);
+    assert_eq!(b(1) ^ b(2) ^ b(3), true);
+    assert_eq!(b(3) ^ b(4) ^ b(5), false);
+    assert_eq!(s.stats().xor_components, 2); // c1 (1) + 1 fresh rebuilt component (1)
+
+    // 2. Wide component (> 64 vars, exercises AVX-512 AlignedBlock512 slab) with assumptions.
+    let n_wide = 72usize;
+    let mut sw = Solver::new(
+        n_wide,
+        SolverConfig {
+            enable_xor: true,
+            enable_bve: true,
+            enable_factor: true,
+            ..Default::default()
+        },
+    );
+    for i in 0..70u32 {
+        sw.add_xor(&[i, i + 1, i + 2], (i % 3) == 0);
+    }
+    assert_eq!(sw.solve(SolveBudget::default()), SolveStatus::Sat);
+    for i in 0..70u32 {
+        let parity = sw.value(Lit::pos(i)).unwrap()
+            ^ sw.value(Lit::pos(i + 1)).unwrap()
+            ^ sw.value(Lit::pos(i + 2)).unwrap();
+        assert_eq!(parity, (i % 3) == 0, "wide XOR eq {i} violated");
+    }
+    // Add a wide equation tying 0..72 together incrementally, then verify with assumptions.
+    let all_vars: Vec<u32> = (0..n_wide as u32).collect();
+    let expected_rhs = (0..n_wide as u32).fold(false, |acc, v| acc ^ sw.value(Lit::pos(v)).unwrap());
+    sw.add_xor(&all_vars, !expected_rhs);
+    // Note: adding an XOR on 72 vars with opposite parity over the chain may still be SAT
+    // by changing the 2 free variables (v0, v1); verify whatever model is returned satisfies ALL eqs!
+    let st_w2 = sw.solve(SolveBudget::default());
+    if st_w2 == SolveStatus::Sat {
+        for i in 0..70u32 {
+            let parity = sw.value(Lit::pos(i)).unwrap()
+                ^ sw.value(Lit::pos(i + 1)).unwrap()
+                ^ sw.value(Lit::pos(i + 2)).unwrap();
+            assert_eq!(parity, (i % 3) == 0);
+        }
+        let tot = (0..n_wide as u32).fold(false, |acc, v| acc ^ sw.value(Lit::pos(v)).unwrap());
+        assert_eq!(tot, !expected_rhs);
+    }
+}
+
+#[test]
+fn chrono_threshold_1_vs_disabled_differential_fuzz() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/user".into());
+    let kissat = Path::new(&home).join("bin/kissat");
+
+    let mut state = 0xC420_7E57_9A1B_0007u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let mut sat_cnt = 0usize;
+    let mut unsat_cnt = 0usize;
+    for trial in 0..24usize {
+        let n_vars = 28 + (next_u64() as usize) % 24;
+        let sat_planted = (trial & 1) == 0;
+        let planted: Vec<bool> = (0..n_vars).map(|_| (next_u64() & 1) != 0).collect();
+        let mut clauses: Vec<Vec<Lit>> = Vec::new();
+        let n_cl = if sat_planted {
+            (n_vars * 41) / 10
+        } else {
+            (n_vars * 46) / 10
+        };
+        for _ in 0..n_cl {
+            let mut lits = Vec::with_capacity(3);
+            while lits.len() < 3 {
+                let v = (next_u64() as u32) % (n_vars as u32);
+                if !lits.iter().any(|x: &Lit| x.var_idx() == v as usize) {
+                    lits.push(Lit::from_var(v, (next_u64() & 1) != 0));
+                }
+            }
+            if sat_planted && !lits.iter().any(|l| planted[l.var_idx()] ^ l.is_neg()) {
+                let v0 = lits[0].var_idx();
+                lits[0] = Lit::from_var(v0 as u32, !planted[v0]);
+            }
+            clauses.push(lits);
+        }
+
+        let st_chrono = solve_and_verify_1t(
+            n_vars,
+            &clauses,
+            SolverConfig {
+                chrono_threshold: 1,
+                enable_xor: false,
+                seed: 3100 + trial as u64,
+                ..Default::default()
+            },
+            3000,
+        );
+        let st_nono = solve_and_verify_1t(
+            n_vars,
+            &clauses,
+            SolverConfig {
+                chrono_threshold: u32::MAX,
+                enable_xor: false,
+                seed: 3100 + trial as u64,
+                ..Default::default()
+            },
+            3000,
+        );
+        if st_chrono != SolveStatus::Interrupted && st_nono != SolveStatus::Interrupted {
+            assert_eq!(
+                st_chrono, st_nono,
+                "chrono trial {trial}: chrono=1 ({st_chrono:?}) != disabled ({st_nono:?})"
+            );
+        }
+        if kissat.exists() && st_chrono != SolveStatus::Interrupted {
+            let mut dimacs = format!("p cnf {n_vars} {}\n", clauses.len());
+            for cl in &clauses {
+                for &l in cl {
+                    dimacs.push_str(&format!("{} ", l.to_dimacs()));
+                }
+                dimacs.push_str("0\n");
+            }
+            let mut child = Command::new(&kissat)
+                .arg("-q")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(dimacs.as_bytes()).unwrap();
+            let k_st = match child.wait().unwrap().code() {
+                Some(10) => SolveStatus::Sat,
+                Some(20) => SolveStatus::Unsat,
+                _ => SolveStatus::Interrupted,
+            };
+            if k_st != SolveStatus::Interrupted {
+                assert_eq!(st_chrono, k_st, "chrono trial {trial}: nodus != kissat");
+            }
+        }
+        match st_chrono {
+            SolveStatus::Sat => sat_cnt += 1,
+            SolveStatus::Unsat => unsat_cnt += 1,
+            SolveStatus::Interrupted => {}
+        }
+    }
+    assert!(sat_cnt > 0 && unsat_cnt > 0, "sat={sat_cnt}, unsat={unsat_cnt}");
+}

@@ -1586,9 +1586,10 @@ impl Solver {
         }
         self.trail.truncate(limit);
         self.trail_lim.truncate(target_level as usize);
-        self.qhead = limit;
-        self.qhead_bin = limit;
-        self.qhead_xor = limit;
+        debug_assert!(self.qhead >= limit && self.qhead_bin >= limit && self.qhead_xor >= limit);
+        self.qhead = self.qhead.min(limit);
+        self.qhead_bin = self.qhead_bin.min(limit);
+        self.qhead_xor = self.qhead_xor.min(limit);
     }
 
     // -------------------------------------------------------------------------
@@ -2694,23 +2695,17 @@ impl Solver {
         self.bve_eliminated += eliminated_now as u64;
 
         // Remove all binary watches touching any newly eliminated variable.
+        let mut total_entries = 0usize;
         for p in 0..(2 * self.n_vars) as u32 {
             let v = (p >> 1) as usize;
             if elim_set[v] {
-                let removed = self.bin_watches[p as usize].len();
                 self.bin_watches[p as usize].clear();
-                self.bin_clause_count = self.bin_clause_count.saturating_sub(removed);
             } else {
-                let bw = &mut self.bin_watches[p as usize];
-                let before = bw.len();
-                bw.retain(|&other| !elim_set[(other >> 1) as usize]);
-                let diff = before - bw.len();
-                if diff > 0 {
-                    // Each surviving half loses `diff`, wait: `bin_clause_count` is approximate.
-                    let _ = diff;
-                }
+                self.bin_watches[p as usize].retain(|&other| !elim_set[(other >> 1) as usize]);
             }
+            total_entries += self.bin_watches[p as usize].len();
         }
+        self.bin_clause_count = total_entries / 2;
 
         // Mark all arena clauses (original AND learnt) touching any newly eliminated variable deleted.
         for &cref in &self.clause_refs {
@@ -3164,10 +3159,12 @@ impl Solver {
             partner_bucket.push(usize::MAX);
 
             // Mark all m*n matched clauses deleted.
+            // In PROOF mode, defer arena long-clause deletions to `reduce_db_and_compact::<true>`
+            // so each deleted clause ID is emitted exactly once.
             for &(_, ref cids) in &row_cids {
                 for &cid in cids {
                     f_clauses[cid].deleted = true;
-                    if PROOF {
+                    if PROOF && f_clauses[cid].orig_cref >= u32::MAX - 1 {
                         proof_del_ids.push(f_clauses[cid].lrat_id);
                     }
                 }
@@ -4229,6 +4226,50 @@ mod tests {
             s.add_clause(&[Lit::from_var(i, true)]);
         }
         s.add_clause(&[Lit::from_var(3, true)]);
+        assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
+    }
+
+    #[test]
+    fn test_bug1_restore_eliminated_var_preserves_factored_ext_var() {
+        let mut cfg = SolverConfig::default();
+        cfg.enable_factor = true;
+        cfg.enable_bve = true;
+        let mut s = Solver::new(14, cfg);
+        // 4x5 biclique: L = {0..4}, Q = {(4, ~5), (6, ~7), (8, ~9), (10, ~11), (12, ~13)}.
+        for i in 0..4u32 {
+            for j in 0..5u32 {
+                s.add_clause(&[
+                    Lit::pos(i),
+                    Lit::pos(4 + 2 * j),
+                    Lit::neg(5 + 2 * j),
+                ]);
+            }
+        }
+        assert_eq!(s.run_factor(), 1);
+        assert_eq!(s.num_vars(), 14);
+        assert_eq!(s.n_vars, 15);
+        assert_eq!(s.ext_to_int.len(), 14);
+
+        // Freeze every original var except 0 so BVE eliminates ONLY var 0 (whose recon
+        // clause `(0 | x)` references internal extension var `x = 14`).
+        for v in 1..14u32 {
+            s.freeze_var(v);
+        }
+        s.run_bve();
+        assert!(s.eliminated[0], "expected var 0 to be eliminated by BVE");
+
+        // Restoring var 0 must use internal literals and NOT remap `x = 14` or grow `orig_n_vars`.
+        s.freeze_var(0);
+        assert_eq!(s.num_vars(), 14);
+        assert_eq!(s.n_vars, 15);
+        assert_eq!(s.ext_to_int.len(), 14);
+
+        // Force all L false and Q_0 false -> strictly UNSAT only if `x = 14` stayed connected.
+        for i in 0..4u32 {
+            s.add_clause(&[Lit::neg(i)]);
+        }
+        s.add_clause(&[Lit::neg(4)]);
+        s.add_clause(&[Lit::pos(5)]);
         assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
     }
 

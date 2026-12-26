@@ -82,7 +82,7 @@ pub(crate) const EPOCH_IMPORT_LIMIT: usize = 128;
 /// 1. Level-0 units (`len == 1`) — always exported, outside literal budget.
 /// 2. Binary clauses (`len == 2`).
 /// 3. Glue-2 clauses (`LBD == 2`, `len <= 6`).
-/// 4. Glue-3 clauses (`LBD == 3`, `len <= 8`).
+/// 4. Glue-3 clauses (`LBD == 3`, `len <= 6`).
 #[derive(Default)]
 pub(crate) struct ExportBuffer {
     units: Vec<(u32, u64)>,
@@ -1060,8 +1060,16 @@ impl PortfolioSolver {
             }));
         }
 
+        let mut first_panic: Option<Box<dyn std::any::Any + Send + 'static>> = None;
         for h in handles {
-            let _ = h.join();
+            if let Err(payload) = h.join() {
+                if first_panic.is_none() {
+                    first_panic = Some(payload);
+                }
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
         self.telemetry = tel_slot.lock().unwrap().take();
 

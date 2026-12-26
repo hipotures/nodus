@@ -587,6 +587,10 @@ impl Solver {
             return;
         }
         self.xor_initialized = true;
+        // Clear any prior matrices/watches/locations when rebuilding after incremental `add_xor`.
+        if self.has_xor_matrices || !self.xor_matrices.is_empty() {
+            self.clear_xor_engine();
+        }
 
         if self.propagate().is_some() {
             self.ok = false;
@@ -732,6 +736,27 @@ impl Solver {
         }
     }
 
+    /// Clear all active XOR matrices, watches, compact bitmask indices, and level-0
+    /// `Reason::Xor` trail pointers while preserving `explicit_xors`.
+    pub(crate) fn clear_xor_engine(&mut self) {
+        // Clear level-0 reasons so no trail entry retains a dangling `Reason::Xor`.
+        for &lit in &self.trail {
+            if self.vardata[(lit >> 1) as usize].reason.is_xor() {
+                self.vardata[(lit >> 1) as usize].reason = Reason::DECISION;
+            }
+        }
+        self.xor_matrices.clear();
+        for ws in &mut self.xor_watches {
+            ws.clear();
+        }
+        for locs in &mut self.xor_var_locs {
+            locs.clear();
+        }
+        self.in_xor.fill(false);
+        self.has_xor_matrices = false;
+        self.xor_sync_cursor = 0;
+    }
+
     /// Retire redundant extracted-clause XOR matrices at decision level 0 when dynamic
     /// Gauss-Jordan propagation yields low conflict return on high-fanout multi-component
     /// formulas (e.g., dense mux+XOR circuit encodings), unlocking BVE/SCC/chrono.
@@ -750,20 +775,7 @@ impl Solver {
         if self.xor_conflicts.saturating_mul(10) >= elapsed {
             return;
         }
-        // Clear level-0 reasons so no trail entry retains a dangling `Reason::Xor`.
-        for &lit in &self.trail {
-            self.vardata[(lit >> 1) as usize].reason = Reason::DECISION;
-        }
-        self.xor_matrices.clear();
-        for ws in &mut self.xor_watches {
-            ws.clear();
-        }
-        for locs in &mut self.xor_var_locs {
-            locs.clear();
-        }
-        self.in_xor.fill(false);
-        self.has_xor_matrices = false;
-        self.xor_sync_cursor = 0;
+        self.clear_xor_engine();
     }
 
     /// Sync newly enqueued trail literals (`xor_sync_cursor..trail.len()`) into compact
@@ -1142,9 +1154,20 @@ impl Solver {
 
                         for &(gv, xw) in &extra_watches {
                             if gv == vi {
-                                ws.push(xw);
+                                let dup = ws[..j].iter().chain(ws[i..].iter()).any(|e| {
+                                    e.mat_id == xw.mat_id && e.row_id == xw.row_id && e.col == xw.col
+                                });
+                                if !dup {
+                                    ws.push(xw);
+                                }
                             } else {
-                                self.xor_watches[gv].push(xw);
+                                let target = &mut self.xor_watches[gv];
+                                let dup = target.iter().any(|e| {
+                                    e.mat_id == xw.mat_id && e.row_id == xw.row_id && e.col == xw.col
+                                });
+                                if !dup {
+                                    target.push(xw);
+                                }
                             }
                         }
 
@@ -1281,5 +1304,72 @@ impl Solver {
             let lit = if val > 0 { (v << 1) | 1 } else { v << 1 };
             out.push(lit);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sat_core::{Lit, SolveBudget, SolveStatus, SolverConfig};
+
+    #[test]
+    fn test_bug4_incremental_add_xor_no_duplication() {
+        let mut cfg = SolverConfig::default();
+        cfg.enable_xor = true;
+        let mut s = Solver::new(6, cfg);
+        s.add_xor(&[0, 1, 2], false);
+        s.add_xor(&[1, 2, 3], true);
+        assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Sat);
+        let comps_first = s.xor_matrices.len();
+        assert_eq!(comps_first, 1);
+
+        // Adding another XOR and re-solving must clear and rebuild without duplicating matrices/locs.
+        s.add_xor(&[0, 3], false);
+        assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
+        assert_eq!(s.xor_matrices.len(), 0); // contradiction detected in RREF or clean single rebuild
+
+        // Verify SAT -> add_xor -> SAT case has exact single component and no duplicate var_locs.
+        let mut s2 = Solver::new(8, SolverConfig::default());
+        s2.add_xor(&[0, 1, 2], false);
+        s2.add_xor(&[2, 3, 4], true);
+        assert_eq!(s2.solve(SolveBudget::default()), SolveStatus::Sat);
+        s2.add_xor(&[4, 5, 6], false);
+        assert_eq!(s2.solve(SolveBudget::default()), SolveStatus::Sat);
+        assert_eq!(s2.xor_matrices.len(), 1);
+        for locs in &s2.xor_var_locs {
+            let mut sorted = locs.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), locs.len(), "duplicate entry in xor_var_locs");
+        }
+        assert!(s2.value(Lit::pos(0)).is_some());
+    }
+
+    #[test]
+    fn test_bug5_no_duplicate_xor_watches_after_pivoting() {
+        // Dense overlapping GF(2) system forcing frequent pivot elimination and backtracking.
+        let n = 12usize;
+        let mut s = Solver::new(n, SolverConfig { enable_xor: true, ..Default::default() });
+        for i in 0..n as u32 {
+            s.add_xor(&[i, (i + 1) % (n as u32), (i + 3) % (n as u32)], (i & 1) == 0);
+        }
+        // Force a conflicting assignment to trigger backtracking & watch updates.
+        s.add_xor(&[0, 2, 4, 6, 8, 10], true);
+        let _ = s.solve(SolveBudget::default());
+        for (v, ws) in s.xor_watches.iter().enumerate() {
+            for i in 0..ws.len() {
+                for j in (i + 1)..ws.len() {
+                    assert!(
+                        !(ws[i].mat_id == ws[j].mat_id
+                            && ws[i].row_id == ws[j].row_id
+                            && ws[i].col == ws[j].col),
+                        "duplicate XorWatch on var {v}: mat={} row={} col={}",
+                        ws[i].mat_id,
+                        ws[i].row_id,
+                        ws[i].col
+                    );
+                }
+            }
+        }
     }
 }

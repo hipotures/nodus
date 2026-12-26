@@ -73,7 +73,13 @@ fn verify_lrat_strict(
                 let del_id: u64 = t
                     .parse()
                     .map_err(|_| format!("line {}: bad del id '{}'", line_no + 1, t))?;
-                db.remove(&del_id);
+                if db.remove(&del_id).is_none() {
+                    return Err(format!(
+                        "line {}: deleting unknown or already-deleted clause id {}",
+                        line_no + 1,
+                        del_id
+                    ));
+                }
             }
             continue;
         }
@@ -685,6 +691,7 @@ fn test_lrat_probe_failed_literals_and_dominator_hbr() {
             SolverConfig {
                 enable_congruence: false,
                 enable_factor: false,
+                enable_sweep: false,
                 ..Default::default()
             },
         );
@@ -789,6 +796,7 @@ fn test_lrat_sweep_equiv_and_unit_proofs() {
             SolverConfig {
                 enable_congruence: false,
                 enable_factor: false,
+                enable_sweep: true,
                 ..Default::default()
             },
         );
@@ -863,4 +871,167 @@ fn test_lrat_sweep_equiv_and_unit_proofs() {
     cl_xor.push(vec![Lit::neg(y), Lit::neg(a), Lit::neg(p)]);
     let _ = q;
     run_sweep_case("sweep_xor_cancel_miter", 5, &cl_xor, true);
+}
+
+#[test]
+fn test_lrat_bug2_incremental_add_clause_after_factor() {
+    let buf = SharedBuf::default();
+    let mut s = Solver::new(
+        14,
+        SolverConfig {
+            enable_factor: true,
+            enable_congruence: false,
+            enable_sweep: false,
+            ..Default::default()
+        },
+    );
+    s.attach_lrat(LratWriter::new(Box::new(buf.clone())));
+
+    let mut init_clauses: Vec<Vec<Lit>> = Vec::new();
+    // 4x5 biclique: L = {0..4}, Q = {(4, ~5), (6, ~7), (8, ~9), (10, ~11), (12, ~13)}.
+    for i in 0..4u32 {
+        for j in 0..5u32 {
+            let cl = vec![
+                Lit::pos(i),
+                Lit::pos(4 + 2 * j),
+                Lit::neg(5 + 2 * j),
+            ];
+            s.add_clause(&cl);
+            init_clauses.push(cl);
+        }
+    }
+    assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Sat);
+    assert_eq!(s.stats().factored_vars, 1);
+    assert_eq!(s.num_vars(), 14);
+    s.flush_lrat().unwrap();
+    let p1_end = buf.0.lock().unwrap().len();
+
+    // Force all L literals false (forcing the internal factoring extension var x = 14 true).
+    let mut prior_clauses = init_clauses.clone();
+    for i in 0..4u32 {
+        let cl = vec![Lit::neg(i)];
+        s.add_clause(&cl);
+        prior_clauses.push(cl);
+    }
+    // Add external var 14 negated: must NOT collide with internal factoring ext var 14!
+    s.add_clause(&[Lit::neg(14)]);
+    assert_eq!(s.num_vars(), 15);
+    assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Sat);
+    assert_eq!(s.value(Lit::neg(14)), Some(true));
+    for cl in &prior_clauses {
+        assert!(cl.iter().any(|&l| s.value(l) == Some(true)));
+    }
+    s.flush_lrat().unwrap();
+    let p2_end = buf.0.lock().unwrap().len();
+
+    // Now contradict external var 14 -> UNSAT.
+    s.add_clause(&[Lit::pos(14)]);
+    assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
+    s.flush_lrat().unwrap();
+
+    // Strictly check monotonicity and no-double-deletion across all 3 incremental phases,
+    // inserting the incremental clause IDs at the exact points where `add_clause` ran.
+    let all_bytes = buf.0.lock().unwrap().clone();
+    let p1 = String::from_utf8(all_bytes[..p1_end].to_vec()).unwrap();
+    let p2 = String::from_utf8(all_bytes[p1_end..p2_end].to_vec()).unwrap();
+    let p3 = String::from_utf8(all_bytes[p2_end..].to_vec()).unwrap();
+
+    let mut active: std::collections::HashSet<u64> = (1..=(init_clauses.len() as u64)).collect();
+    let mut max_id = init_clauses.len() as u64;
+    let check_phase = |text: &str, active: &mut std::collections::HashSet<u64>, max_id: &mut u64| {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('c') {
+                continue;
+            }
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            let id: u64 = toks[0].parse().unwrap();
+            if toks[1] == "d" {
+                for &t in &toks[2..] {
+                    if t == "0" {
+                        break;
+                    }
+                    let did: u64 = t.parse().unwrap();
+                    assert!(active.remove(&did), "double or unknown LRAT delete {did} in '{line}'");
+                }
+            } else {
+                assert!(id > *max_id, "non-monotonic LRAT id {id} <= {}", *max_id);
+                *max_id = id;
+                active.insert(id);
+            }
+        }
+    };
+
+    check_phase(&p1, &mut active, &mut max_id);
+    // 5 incremental clauses added between solve #1 and solve #2 (`-1..-4`, `-16`).
+    for _ in 0..5 {
+        max_id += 1;
+        active.insert(max_id);
+    }
+    let ext_neg_id = max_id;
+    check_phase(&p2, &mut active, &mut max_id);
+    // 1 incremental clause added between solve #2 and solve #3 (`+16`).
+    max_id += 1;
+    let ext_pos_id = max_id;
+    active.insert(ext_pos_id);
+    check_phase(&p3, &mut active, &mut max_id);
+
+    // Final proof line must derive the empty clause directly from `(ext_neg_id, ext_pos_id)`.
+    let last_line = p3.lines().rev().find(|l| !l.trim().is_empty()).expect("expected empty clause line in p3");
+    let toks: Vec<&str> = last_line.split_whitespace().collect();
+    assert_eq!(toks[1], "0", "expected empty clause in '{last_line}'");
+    let hints: Vec<u64> = toks[2..toks.len() - 1].iter().map(|t| t.parse().unwrap()).collect();
+    assert!(hints.contains(&ext_neg_id) && hints.contains(&ext_pos_id), "unexpected hints {hints:?} for ({ext_neg_id}, {ext_pos_id})");
+}
+
+#[test]
+fn test_lrat_bug6_respects_disable_sweep_and_inproc() {
+    let (a, b, x, y, p) = (0u32, 1u32, 2u32, 3u32, 4u32);
+    let mut cl_xor = Vec::new();
+    push_xor_gate(&mut cl_xor, x, &[a, b]);
+    push_xor_gate(&mut cl_xor, y, &[x, b]);
+    cl_xor.push(vec![Lit::pos(y), Lit::pos(a), Lit::pos(p)]);
+    cl_xor.push(vec![Lit::neg(y), Lit::neg(a), Lit::pos(p)]);
+    cl_xor.push(vec![Lit::pos(y), Lit::pos(a), Lit::neg(p)]);
+    cl_xor.push(vec![Lit::neg(y), Lit::neg(a), Lit::neg(p)]);
+
+    let buf = SharedBuf::default();
+    let mut s = Solver::new(
+        5,
+        SolverConfig {
+            enable_inproc: false,
+            enable_congruence: false,
+            enable_factor: false,
+            enable_sweep: false,
+            ..Default::default()
+        },
+    );
+    s.attach_lrat(LratWriter::new(Box::new(buf.clone())));
+    for cl in &cl_xor {
+        s.add_clause(cl);
+    }
+    assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
+    s.flush_lrat().unwrap();
+    let st = s.stats();
+    assert_eq!(st.swept_units, 0);
+    assert_eq!(st.swept_equivs, 0);
+    assert_eq!(st.probe_units, 0);
+    assert_eq!(st.probe_hbr, 0);
+
+    let proof_text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    verify_lrat_strict(5, &cl_xor, &proof_text)
+        .unwrap_or_else(|e| panic!("strict LRAT failed on bug6 flags test: {e}"));
+    if let Some(ref bin) = lrat_check_bin() {
+        let tmp_cnf = env::temp_dir().join(format!("nodus_bug6_{}.cnf", std::process::id()));
+        let mut dimacs = format!("p cnf 5 {}\n", cl_xor.len());
+        for cl in &cl_xor {
+            for &l in cl {
+                dimacs.push_str(&format!("{} ", l.to_dimacs()));
+            }
+            dimacs.push_str("0\n");
+        }
+        fs::write(&tmp_cnf, dimacs).unwrap();
+        run_external_lrat_check(bin, &tmp_cnf, &proof_text, "bug6_flags");
+        let _ = fs::remove_file(&tmp_cnf);
+    }
 }

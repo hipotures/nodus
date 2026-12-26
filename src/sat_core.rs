@@ -1091,8 +1091,11 @@ impl Solver {
     /// Keeps non-LRAT-logged transforms (`bve`, `xor`, `vivify`, `subsumption`, `scc`) off
     /// while enabling LRAT-certified congruence closure (RUP) and clause factoring (RAT).
     pub fn attach_lrat(&mut self, writer: LratWriter) {
+        assert_eq!(
+            self.next_clause_id, 0,
+            "attach_lrat must be called before add_clause"
+        );
         self.lrat = Some(writer);
-        self.cfg.enable_inproc = false;
         self.cfg.enable_bve = false;
         self.cfg.enable_xor = false;
         self.unit_id.resize(self.n_vars, 0);
@@ -1226,7 +1229,7 @@ impl Solver {
         }
         self.recon_stack = keep;
         for cl in to_readd {
-            self.add_clause(&cl);
+            self.add_clause_internal(&cl);
         }
     }
 
@@ -1333,7 +1336,18 @@ impl Solver {
             mapped_storage = lits.iter().map(|&l| self.map_ext_lit_unchecked(l)).collect();
             &mapped_storage
         };
+        self.add_clause_internal(lits);
+    }
 
+    /// Add a clause whose literals are already in the internal variable namespace
+    /// (never remaps via `ext_to_int` and never grows `orig_n_vars`).
+    fn add_clause_internal(&mut self, lits: &[Lit]) {
+        if !self.ok {
+            return;
+        }
+        if self.decision_level() > 0 {
+            self.backtrack(0);
+        }
         if self.has_eliminated {
             for &l in lits {
                 let r = self.resolve_rep(l.0);
@@ -1587,16 +1601,34 @@ impl Solver {
         if self.decision_level() > 0 {
             self.backtrack(0);
         }
-        let mut max_var = self.n_vars;
-        for &l in lits {
-            let need = l.var_idx() + 1;
-            if need > max_var {
-                max_var = need;
+        let mapped_storage: Vec<Lit>;
+        let lits: &[Lit] = if self.ext_to_int.is_empty() {
+            let mut max_var = self.n_vars;
+            for &l in lits {
+                let need = l.var_idx() + 1;
+                if need > max_var {
+                    max_var = need;
+                }
             }
-        }
-        if max_var > self.n_vars {
-            self.reserve_vars(max_var);
-        }
+            if max_var > self.n_vars {
+                self.reserve_internal_vars(max_var);
+                self.orig_n_vars = self.n_vars;
+            }
+            lits
+        } else {
+            let mut max_ext = self.orig_n_vars;
+            for &l in lits {
+                let need = l.var_idx() + 1;
+                if need > max_ext {
+                    max_ext = need;
+                }
+            }
+            if max_ext > self.orig_n_vars {
+                self.reserve_vars(max_ext);
+            }
+            mapped_storage = lits.iter().map(|&l| self.map_ext_lit_unchecked(l)).collect();
+            &mapped_storage
+        };
 
         self.add_buf.clear();
         for &l in lits {
@@ -1799,13 +1831,17 @@ impl Solver {
                     return SolveStatus::Unsat;
                 }
             }
-            self.run_probe_hbr_impl::<true>();
-            if !self.ok {
-                return SolveStatus::Unsat;
+            if self.cfg.enable_inproc {
+                self.run_probe_hbr_impl::<true>();
+                if !self.ok {
+                    return SolveStatus::Unsat;
+                }
             }
-            self.run_sweep_impl::<true>();
-            if !self.ok {
-                return SolveStatus::Unsat;
+            if self.cfg.enable_sweep {
+                self.run_sweep_impl::<true>();
+                if !self.ok {
+                    return SolveStatus::Unsat;
+                }
             }
         }
         // If explicit `add_xor` constraints were supplied, initialize AVX-512 Gauss-Jordan
@@ -2867,9 +2903,10 @@ impl Solver {
             self.trail.truncate(keep_w);
             self.trail_lim.truncate(target_level as usize);
             // Re-propagate any kept literals that moved into `limit..keep_w`.
-            self.qhead = limit;
-            self.qhead_bin = limit;
-            self.qhead_xor = limit;
+            debug_assert!(self.qhead >= limit && self.qhead_bin >= limit && self.qhead_xor >= limit);
+            self.qhead = self.qhead.min(limit);
+            self.qhead_bin = self.qhead_bin.min(limit);
+            self.qhead_xor = self.qhead_xor.min(limit);
             if target_level == 0 {
                 self.has_out_of_order_levels = false;
             }
@@ -2900,9 +2937,10 @@ impl Solver {
         }
         self.trail.truncate(limit);
         self.trail_lim.truncate(target_level as usize);
-        self.qhead = limit;
-        self.qhead_bin = limit;
-        self.qhead_xor = limit;
+        debug_assert!(self.qhead >= limit && self.qhead_bin >= limit && self.qhead_xor >= limit);
+        self.qhead = self.qhead.min(limit);
+        self.qhead_bin = self.qhead_bin.min(limit);
+        self.qhead_xor = self.qhead_xor.min(limit);
     }
 
     fn switch_mode(&mut self) {
