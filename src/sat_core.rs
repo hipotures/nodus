@@ -3163,7 +3163,11 @@ impl Solver {
             self.trail.truncate(keep_w);
             self.trail_lim.truncate(target_level as usize);
             // Re-propagate any kept literals that moved into `limit..keep_w`.
-            debug_assert!(self.qhead >= limit && self.qhead_bin >= limit && self.qhead_xor >= limit);
+            debug_assert!(
+            self.qhead >= limit
+                && self.qhead_bin >= limit
+                && (!self.has_xor_matrices || self.qhead_xor >= limit)
+        );
             self.qhead = self.qhead.min(limit);
             self.qhead_bin = self.qhead_bin.min(limit);
             self.qhead_xor = self.qhead_xor.min(limit);
@@ -3197,7 +3201,11 @@ impl Solver {
         }
         self.trail.truncate(limit);
         self.trail_lim.truncate(target_level as usize);
-        debug_assert!(self.qhead >= limit && self.qhead_bin >= limit && self.qhead_xor >= limit);
+        debug_assert!(
+            self.qhead >= limit
+                && self.qhead_bin >= limit
+                && (!self.has_xor_matrices || self.qhead_xor >= limit)
+        );
         self.qhead = self.qhead.min(limit);
         self.qhead_bin = self.qhead_bin.min(limit);
         self.qhead_xor = self.qhead_xor.min(limit);

@@ -13,6 +13,7 @@
 
 use crate::sat_core::Lit;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 const MAX_SYM_VARS: usize = 50_000;
 const MAX_SYM_CLAUSES: usize = 250_000;
@@ -20,7 +21,10 @@ const MAX_WL_ROUNDS: usize = 12;
 const MAX_GENERATORS: usize = 64;
 const MAX_LEX_PREFIX: usize = 8;
 const MAX_PAIR_ATTEMPTS: usize = 192;
-const MAX_DFS_NODES_PER_PAIR: usize = 512;
+const MAX_DFS_NODES_PER_PAIR: usize = 48;
+const MAX_TOTAL_DFS_NODES: usize = 256;
+const MAX_CLASS_CONSECUTIVE_MISSES: usize = 4;
+const PHASE2_TIME_BUDGET_MS: u64 = 4;
 
 /// Output of static symmetry breaking over an original variable namespace `0..orig_n_vars`.
 #[derive(Clone, Debug, Default)]
@@ -398,24 +402,35 @@ impl ClauseSet {
         base_n_colors: usize,
         u: usize,
         v: usize,
+        total_nodes: &mut usize,
+        deadline: Instant,
     ) -> Option<Vec<u32>> {
+        if *total_nodes >= MAX_TOTAL_DFS_NODES || Instant::now() >= deadline {
+            return None;
+        }
         let mut c_a = base_colors.to_vec();
         let mut c_b = base_colors.to_vec();
         let uid = base_n_colors as u32;
         c_a[u] = uid;
         c_b[v] = uid;
-        let mut nodes = 0usize;
-        self.dfs_match(&mut c_a, &mut c_b, &mut nodes)
+        let mut pair_nodes = 0usize;
+        self.dfs_match(&mut c_a, &mut c_b, &mut pair_nodes, total_nodes, deadline)
     }
 
     fn dfs_match(
         &self,
         c_a: &mut [u32],
         c_b: &mut [u32],
-        nodes: &mut usize,
+        pair_nodes: &mut usize,
+        total_nodes: &mut usize,
+        deadline: Instant,
     ) -> Option<Vec<u32>> {
-        *nodes += 1;
-        if *nodes > MAX_DFS_NODES_PER_PAIR {
+        *pair_nodes += 1;
+        *total_nodes += 1;
+        if *pair_nodes > MAX_DFS_NODES_PER_PAIR
+            || *total_nodes > MAX_TOTAL_DFS_NODES
+            || ((*total_nodes & 7) == 0 && Instant::now() >= deadline)
+        {
             return None;
         }
         let n_colors = self.coupled_refine(c_a, c_b)?;
@@ -472,14 +487,16 @@ impl ClauseSet {
 
         let uid = n_colors as u32;
         for t in targets {
-            if *nodes >= MAX_DFS_NODES_PER_PAIR {
+            if *pair_nodes >= MAX_DFS_NODES_PER_PAIR || *total_nodes >= MAX_TOTAL_DFS_NODES {
                 break;
             }
             let mut na = c_a.to_vec();
             let mut nb = c_b.to_vec();
             na[a0] = uid;
             nb[t] = uid;
-            if let Some(perm) = self.dfs_match(&mut na, &mut nb, nodes) {
+            if let Some(perm) =
+                self.dfs_match(&mut na, &mut nb, pair_nodes, total_nodes, deadline)
+            {
                 return Some(perm);
             }
         }
@@ -650,22 +667,46 @@ pub fn break_symmetries(n_vars: usize, clauses: &[Vec<Lit>]) -> SymBreakResult {
     }
 
     // Phase 2: bounded coupled individualization-refinement DFS (finds row/column/color swaps).
+    // Strictly bounded by total DFS nodes, consecutive per-class misses, and wall-clock time
+    // so small dense-symmetry graphs never spend more time searching for generators than solving.
+    let phase2_deadline = Instant::now() + Duration::from_millis(PHASE2_TIME_BUDGET_MS);
+    let mut total_dfs_nodes = 0usize;
     for cls in &non_sing {
-        if generators.len() >= MAX_GENERATORS || attempts >= MAX_PAIR_ATTEMPTS {
+        if generators.len() >= MAX_GENERATORS
+            || attempts >= MAX_PAIR_ATTEMPTS
+            || total_dfs_nodes >= MAX_TOTAL_DFS_NODES
+            || Instant::now() >= phase2_deadline
+        {
             break;
         }
         // Try adjacent pairs `(cls[i], cls[i+1])` to expose sparse generators like
         // adjacent pigeon/hole swaps in PHP and color swaps in graph coloring.
         let adj_limit = cls.len().saturating_sub(1).min(48);
+        let mut consecutive_misses = 0usize;
         for i in 0..adj_limit {
-            if generators.len() >= MAX_GENERATORS || attempts >= MAX_PAIR_ATTEMPTS {
+            if generators.len() >= MAX_GENERATORS
+                || attempts >= MAX_PAIR_ATTEMPTS
+                || total_dfs_nodes >= MAX_TOTAL_DFS_NODES
+                || consecutive_misses >= MAX_CLASS_CONSECUTIVE_MISSES
+                || Instant::now() >= phase2_deadline
+            {
                 break;
             }
             let u = cls[i];
             let v = cls[i + 1];
             attempts += 1;
-            if let Some(perm) = cset.find_perm_from_pair(&colors, n_colors, u, v) {
+            if let Some(perm) = cset.find_perm_from_pair(
+                &colors,
+                n_colors,
+                u,
+                v,
+                &mut total_dfs_nodes,
+                phase2_deadline,
+            ) {
                 push_unique_generator(&mut generators, n_vars, perm);
+                consecutive_misses = 0;
+            } else {
+                consecutive_misses += 1;
             }
         }
     }

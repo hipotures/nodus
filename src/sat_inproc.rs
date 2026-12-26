@@ -1175,9 +1175,10 @@ impl Solver {
         // Uses the exact same LRAT proof chain path when `PROOF == true`.
         let use_sel_probe = self.profile_ternary_ratio >= 0.15
             && (self.conflicts == 0
-                || self.inproc_rounds < 4
-                || self.last_probe_units > 0
-                || (self.conflicts < 10_000 && self.zero_probe_rounds < 2));
+                || (self.conflicts >= 20_000
+                    && (self.inproc_rounds < 8
+                        || self.last_probe_units > 0
+                        || self.zero_probe_rounds < 2)));
         let sel_cands = if use_sel_probe {
             self.selector_probe_candidates(16, 16)
         } else {
@@ -1964,7 +1965,11 @@ impl Solver {
         }
         self.trail.truncate(limit);
         self.trail_lim.truncate(target_level as usize);
-        debug_assert!(self.qhead >= limit && self.qhead_bin >= limit && self.qhead_xor >= limit);
+        debug_assert!(
+            self.qhead >= limit
+                && self.qhead_bin >= limit
+                && (!self.has_xor_matrices || self.qhead_xor >= limit)
+        );
         self.qhead = self.qhead.min(limit);
         self.qhead_bin = self.qhead_bin.min(limit);
         self.qhead_xor = self.qhead_xor.min(limit);
