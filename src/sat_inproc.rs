@@ -2546,18 +2546,21 @@ impl Solver {
         let deep_bve = self.bve_rounds >= 1 && self.conflicts >= 4500;
         let trace_bve = std::env::var_os("NODUS_TRACE_BVE").is_some();
 
-        // Snapshot all irredundant clauses (both binary and long) into a flat working table.
+        // Snapshot all irredundant clauses (both binary and long) into a single flat slab.
         // Learnt clauses containing an eliminated variable are simply discarded on compaction.
-        #[derive(Clone)]
+        #[derive(Clone, Copy)]
         struct BveClause {
-            lits: Vec<u32>,
+            off: u32,
+            len: u32,
             deleted: bool,
-            /// Original cref if long, `u32::MAX` if binary, `u32::MAX - 1` if new resolvent.
-            orig_cref: u32,
+            /// `true` if newly generated resolvent (must be re-inserted on commit).
+            is_resolvent: bool,
         }
 
         let mut bve_clauses: Vec<BveClause> =
             Vec::with_capacity(self.clause_refs.len() + self.bin_clause_count);
+        let mut bve_lits: Vec<u32> =
+            Vec::with_capacity(self.arena.len() + self.bin_clause_count.saturating_mul(2));
         let mut pos_occ: Vec<Vec<usize>> = vec![Vec::new(); self.n_vars];
         let mut neg_occ: Vec<Vec<usize>> = vec![Vec::new(); self.n_vars];
 
@@ -2572,10 +2575,14 @@ impl Solver {
                     continue;
                 }
                 let cid = bve_clauses.len();
+                let off = u32::try_from(bve_lits.len()).expect("BVE clause slab overflow");
+                bve_lits.push(a);
+                bve_lits.push(b);
                 bve_clauses.push(BveClause {
-                    lits: vec![a, b],
+                    off,
+                    len: 2,
                     deleted: false,
-                    orig_cref: u32::MAX,
+                    is_resolvent: false,
                 });
                 if (a & 1) == 0 {
                     pos_occ[(a >> 1) as usize].push(cid);
@@ -2599,9 +2606,11 @@ impl Solver {
             }
             let len = self.arena[base] as usize;
             let start = base + CLAUSE_HDR_WORDS;
-            let lits = self.arena[start..start + len].to_vec();
+            let off = u32::try_from(bve_lits.len()).expect("BVE clause slab overflow");
+            let cl_len = u32::try_from(len).expect("BVE clause len overflow");
+            let slice = &self.arena[start..start + len];
             let cid = bve_clauses.len();
-            for &l in &lits {
+            for &l in slice {
                 let v = (l >> 1) as usize;
                 if (l & 1) == 0 {
                     pos_occ[v].push(cid);
@@ -2609,10 +2618,12 @@ impl Solver {
                     neg_occ[v].push(cid);
                 }
             }
+            bve_lits.extend_from_slice(slice);
             bve_clauses.push(BveClause {
-                lits,
+                off,
+                len: cl_len,
                 deleted: false,
-                orig_cref: cref,
+                is_resolvent: false,
             });
         }
 
@@ -2628,6 +2639,8 @@ impl Solver {
         let mut eliminated_now = 0usize;
         let mut elim_set = vec![false; self.n_vars];
         let mut resolvent_buf: Vec<u32> = Vec::with_capacity(64);
+        let mut res_slab: Vec<u32> = Vec::with_capacity(256);
+        let mut res_spans: Vec<(usize, usize)> = Vec::with_capacity(32);
         let mut derived_empty = false;
 
         let mut t_rej_occ = 0usize;
@@ -2679,8 +2692,12 @@ impl Solver {
                     let neg = &neg_occ[v];
                     let prio = if pos.is_empty() || neg.is_empty() {
                         0
-                    } else if detect_gate(pos_lit, neg_lit, pos, neg, |cid| &bve_clauses[cid].lits)
-                        .is_some()
+                    } else if detect_gate(pos_lit, neg_lit, pos, neg, |cid| {
+                        let bc = bve_clauses[cid];
+                        let s = bc.off as usize;
+                        &bve_lits[s..s + bc.len as usize]
+                    })
+                    .is_some()
                     {
                         1
                     } else {
@@ -2727,11 +2744,11 @@ impl Solver {
                 }
                 let orig_lits: usize = pos
                     .iter()
-                    .map(|&c| bve_clauses[c].lits.len())
+                    .map(|&c| bve_clauses[c].len as usize)
                     .sum::<usize>()
                     + neg
                         .iter()
-                        .map(|&c| bve_clauses[c].lits.len())
+                        .map(|&c| bve_clauses[c].len as usize)
                         .sum::<usize>();
 
                 let pos_lit = (v as u32) << 1;
@@ -2747,13 +2764,15 @@ impl Solver {
                         pos.clone()
                     };
                     for cid in list {
-                        let cl = &bve_clauses[cid].lits;
+                        let bc = bve_clauses[cid];
+                        let s = bc.off as usize;
+                        let cl = &bve_lits[s..s + bc.len as usize];
                         let start = self.recon_lits.len() as u32;
                         self.recon_lits.extend_from_slice(cl);
                         self.recon_stack.push(ReconEntry::Clause {
                             witness,
                             start,
-                            len: cl.len() as u32,
+                            len: bc.len,
                         });
                         bve_clauses[cid].deleted = true;
                     }
@@ -2766,7 +2785,11 @@ impl Solver {
 
                 // Detect functional gate (Equiv / AND / OR / 3-var XOR / 4-var XOR / ITE)
                 // to restrict resolution to (G+ x O-) U (G- x O+).
-                let gate = detect_gate(pos_lit, neg_lit, pos, neg, |cid| &bve_clauses[cid].lits);
+                let gate = detect_gate(pos_lit, neg_lit, pos, neg, |cid| {
+                    let bc = bve_clauses[cid];
+                    let s = bc.off as usize;
+                    &bve_lits[s..s + bc.len as usize]
+                });
                 let is_gate = gate.is_some();
                 if is_gate {
                     t_gates += 1;
@@ -2792,7 +2815,8 @@ impl Solver {
                     (14usize, n_orig + 1, orig_lits + 10)
                 };
 
-                let mut resolvents: Vec<Vec<u32>> = Vec::with_capacity(n_orig + 1);
+                res_slab.clear();
+                res_spans.clear();
                 let mut res_lits = 0usize;
                 let mut too_big = false;
 
@@ -2800,23 +2824,26 @@ impl Solver {
                     // Resolve ONLY (G+ x O-) U (G- x O+); skip both G+ x G- and O+ x O-.
                     for &pcid in pos {
                         let p_in_g = g_pos.contains(&pcid);
+                        let pbc = bve_clauses[pcid];
+                        let ps = pbc.off as usize;
+                        let pcl = &bve_lits[ps..ps + pbc.len as usize];
                         for &ncid in neg {
                             let n_in_g = g_neg.contains(&ncid);
                             if p_in_g == n_in_g {
                                 continue;
                             }
-                            if resolve_pair(
-                                &bve_clauses[pcid].lits,
-                                &bve_clauses[ncid].lits,
-                                pos_lit,
-                                neg_lit,
-                                &mut resolvent_buf,
-                            ) {
+                            let nbc = bve_clauses[ncid];
+                            let ns = nbc.off as usize;
+                            let ncl = &bve_lits[ns..ns + nbc.len as usize];
+                            if resolve_pair(pcl, ncl, pos_lit, neg_lit, &mut resolvent_buf) {
                                 if resolvent_buf.is_empty() {
                                     derived_empty = true;
                                     break;
                                 }
-                                if resolvents.iter().any(|r| r == &resolvent_buf) {
+                                if res_spans
+                                    .iter()
+                                    .any(|&(ro, rl)| &res_slab[ro..ro + rl] == resolvent_buf.as_slice())
+                                {
                                     continue;
                                 }
                                 res_lits += resolvent_buf.len();
@@ -2827,7 +2854,7 @@ impl Solver {
                                     too_big = true;
                                     break;
                                 }
-                                if resolvents.len() >= max_res_cnt {
+                                if res_spans.len() >= max_res_cnt {
                                     if trace_bve {
                                         t_rej_cnt += 1;
                                     }
@@ -2841,7 +2868,10 @@ impl Solver {
                                     too_big = true;
                                     break;
                                 }
-                                resolvents.push(resolvent_buf.clone());
+                                let ro = res_slab.len();
+                                let rl = resolvent_buf.len();
+                                res_slab.extend_from_slice(&resolvent_buf);
+                                res_spans.push((ro, rl));
                             }
                         }
                         if too_big || derived_empty {
@@ -2850,19 +2880,22 @@ impl Solver {
                     }
                 } else {
                     for &pcid in pos {
+                        let pbc = bve_clauses[pcid];
+                        let ps = pbc.off as usize;
+                        let pcl = &bve_lits[ps..ps + pbc.len as usize];
                         for &ncid in neg {
-                            if resolve_pair(
-                                &bve_clauses[pcid].lits,
-                                &bve_clauses[ncid].lits,
-                                pos_lit,
-                                neg_lit,
-                                &mut resolvent_buf,
-                            ) {
+                            let nbc = bve_clauses[ncid];
+                            let ns = nbc.off as usize;
+                            let ncl = &bve_lits[ns..ns + nbc.len as usize];
+                            if resolve_pair(pcl, ncl, pos_lit, neg_lit, &mut resolvent_buf) {
                                 if resolvent_buf.is_empty() {
                                     derived_empty = true;
                                     break;
                                 }
-                                if resolvents.iter().any(|r| r == &resolvent_buf) {
+                                if res_spans
+                                    .iter()
+                                    .any(|&(ro, rl)| &res_slab[ro..ro + rl] == resolvent_buf.as_slice())
+                                {
                                     continue;
                                 }
                                 res_lits += resolvent_buf.len();
@@ -2873,7 +2906,7 @@ impl Solver {
                                     too_big = true;
                                     break;
                                 }
-                                if resolvents.len() >= max_res_cnt {
+                                if res_spans.len() >= max_res_cnt {
                                     if trace_bve {
                                         t_rej_cnt += 1;
                                     }
@@ -2887,7 +2920,10 @@ impl Solver {
                                     too_big = true;
                                     break;
                                 }
-                                resolvents.push(resolvent_buf.clone());
+                                let ro = res_slab.len();
+                                let rl = resolvent_buf.len();
+                                res_slab.extend_from_slice(&resolvent_buf);
+                                res_spans.push((ro, rl));
                             }
                         }
                         if too_big || derived_empty {
@@ -2913,44 +2949,52 @@ impl Solver {
                 // the reconstruction stack (or full pos/neg when non-gate).
                 if let Some((g_pos, g_neg)) = gate {
                     for cid in g_pos {
-                        let cl = &bve_clauses[cid].lits;
+                        let bc = bve_clauses[cid];
+                        let s = bc.off as usize;
+                        let cl = &bve_lits[s..s + bc.len as usize];
                         let start = self.recon_lits.len() as u32;
                         self.recon_lits.extend_from_slice(cl);
                         self.recon_stack.push(ReconEntry::Clause {
                             witness: pos_lit,
                             start,
-                            len: cl.len() as u32,
+                            len: bc.len,
                         });
                     }
                     for cid in g_neg {
-                        let cl = &bve_clauses[cid].lits;
+                        let bc = bve_clauses[cid];
+                        let s = bc.off as usize;
+                        let cl = &bve_lits[s..s + bc.len as usize];
                         let start = self.recon_lits.len() as u32;
                         self.recon_lits.extend_from_slice(cl);
                         self.recon_stack.push(ReconEntry::Clause {
                             witness: neg_lit,
                             start,
-                            len: cl.len() as u32,
+                            len: bc.len,
                         });
                     }
                 } else {
                     for &cid in pos {
-                        let cl = &bve_clauses[cid].lits;
+                        let bc = bve_clauses[cid];
+                        let s = bc.off as usize;
+                        let cl = &bve_lits[s..s + bc.len as usize];
                         let start = self.recon_lits.len() as u32;
                         self.recon_lits.extend_from_slice(cl);
                         self.recon_stack.push(ReconEntry::Clause {
                             witness: pos_lit,
                             start,
-                            len: cl.len() as u32,
+                            len: bc.len,
                         });
                     }
                     for &cid in neg {
-                        let cl = &bve_clauses[cid].lits;
+                        let bc = bve_clauses[cid];
+                        let s = bc.off as usize;
+                        let cl = &bve_lits[s..s + bc.len as usize];
                         let start = self.recon_lits.len() as u32;
                         self.recon_lits.extend_from_slice(cl);
                         self.recon_stack.push(ReconEntry::Clause {
                             witness: neg_lit,
                             start,
-                            len: cl.len() as u32,
+                            len: bc.len,
                         });
                     }
                 }
@@ -2962,10 +3006,11 @@ impl Solver {
                     bve_clauses[cid].deleted = true;
                 }
 
-                // Add surviving resolvents into `bve_clauses` so subsequent eliminations see them.
-                for res in resolvents {
+                // Add surviving resolvents into `bve_lits`/`bve_clauses` so subsequent eliminations see them.
+                for &(ro, rl) in &res_spans {
+                    let res = &res_slab[ro..ro + rl];
                     let cid = bve_clauses.len();
-                    for &l in &res {
+                    for &l in res {
                         let u = (l >> 1) as usize;
                         if (l & 1) == 0 {
                             pos_occ[u].push(cid);
@@ -2973,10 +3018,14 @@ impl Solver {
                             neg_occ[u].push(cid);
                         }
                     }
+                    let off = u32::try_from(bve_lits.len()).expect("BVE clause slab overflow");
+                    let len = u32::try_from(rl).expect("BVE clause len overflow");
+                    bve_lits.extend_from_slice(res);
                     bve_clauses.push(BveClause {
-                        lits: res,
+                        off,
+                        len,
                         deleted: false,
-                        orig_cref: u32::MAX - 1,
+                        is_resolvent: true,
                     });
                 }
 
@@ -3053,13 +3102,16 @@ impl Solver {
         }
 
         // Add all surviving new resolvents (those not themselves eliminated by a later var in this round).
+        let mut filtered: Vec<u32> = Vec::with_capacity(16);
         for bc in &bve_clauses {
-            if bc.deleted || bc.orig_cref != (u32::MAX - 1) {
+            if bc.deleted || !bc.is_resolvent {
                 continue;
             }
-            let mut filtered = Vec::with_capacity(bc.lits.len());
+            let s = bc.off as usize;
+            let cl = &bve_lits[s..s + bc.len as usize];
+            filtered.clear();
             let mut sat = false;
-            for &l in &bc.lits {
+            for &l in cl {
                 match self.eval(l) {
                     1 => {
                         sat = true;
