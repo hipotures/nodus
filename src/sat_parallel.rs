@@ -6,10 +6,12 @@
 
 use crate::sat_core::{Lit, SolveBudget, SolveStatus, Solver, SolverConfig, SolverStats};
 use crate::sat_telemetry::VisualisPublisher;
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 use std::thread;
 
 /// CPU affinity pinning policy for portfolio workers.
@@ -967,6 +969,225 @@ struct AggStats {
     shared_exported: u64,
 }
 
+type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolShared {
+    epoch: u64,
+    shutdown: bool,
+    pending: usize,
+    slots: Vec<Option<WorkerTask>>,
+    first_panic: Option<Box<dyn Any + Send + 'static>>,
+}
+
+/// Reusable persistent worker pool with one-time OS thread creation and CPU affinity pinning.
+struct WorkerPool {
+    pin: PinMode,
+    shared: Arc<(Mutex<PoolShared>, Condvar, Condvar)>,
+    handles: Vec<Option<thread::JoinHandle<()>>>,
+}
+
+impl WorkerPool {
+    fn new(n_threads: usize, pin: PinMode) -> Self {
+        let nt = n_threads.max(1);
+        let cpus = discover_cpus(pin);
+        let slots = (0..nt).map(|_| None).collect();
+        let shared = Arc::new((
+            Mutex::new(PoolShared {
+                epoch: 0,
+                shutdown: false,
+                pending: 0,
+                slots,
+                first_panic: None,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        let mut handles = Vec::with_capacity(nt);
+        for tid in 0..nt {
+            let shared_c = Arc::clone(&shared);
+            let pin_cpu = if !cpus.is_empty() {
+                Some(cpus[tid % cpus.len()])
+            } else {
+                None
+            };
+            handles.push(Some(thread::spawn(move || {
+                if let Some(cpu) = pin_cpu {
+                    pin_current_thread(cpu);
+                }
+                let mut last_epoch = 0u64;
+                loop {
+                    let task = {
+                        let (lock, cv_work, _) = &*shared_c;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if st.shutdown {
+                                return;
+                            }
+                            if st.epoch != last_epoch {
+                                last_epoch = st.epoch;
+                                if let Some(t) = st.slots[tid].take() {
+                                    break t;
+                                }
+                            }
+                            st = cv_work.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+
+                    // Catch panics so worker threads stay healthy and `pending` always reaches 0.
+                    let res = catch_unwind(AssertUnwindSafe(task));
+
+                    let (lock, _, cv_done) = &*shared_c;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(payload) = res {
+                        if st.first_panic.is_none() {
+                            st.first_panic = Some(payload);
+                        }
+                    }
+                    st.pending -= 1;
+                    if st.pending == 0 {
+                        cv_done.notify_one();
+                    }
+                }
+            })));
+        }
+        Self {
+            pin,
+            shared,
+            handles,
+        }
+    }
+
+    /// Execute `tasks` on workers `0..tasks.len()` and wait until all complete.
+    /// Returns the first caught panic payload (if any) without unwinding while the
+    /// caller holds the shared pool mutex.
+    fn execute(&mut self, tasks: Vec<WorkerTask>) -> Option<Box<dyn Any + Send + 'static>> {
+        let count = tasks.len();
+        debug_assert!(count <= self.handles.len());
+        if count == 0 {
+            return None;
+        }
+        {
+            let (lock, cv_work, _) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            debug_assert_eq!(st.pending, 0);
+            st.first_panic = None;
+            st.pending = count;
+            for (tid, task) in tasks.into_iter().enumerate() {
+                st.slots[tid] = Some(task);
+            }
+            st.epoch = st.epoch.wrapping_add(1);
+            cv_work.notify_all();
+        }
+        let (lock, _, cv_done) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while st.pending > 0 {
+            st = cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.first_panic.take()
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        {
+            let (lock, cv_work, _) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            cv_work.notify_all();
+        }
+        for h in &mut self.handles {
+            if let Some(jh) = h.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+}
+
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+static SHARED_POOL: OnceLock<Mutex<Option<WorkerPool>>> = OnceLock::new();
+
+/// Execute `tasks` on the process-wide persistent pinned worker pool when available.
+/// Falls back to temporary spawned threads if another portfolio solve in the same process
+/// currently holds the pool, preventing deadlock on concurrent `PortfolioSolver` calls.
+fn execute_with_pool(n_threads: usize, pin: PinMode, tasks: Vec<WorkerTask>) {
+    let pool_mutex = SHARED_POOL.get_or_init(|| Mutex::new(None));
+    let mut fallback_tasks = Some(tasks);
+    let panic_payload = match pool_mutex.try_lock() {
+        Ok(mut guard) => {
+            let needs_new = match guard.as_ref() {
+                Some(p) => p.pin != pin || p.handles.len() < n_threads,
+                None => true,
+            };
+            if needs_new {
+                // Drop old pool (joins threads cleanly) before creating the replacement.
+                *guard = None;
+                *guard = Some(WorkerPool::new(n_threads, pin));
+            }
+            let batch = fallback_tasks.take().unwrap();
+            guard.as_mut().unwrap().execute(batch)
+        }
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Poisoned(poisoned)) => {
+            let mut guard = poisoned.into_inner();
+            let needs_new = match guard.as_ref() {
+                Some(p) => p.pin != pin || p.handles.len() < n_threads,
+                None => true,
+            };
+            if needs_new {
+                *guard = None;
+                *guard = Some(WorkerPool::new(n_threads, pin));
+            }
+            let batch = fallback_tasks.take().unwrap();
+            guard.as_mut().unwrap().execute(batch)
+        }
+    };
+
+    if let Some(tasks) = fallback_tasks {
+        let cpus = discover_cpus(pin);
+        let mut handles = Vec::with_capacity(tasks.len());
+        for (tid, task) in tasks.into_iter().enumerate() {
+            let pin_cpu = if !cpus.is_empty() {
+                Some(cpus[tid % cpus.len()])
+            } else {
+                None
+            };
+            handles.push(thread::spawn(move || {
+                if let Some(cpu) = pin_cpu {
+                    pin_current_thread(cpu);
+                }
+                task();
+            }));
+        }
+        let mut first_panic: Option<Box<dyn Any + Send + 'static>> = None;
+        for h in handles {
+            if let Err(payload) = h.join() {
+                if first_panic.is_none() {
+                    first_panic = Some(payload);
+                }
+            }
+        }
+        if let Some(payload) = first_panic {
+            resume_unwind(payload);
+        }
+        return;
+    }
+
+    if let Some(payload) = panic_payload {
+        resume_unwind(payload);
+    }
+}
+
 /// Multi-threaded portfolio SAT solver with Mallob-style clause sharing and CPU pinning.
 pub struct PortfolioSolver {
     n_vars: usize,
@@ -1166,7 +1387,6 @@ impl PortfolioSolver {
             None => budget,
         };
 
-        let cpus = discover_cpus(self.cfg.pin);
         let hub = Arc::new(ClauseHub::new(n_threads));
         let xors = Arc::new(self.xors.clone());
         let n_vars = shared_n_vars;
@@ -1179,7 +1399,7 @@ impl PortfolioSolver {
         let tel_slot: Arc<Mutex<Option<VisualisPublisher>>> =
             Arc::new(Mutex::new(self.telemetry.take()));
 
-        let mut handles = Vec::with_capacity(n_threads);
+        let mut tasks: Vec<WorkerTask> = Vec::with_capacity(n_threads);
         for tid in 0..n_threads {
             let hub_c = Arc::clone(&hub);
             let input_c = match &clauses {
@@ -1191,11 +1411,6 @@ impl PortfolioSolver {
             let agg_c = Arc::clone(&agg);
             let tel_c = if tid == 0 {
                 Some(Arc::clone(&tel_slot))
-            } else {
-                None
-            };
-            let pin_cpu = if !cpus.is_empty() {
-                Some(cpus[tid % cpus.len()])
             } else {
                 None
             };
@@ -1214,10 +1429,11 @@ impl PortfolioSolver {
                 wcfg.enable_xor = is_xor_worker;
             }
 
-            handles.push(thread::spawn(move || {
-                if let Some(cpu) = pin_cpu {
-                    pin_current_thread(cpu);
-                }
+            tasks.push(Box::new(move || {
+                let mut cancel_on_unwind = CancelOnDrop {
+                    flag: Arc::clone(&hub_c.cancel),
+                    armed: true,
+                };
                 let mut solver = Solver::new(n_vars, wcfg);
                 solver.attach_clause_hub(Arc::clone(&hub_c), tid);
                 if let Some(ref ts) = tel_c {
@@ -1233,6 +1449,7 @@ impl PortfolioSolver {
                                 if let Some(ref ts) = tel_c {
                                     *ts.lock().unwrap() = solver.take_telemetry();
                                 }
+                                cancel_on_unwind.armed = false;
                                 return;
                             }
                             let s = csr.offsets[i];
@@ -1247,6 +1464,7 @@ impl PortfolioSolver {
                                 if let Some(ref ts) = tel_c {
                                     *ts.lock().unwrap() = solver.take_telemetry();
                                 }
+                                cancel_on_unwind.armed = false;
                                 return;
                             }
                             solver.add_clause(cl);
@@ -1258,6 +1476,7 @@ impl PortfolioSolver {
                         if let Some(ref ts) = tel_c {
                             *ts.lock().unwrap() = solver.take_telemetry();
                         }
+                        cancel_on_unwind.armed = false;
                         return;
                     }
                     solver.add_xor(vars, *rhs);
@@ -1281,44 +1500,37 @@ impl PortfolioSolver {
                 }
 
                 if status != SolveStatus::Interrupted {
-                    hub_c.cancel.store(true, Ordering::Release);
-                    let mut guard = winner_c.lock().unwrap();
-                    if guard.as_ref().is_none_or(|g| g.0 == SolveStatus::Interrupted) {
-                        let model = if status == SolveStatus::Sat {
-                            let mut m = vec![0i8; n_vars];
-                            for v in 0..n_vars {
-                                m[v] = match solver.value(Lit::pos(v as u32)) {
-                                    Some(true) => 1,
-                                    Some(false) => -1,
-                                    None => -1,
-                                };
-                            }
-                            m
-                        } else {
-                            Vec::new()
-                        };
-                        *guard = Some((status, model, st));
+                    let model = if status == SolveStatus::Sat {
+                        let mut m = vec![0i8; n_vars];
+                        for v in 0..n_vars {
+                            m[v] = match solver.value(Lit::pos(v as u32)) {
+                                Some(true) => 1,
+                                Some(false) => -1,
+                                None => -1,
+                            };
+                        }
+                        m
+                    } else {
+                        Vec::new()
+                    };
+                    {
+                        let mut guard = winner_c.lock().unwrap();
+                        if guard.as_ref().is_none_or(|g| g.0 == SolveStatus::Interrupted) {
+                            *guard = Some((status, model, st));
+                        }
                     }
+                    hub_c.cancel.store(true, Ordering::Release);
                 } else if tid == 0 {
                     let mut guard = winner_c.lock().unwrap();
                     if guard.is_none() {
                         *guard = Some((SolveStatus::Interrupted, Vec::new(), st));
                     }
                 }
+                cancel_on_unwind.armed = false;
             }));
         }
 
-        let mut first_panic: Option<Box<dyn std::any::Any + Send + 'static>> = None;
-        for h in handles {
-            if let Err(payload) = h.join() {
-                if first_panic.is_none() {
-                    first_panic = Some(payload);
-                }
-            }
-        }
-        if let Some(payload) = first_panic {
-            std::panic::resume_unwind(payload);
-        }
+        execute_with_pool(n_threads, self.cfg.pin, tasks);
         self.telemetry = tel_slot.lock().unwrap().take();
 
         let agg_snap = agg.lock().unwrap();
@@ -1393,5 +1605,71 @@ impl PortfolioSolver {
 
     pub fn stats(&self) -> SolverStats {
         self.last_stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn test_worker_pool_reuse_partial_batch_and_panic_recovery() {
+        let mut pool = WorkerPool::new(4, PinMode::Off);
+        let sum = Arc::new(AtomicUsize::new(0));
+
+        // Epoch 1: full batch of 4 tasks.
+        let tasks: Vec<WorkerTask> = (1..=4usize)
+            .map(|k| {
+                let s = Arc::clone(&sum);
+                Box::new(move || {
+                    s.fetch_add(k, Ordering::Relaxed);
+                }) as WorkerTask
+            })
+            .collect();
+        assert!(pool.execute(tasks).is_none());
+        assert_eq!(sum.load(Ordering::Relaxed), 10);
+
+        // Epoch 2: partial batch of 2 tasks (workers 2..4 stay idle safely).
+        let tasks: Vec<WorkerTask> = (10..=11usize)
+            .map(|k| {
+                let s = Arc::clone(&sum);
+                Box::new(move || {
+                    s.fetch_add(k, Ordering::Relaxed);
+                }) as WorkerTask
+            })
+            .collect();
+        assert!(pool.execute(tasks).is_none());
+        assert_eq!(sum.load(Ordering::Relaxed), 31);
+
+        // Epoch 3: panic inside one worker is returned cleanly and pool stays healthy.
+        let tasks: Vec<WorkerTask> = (0..4usize)
+            .map(|k| {
+                let s = Arc::clone(&sum);
+                Box::new(move || {
+                    if k == 1 {
+                        panic!("expected worker panic");
+                    }
+                    s.fetch_add(1, Ordering::Relaxed);
+                }) as WorkerTask
+            })
+            .collect();
+        assert!(pool.execute(tasks).is_some());
+        assert_eq!(sum.load(Ordering::Relaxed), 34);
+
+        // Epoch 4: verify all 4 workers remain alive and reusable after the panic.
+        let tasks: Vec<WorkerTask> = (0..4usize)
+            .map(|_| {
+                let s = Arc::clone(&sum);
+                Box::new(move || {
+                    s.fetch_add(100, Ordering::Relaxed);
+                }) as WorkerTask
+            })
+            .collect();
+        assert!(pool.execute(tasks).is_none());
+        assert_eq!(sum.load(Ordering::Relaxed), 434);
+
+        // Explicit drop joins all worker threads cleanly.
+        drop(pool);
     }
 }
