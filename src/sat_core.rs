@@ -479,6 +479,11 @@ impl VmtfQueue {
     }
 
     #[inline]
+    fn stamp(&self, v: usize) -> u64 {
+        unsafe { self.links.get_unchecked(v).stamp }
+    }
+
+    #[inline]
     fn bump(&mut self, v: usize, is_unassigned: bool) {
         let vu = v as u32;
         self.bump_counter += 1;
@@ -511,6 +516,9 @@ impl VmtfQueue {
 
         if is_unassigned {
             self.unassigned = vu;
+            self.unassigned_stamp = st;
+        } else if self.unassigned == vu {
+            // Keep `unassigned_stamp` synchronized with `links[unassigned].stamp`.
             self.unassigned_stamp = st;
         }
     }
@@ -3905,8 +3913,10 @@ impl Solver {
             max_lvl
         };
 
-        // Bump variable heuristics: always warm VSIDS; sift only in Stable mode;
-        // in Focused mode, bump analyzed vars in order and put learnt clause vars at tail.
+        // Bump variable heuristics: always warm VSIDS; sift only in Stable mode.
+        // In Focused mode, bump analyzed variables (incl. 1-UIP `learnt[0]`, already in
+        // `to_bump` with no duplicates) in ascending VMTF `stamp` order (Kissat `bump.c`)
+        // to preserve queue locality instead of scrambling with reverse-trail/clause order.
         let stable = self.stable;
         if stable {
             for &v in &self.to_bump {
@@ -3915,10 +3925,10 @@ impl Solver {
         } else {
             for &v in &self.to_bump {
                 self.heap.bump(v, false);
-                self.vmtf.bump(v, false);
             }
-            for &lit in self.learnt.iter().rev() {
-                let v = (lit >> 1) as usize;
+            let vmtf = &self.vmtf;
+            self.to_bump.sort_unstable_by_key(|&v| vmtf.stamp(v));
+            for &v in &self.to_bump {
                 self.vmtf.bump(v, false);
             }
         }
