@@ -915,6 +915,7 @@ pub struct Solver {
     clause_hub: Option<Arc<ClauseHub>>,
     worker_id: usize,
     hub_cursor: u64,
+    non_unit_cursor: u64,
     last_unit_seq: u64,
     last_export_confs: u64,
     last_import_confs: u64,
@@ -1132,6 +1133,7 @@ impl Solver {
             clause_hub: None,
             worker_id: 0,
             hub_cursor: 0,
+            non_unit_cursor: 0,
             last_unit_seq: 0,
             last_export_confs: 0,
             last_import_confs: 0,
@@ -1467,7 +1469,7 @@ impl Solver {
                 } else if vb == -1 {
                     self.enqueue(a, Reason::DECISION);
                 } else {
-                    self.attach_binary_dedup(a, b);
+                    self.attach_binary_unchecked(a, b);
                 }
             }
             _ => {
@@ -2151,10 +2153,10 @@ impl Solver {
                         let t1 = self.tier1[self.stable as usize];
                         let len = self.learnt.len();
                         let export_ok = len <= 2
-                            || (lbd <= t1 && len <= 6)
                             || (lbd <= max_lbd
                                 && len <= 6
-                                && (self.conflicts < 100
+                                && (lbd <= t1
+                                    || self.conflicts < 100
                                     || ((lbd as f64) <= (0.5 * self.slow_lbd).max(2.0)
                                         && (len as f64) <= self.ema_size.max(3.0))));
                         if export_ok
@@ -2304,10 +2306,13 @@ impl Solver {
                                 self.hub_reported_shared = self.shared_imported;
                             }
                         }
+                        let conf_delta_exp =
+                            self.conflicts.saturating_sub(self.last_export_confs);
                         let export_due = self.export_buf.has_units()
                             || (!self.export_buf.is_empty()
-                                && (self.conflicts.saturating_sub(self.last_export_confs) >= 2000
-                                    || self.last_export_time.elapsed().as_millis() >= 100));
+                                && (conf_delta_exp >= 2000
+                                    || (conf_delta_exp >= 256
+                                        && self.last_export_time.elapsed().as_millis() >= 100)));
                         if export_due {
                             let budget_lits = self
                                 .clause_hub
@@ -2319,8 +2324,11 @@ impl Solver {
                                 &mut self.export_batch_scratch,
                             );
                             if let Some(ref hub) = self.clause_hub {
-                                self.shared_exported +=
-                                    hub.export_batch(&self.export_batch_scratch, has_unit);
+                                self.shared_exported += hub.export_batch(
+                                    self.worker_id,
+                                    &self.export_batch_scratch,
+                                    has_unit,
+                                );
                             }
                             self.export_batch_scratch.clear();
                             self.last_export_confs = self.conflicts;
@@ -2328,18 +2336,23 @@ impl Solver {
                         }
                     }
 
-                    let has_shared = !PROOF
-                        && self.clause_hub.as_ref().is_some_and(|h| {
-                            let u_seq = h.unit_seq.load(Ordering::Relaxed);
-                            if u_seq > self.last_unit_seq {
-                                true
-                            } else {
-                                h.total_seq.load(Ordering::Relaxed) > self.hub_cursor
-                                    && (self.conflicts.saturating_sub(self.last_import_confs)
-                                        >= 1000
-                                        || self.last_import_time.elapsed().as_millis() >= 50)
-                            }
-                        });
+                    let (has_unit_msg, has_non_unit_msg) = if !PROOF {
+                        if let Some(ref h) = self.clause_hub {
+                            let u_due = h.unit_seq.load(Ordering::Relaxed) > self.last_unit_seq;
+                            let conf_delta_imp =
+                                self.conflicts.saturating_sub(self.last_import_confs);
+                            let nu_due = conf_delta_imp >= 256
+                                && h.has_non_units(self.worker_id, self.non_unit_cursor)
+                                && (conf_delta_imp >= 1000
+                                    || self.last_import_time.elapsed().as_millis() >= 50);
+                            (u_due, nu_due)
+                        } else {
+                            (false, false)
+                        }
+                    } else {
+                        (false, false)
+                    };
+                    let has_shared = has_unit_msg || has_non_unit_msg;
 
                     let need_level0 = !eff_assumps.is_empty()
                         || inproc_due
@@ -2351,7 +2364,7 @@ impl Solver {
                     if need_level0 {
                         self.backtrack(0);
                         if has_shared {
-                            self.import_shared_clauses();
+                            self.import_shared_clauses(has_non_unit_msg);
                             if !self.ok {
                                 return SolveStatus::Unsat;
                             }
@@ -2501,16 +2514,20 @@ impl Solver {
     /// Rejects duplicates / satisfied / eliminated-var clauses, and marks imported
     /// long clauses as non-core (`lbd >= 3`, `used = 1`) so `reduce_db` quickly evicts
     /// unused foreign clauses instead of bloating watches.
-    fn import_shared_clauses(&mut self) {
+    fn import_shared_clauses(&mut self, want_non_units: bool) {
         debug_assert_eq!(self.decision_level(), 0);
         let Some(hub) = self.clause_hub.as_ref().map(Arc::clone) else {
             return;
         };
         self.last_unit_seq = hub.unit_seq.load(Ordering::Acquire);
-        self.last_import_confs = self.conflicts;
-        self.last_import_time = Instant::now();
+        if want_non_units {
+            self.last_import_confs = self.conflicts;
+            self.last_import_time = Instant::now();
+        }
 
-        let eff_limit = if self.last_import_total >= 32
+        let eff_limit = if !want_non_units {
+            0
+        } else if self.last_import_total >= 32
             && self.last_import_accepted.saturating_mul(4) < self.last_import_total
         {
             (EPOCH_IMPORT_LIMIT / 2).max(32)
@@ -2519,7 +2536,14 @@ impl Solver {
         };
 
         let mut buf = std::mem::take(&mut self.import_buf);
-        hub.import_batch(self.worker_id, &mut self.hub_cursor, eff_limit, &mut buf);
+        hub.import_batch(
+            self.worker_id,
+            &mut self.hub_cursor,
+            &mut self.non_unit_cursor,
+            want_non_units,
+            eff_limit,
+            &mut buf,
+        );
 
         let mut accepted_now = 0usize;
         let total_now = buf.len();
@@ -2618,8 +2642,10 @@ impl Solver {
                 }
             }
         }
-        self.last_import_accepted = accepted_now;
-        self.last_import_total = total_now;
+        if want_non_units {
+            self.last_import_accepted = accepted_now;
+            self.last_import_total = total_now;
+        }
         buf.clear();
         self.import_buf = buf;
     }
@@ -2805,12 +2831,27 @@ impl Solver {
 
     #[inline]
     pub(crate) fn attach_binary_dedup(&mut self, a: u32, b: u32) {
-        let wa = &mut self.bin_watches[(a ^ 1) as usize];
-        if !wa.contains(&b) {
-            wa.push(b);
-            self.bin_watches[(b ^ 1) as usize].push(a);
+        let ia = (a ^ 1) as usize;
+        let ib = (b ^ 1) as usize;
+        let exists = if self.bin_watches[ia].len() <= self.bin_watches[ib].len() {
+            self.bin_watches[ia].contains(&b)
+        } else {
+            self.bin_watches[ib].contains(&a)
+        };
+        if !exists {
+            self.bin_watches[ia].push(b);
+            self.bin_watches[ib].push(a);
             self.bin_clause_count += 1;
         }
+    }
+
+    /// Fast unchecked binary insertion strictly for already-deduplicated CSR prefork loads.
+    #[inline]
+    pub(crate) fn attach_binary_unchecked(&mut self, a: u32, b: u32) {
+        debug_assert!(a != b && a != (b ^ 1) && !self.has_binary(a, b));
+        self.bin_watches[(a ^ 1) as usize].push(b);
+        self.bin_watches[(b ^ 1) as usize].push(a);
+        self.bin_clause_count += 1;
     }
 
     #[inline]

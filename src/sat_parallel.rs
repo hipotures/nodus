@@ -6,7 +6,7 @@
 
 use crate::sat_core::{Lit, SolveBudget, SolveStatus, Solver, SolverConfig, SolverStats};
 use crate::sat_telemetry::VisualisPublisher;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -118,6 +118,14 @@ pub(crate) struct SharedClause {
 }
 
 impl SharedClause {
+    const EMPTY: Self = Self {
+        lits: [0; 6],
+        len: 0,
+        lbd: 0,
+        origin: 0,
+        hash: 0,
+    };
+
     #[inline]
     pub(crate) fn from_slice(src: &[u32], lbd: u16, origin: usize, hash: u64) -> Self {
         debug_assert!(!src.is_empty() && src.len() <= 6);
@@ -138,19 +146,40 @@ impl SharedClause {
     }
 }
 
-struct ClausePool {
-    items: VecDeque<SharedClause>,
-    base_seq: u64,
-    seen: TwoGenSeen,
-}
-
-const MAX_SHARED_POOL: usize = 32_768;
-const MAX_SHARED_SEEN: usize = 131_072;
+const BUCKET_SLOTS: usize = 16;
+const EMPTY_RED: u64 = u64::MAX;
+const MAX_SHARED_UNITS: usize = 32_768;
+const MAX_SHARED_UNIT_SEEN: usize = 65_536;
 
 /// Tight Mallob-style per-worker literal export budget per sharing epoch.
 pub(crate) const EPOCH_LITERAL_BUDGET: usize = 600;
-/// Maximum clauses imported per worker in a single epoch.
+/// Maximum non-unit clauses imported per worker in a single epoch.
 pub(crate) const EPOCH_IMPORT_LIMIT: usize = 128;
+
+#[derive(Clone, Copy)]
+struct BucketSlot {
+    /// Priority key: `(lbd << 32) | len` (lower is better; `u64::MAX` = empty).
+    redundancy: u64,
+    clause: SharedClause,
+}
+
+impl BucketSlot {
+    const EMPTY: Self = Self {
+        redundancy: EMPTY_RED,
+        clause: SharedClause::EMPTY,
+    };
+}
+
+/// Private per-destination Gimsatul priority inbox (`n_threads * BUCKET_SLOTS` inline slots).
+struct PeerInbox {
+    slots: Vec<BucketSlot>,
+    non_empty: usize,
+}
+
+struct UnitPool {
+    items: Vec<SharedClause>,
+    seen: TwoGenSeen,
+}
 
 /// Per-worker priority-tiered local export buffer (zero locks, zero heap allocs on stage/drain).
 ///
@@ -284,12 +313,16 @@ impl ExportBuffer {
     }
 }
 
-/// Low-contention batched clause sharing hub and cancellation coordinator.
+/// Low-contention Gimsatul priority-bucket clause sharing hub and cancellation coordinator.
+///
+/// - Level-0 units are broadcast immediately to all workers via `units` + `unit_seq`.
+/// - Non-units are broadcast to all `N - 1` peers into lock-striped per-destination
+///   priority-evicting buckets (`(lbd << 32) | len`) so workers keep throughput high
+///   with zero global-mutex contention and never starve on `LBD <= 2` lemmas.
 pub(crate) struct ClauseHub {
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) epoch_literal_budget: usize,
     pub(crate) max_export_lbd: u16,
-    pub(crate) total_seq: AtomicU64,
     pub(crate) unit_seq: AtomicU64,
     pub(crate) live_conflicts: AtomicU64,
     pub(crate) live_props: AtomicU64,
@@ -298,7 +331,9 @@ pub(crate) struct ClauseHub {
     pub(crate) live_viv_strengthened: AtomicU64,
     pub(crate) live_xor_props: AtomicU64,
     pub(crate) live_shared_imported: AtomicU64,
-    pool: Mutex<ClausePool>,
+    units: Mutex<UnitPool>,
+    non_unit_seq: Vec<AtomicU64>,
+    peer_inboxes: Vec<Mutex<PeerInbox>>,
 }
 
 impl ClauseHub {
@@ -311,11 +346,19 @@ impl ClauseHub {
         } else {
             ((4800 / nt).clamp(200, 350), 2u16)
         };
+        let non_unit_seq: Vec<AtomicU64> = (0..nt).map(|_| AtomicU64::new(0)).collect();
+        let peer_inboxes: Vec<Mutex<PeerInbox>> = (0..nt)
+            .map(|_| {
+                Mutex::new(PeerInbox {
+                    slots: vec![BucketSlot::EMPTY; nt * BUCKET_SLOTS],
+                    non_empty: 0,
+                })
+            })
+            .collect();
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
             epoch_literal_budget,
             max_export_lbd,
-            total_seq: AtomicU64::new(0),
             unit_seq: AtomicU64::new(0),
             live_conflicts: AtomicU64::new(0),
             live_props: AtomicU64::new(0),
@@ -324,12 +367,18 @@ impl ClauseHub {
             live_viv_strengthened: AtomicU64::new(0),
             live_xor_props: AtomicU64::new(0),
             live_shared_imported: AtomicU64::new(0),
-            pool: Mutex::new(ClausePool {
-                items: VecDeque::with_capacity(4096),
-                base_seq: 0,
-                seen: TwoGenSeen::new(MAX_SHARED_SEEN / 2),
+            units: Mutex::new(UnitPool {
+                items: Vec::with_capacity(256),
+                seen: TwoGenSeen::new(MAX_SHARED_UNIT_SEEN / 2),
             }),
+            non_unit_seq,
+            peer_inboxes,
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_non_units(&self, worker_id: usize, cursor: u64) -> bool {
+        self.non_unit_seq[worker_id].load(Ordering::Relaxed) > cursor
     }
 
     #[inline]
@@ -346,60 +395,154 @@ impl ClauseHub {
         h1 ^ h2.rotate_left(31)
     }
 
-    /// Push a pre-budgeted batch of inline clauses in a single mutex acquisition (zero allocs).
-    /// Returns the number of newly accepted clauses.
-    pub(crate) fn export_batch(&self, batch: &[SharedClause], has_unit: bool) -> u64 {
+    /// Push a pre-budgeted batch: broadcast level-0 units via `units` + `unit_seq`,
+    /// and broadcast non-units into every peer's lock-striped priority bucket.
+    pub(crate) fn export_batch(
+        &self,
+        origin: usize,
+        batch: &[SharedClause],
+        has_unit: bool,
+    ) -> u64 {
         if batch.is_empty() {
             return 0;
         }
         let mut pushed = 0u64;
-        if let Ok(mut pool) = self.pool.lock() {
-            for &sc in batch {
-                if !pool.seen.insert(sc.hash) {
-                    continue;
+
+        // 1. Broadcast all newly discovered level-0 units immediately.
+        if has_unit {
+            if let Ok(mut pool) = self.units.lock() {
+                let mut u_pushed = 0u64;
+                for &sc in batch {
+                    if sc.len != 1 {
+                        continue;
+                    }
+                    if !pool.seen.insert(sc.hash) {
+                        continue;
+                    }
+                    if pool.items.len() < MAX_SHARED_UNITS {
+                        pool.items.push(sc);
+                        u_pushed += 1;
+                    }
                 }
-                if pool.items.len() >= MAX_SHARED_POOL {
-                    pool.items.pop_front();
-                    pool.base_seq += 1;
-                }
-                pool.items.push_back(sc);
-                pushed += 1;
-            }
-            if pushed > 0 {
-                let next_seq = pool.base_seq + pool.items.len() as u64;
-                self.total_seq.store(next_seq, Ordering::Release);
-                if has_unit {
+                if u_pushed > 0 {
+                    pushed += u_pushed;
                     self.unit_seq.fetch_add(1, Ordering::Release);
                 }
+            }
+        }
+
+        // 2. Full broadcast for non-units into per-destination lock-striped priority buckets.
+        let nt = self.peer_inboxes.len();
+        if nt <= 1 || !batch.iter().any(|sc| sc.len > 1) {
+            return pushed;
+        }
+
+        for dst in 0..nt {
+            if dst == origin {
+                continue;
+            }
+            let mut dst_pushed = 0u64;
+            if let Ok(mut inbox) = self.peer_inboxes[dst].lock() {
+                let mut added_new = 0usize;
+                let base = origin * BUCKET_SLOTS;
+                {
+                    let slots = &mut inbox.slots[base..base + BUCKET_SLOTS];
+                    for &sc in batch {
+                        if sc.len <= 1 {
+                            continue;
+                        }
+                        let new_red = ((sc.lbd as u64) << 32) | (sc.len as u64);
+                        let mut dup = false;
+                        let mut worst_idx = 0usize;
+                        let mut worst_red = 0u64;
+                        for (si, slot) in slots.iter().enumerate() {
+                            if slot.redundancy != EMPTY_RED && slot.clause.hash == sc.hash {
+                                dup = true;
+                                break;
+                            }
+                            if si == 0 || slot.redundancy > worst_red {
+                                worst_red = slot.redundancy;
+                                worst_idx = si;
+                            }
+                        }
+                        if dup || new_red >= worst_red {
+                            continue;
+                        }
+                        if worst_red == EMPTY_RED {
+                            added_new += 1;
+                        }
+                        slots[worst_idx] = BucketSlot {
+                            redundancy: new_red,
+                            clause: sc,
+                        };
+                        dst_pushed += 1;
+                    }
+                }
+                inbox.non_empty += added_new;
+            }
+            if dst_pushed > 0 {
+                self.non_unit_seq[dst].fetch_add(1, Ordering::Release);
+                pushed += dst_pushed;
             }
         }
         pushed
     }
 
-    /// Import up to `max_batch` new inline clauses from other workers in a single lock (zero allocs).
+    /// Import all newly broadcast units plus up to `max_non_units` lowest-redundancy
+    /// clauses from `worker_id`'s private priority inbox.
     pub(crate) fn import_batch(
         &self,
         worker_id: usize,
-        cursor: &mut u64,
-        max_batch: usize,
+        unit_cursor: &mut u64,
+        non_unit_cursor: &mut u64,
+        want_non_units: bool,
+        max_non_units: usize,
         out: &mut Vec<SharedClause>,
     ) {
         out.clear();
-        if self.total_seq.load(Ordering::Acquire) <= *cursor {
-            return;
-        }
-        if let Ok(pool) = self.pool.lock() {
-            if *cursor < pool.base_seq {
-                *cursor = pool.base_seq;
-            }
-            let start = (*cursor - pool.base_seq) as usize;
-            let end = pool.items.len().min(start + max_batch);
-            for sc in pool.items.range(start..end) {
+
+        // 1. Always drain newly broadcast level-0 units (outside non-unit budget).
+        if let Ok(pool) = self.units.lock() {
+            let start = (*unit_cursor as usize).min(pool.items.len());
+            for &sc in &pool.items[start..] {
                 if sc.origin != worker_id {
-                    out.push(*sc);
+                    out.push(sc);
                 }
             }
-            *cursor = pool.base_seq + end as u64;
+            *unit_cursor = pool.items.len() as u64;
+        }
+
+        // 2. Pull the best `(lbd, len)` non-units from this worker's private priority inbox.
+        if !want_non_units || max_non_units == 0 {
+            return;
+        }
+        let nu_seq = self.non_unit_seq[worker_id].load(Ordering::Acquire);
+        if nu_seq <= *non_unit_cursor {
+            return;
+        }
+
+        if let Ok(mut inbox) = self.peer_inboxes[worker_id].lock() {
+            if inbox.non_empty == 0 {
+                *non_unit_cursor = nu_seq;
+                return;
+            }
+            let mut ranked: Vec<(u64, usize)> = Vec::with_capacity(inbox.non_empty);
+            for (idx, slot) in inbox.slots.iter().enumerate() {
+                if slot.redundancy != EMPTY_RED {
+                    ranked.push((slot.redundancy, idx));
+                }
+            }
+            ranked.sort_unstable_by_key(|&(red, _)| red);
+            let drained_all = ranked.len() <= max_non_units;
+            let take = ranked.len().min(max_non_units);
+            for &(_, idx) in &ranked[..take] {
+                out.push(inbox.slots[idx].clause);
+                inbox.slots[idx].redundancy = EMPTY_RED;
+                inbox.non_empty = inbox.non_empty.saturating_sub(1);
+            }
+            if drained_all {
+                *non_unit_cursor = nu_seq;
+            }
         }
     }
 }
@@ -954,9 +1097,17 @@ impl PortfolioSolver {
                 }
             }
             if master.ok {
-                master.compact_clauses_level0();
-                if master.ok && master.propagate().is_some() {
-                    master.ok = false;
+                // Iterate to level-0 compaction fixpoint so `export_simplified_cnf_csr`
+                // cannot shrink a long clause into a duplicate binary on worker load.
+                loop {
+                    master.compact_clauses_level0();
+                    if !master.ok || master.propagate().is_some() {
+                        master.ok = false;
+                        break;
+                    }
+                    if master.trail.len() == master.dirty_lvl0_trail {
+                        break;
+                    }
                 }
             }
             let prefork_ms = t_pf.elapsed().as_secs_f64() * 1e3;
