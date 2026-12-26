@@ -1035,3 +1035,95 @@ fn test_lrat_bug6_respects_disable_sweep_and_inproc() {
         let _ = fs::remove_file(&tmp_cnf);
     }
 }
+
+#[test]
+fn test_lrat_congruence_xor3_contradiction() {
+    // Two contradictory 3-input XOR gates (t1 = a^b^c, t2 = ~(a^b^c)) with t1 == t2,
+    // followed by a second unrelated contradictory pair (x1 = d&e, x2 = ~(d&e), x1 == x2).
+    // Regression test ensuring `xor3` contradiction sets `found_contra = true` and uses O(1) ID sync.
+    let mut cl = Vec::new();
+    let (a, b, c, t1, t2) = (0, 1, 2, 3, 4);
+    let (d, e, x1, x2) = (5, 6, 7, 8);
+    // t1 = a ^ b ^ c
+    push_xor_gate(&mut cl, t1, &[a, b, c]);
+    // t2 = ~(a ^ b ^ c)
+    for mask in 0..8u8 {
+        let bit_a = (mask & 1) != 0;
+        let bit_b = ((mask >> 1) & 1) != 0;
+        let bit_c = ((mask >> 2) & 1) != 0;
+        let rhs = !(bit_a ^ bit_b ^ bit_c);
+        cl.push(vec![
+            if bit_a { Lit::neg(a) } else { Lit::pos(a) },
+            if bit_b { Lit::neg(b) } else { Lit::pos(b) },
+            if bit_c { Lit::neg(c) } else { Lit::pos(c) },
+            if rhs { Lit::pos(t2) } else { Lit::neg(t2) },
+        ]);
+    }
+    // Assert t1 == t2
+    cl.push(vec![Lit::neg(t1), Lit::pos(t2)]);
+    cl.push(vec![Lit::pos(t1), Lit::neg(t2)]);
+    // Second contradictory pair after t1/t2
+    cl.push(vec![Lit::neg(x1), Lit::pos(d)]);
+    cl.push(vec![Lit::neg(x1), Lit::pos(e)]);
+    cl.push(vec![Lit::pos(x1), Lit::neg(d), Lit::neg(e)]);
+    cl.push(vec![Lit::pos(x2), Lit::pos(d)]);
+    cl.push(vec![Lit::pos(x2), Lit::pos(e)]);
+    cl.push(vec![Lit::neg(x2), Lit::neg(d), Lit::neg(e)]);
+    cl.push(vec![Lit::neg(x1), Lit::pos(x2)]);
+    cl.push(vec![Lit::pos(x1), Lit::neg(x2)]);
+
+    check_proof_case("cong_xor3_contradiction", 9, &cl, true, false);
+}
+
+#[test]
+fn test_lrat_probe_re_cfl_failed_literal() {
+    // Construct a CNF exercising double-lookahead probing + HBR binaries under PROOF == true:
+    // Both p and ~p imply u, while ~p creates an HBR binary closing a conflict under p.
+    // Even if probe order varies, the solver must prove UNSAT with a valid LRAT proof.
+    let (p, a, b, u, x, y) = (0, 1, 2, 3, 4, 5);
+    let cl = vec![
+        // p -> a -> u
+        vec![Lit::neg(p), Lit::pos(a)],
+        vec![Lit::neg(a), Lit::pos(u)],
+        // ~p -> b -> u
+        vec![Lit::pos(p), Lit::pos(b)],
+        vec![Lit::neg(b), Lit::pos(u)],
+        // Extra ternary structure triggering HBR under ~p and conflict under p & x/y
+        vec![Lit::pos(p), Lit::neg(b), Lit::pos(x)],
+        vec![Lit::neg(x), Lit::neg(a)],
+        vec![Lit::neg(u), Lit::pos(y)],
+        vec![Lit::neg(u), Lit::neg(y)],
+    ];
+    let buf = SharedBuf::default();
+    let mut s = Solver::new(
+        6,
+        SolverConfig {
+            enable_congruence: false,
+            enable_factor: false,
+            enable_sweep: false,
+            ..Default::default()
+        },
+    );
+    s.attach_lrat(LratWriter::new(Box::new(buf.clone())));
+    for c in &cl {
+        s.add_clause(c);
+    }
+    assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
+    s.flush_lrat().unwrap();
+    let proof_text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    verify_lrat_strict(6, &cl, &proof_text)
+        .unwrap_or_else(|e| panic!("strict LRAT failed on probe re_cfl test: {e}"));
+    if let Some(ref bin) = lrat_check_bin() {
+        let tmp_cnf = env::temp_dir().join(format!("nodus_probe_recfl_{}.cnf", std::process::id()));
+        let mut dimacs = format!("p cnf 6 {}\n", cl.len());
+        for c in &cl {
+            for &l in c {
+                dimacs.push_str(&format!("{} ", l.to_dimacs()));
+            }
+            dimacs.push_str("0\n");
+        }
+        fs::write(&tmp_cnf, dimacs).unwrap();
+        run_external_lrat_check(bin, &tmp_cnf, &proof_text, "probe_re_cfl");
+        let _ = fs::remove_file(&tmp_cnf);
+    }
+}

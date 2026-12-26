@@ -15,11 +15,19 @@ pub struct CnfInstance {
 /// Parse a DIMACS CNF file from disk.
 pub fn parse_dimacs_file(path: &Path) -> io::Result<CnfInstance> {
     let bytes = fs::read(path)?;
-    Ok(parse_dimacs_bytes(&bytes))
+    try_parse_dimacs_bytes(&bytes)
 }
 
-/// Parse DIMACS CNF from a byte slice.
+/// Parse DIMACS CNF from a byte slice, rejecting literal integer overflow or out-of-range variables.
 pub fn parse_dimacs_bytes(bytes: &[u8]) -> CnfInstance {
+    try_parse_dimacs_bytes(bytes).expect("invalid DIMACS CNF")
+}
+
+/// Maximum valid 1-based DIMACS variable index (stays clear of `Reason`'s top 2 tag bits).
+const MAX_DIMACS_VAR: u32 = 0x3FFF_FFFF;
+
+/// Fallible DIMACS CNF parser from a byte slice.
+pub fn try_parse_dimacs_bytes(bytes: &[u8]) -> io::Result<CnfInstance> {
     let mut n_vars = 0usize;
     let mut clauses = Vec::new();
     let mut cur = Vec::with_capacity(8);
@@ -53,6 +61,12 @@ pub fn parse_dimacs_bytes(bytes: &[u8]) -> CnfInstance {
                 let _cnf = it.next();
                 if let Some(v_tok) = it.next() {
                     if let Ok(v) = v_tok.parse::<usize>() {
+                        if v > MAX_DIMACS_VAR as usize {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("DIMACS header variable count {v} exceeds {MAX_DIMACS_VAR}"),
+                            ));
+                        }
                         n_vars = n_vars.max(v);
                     }
                 }
@@ -80,7 +94,19 @@ pub fn parse_dimacs_bytes(bytes: &[u8]) -> CnfInstance {
         let mut val: u32 = 0;
         let mut has_digit = false;
         while i < len && bytes[i].is_ascii_digit() {
-            val = val * 10 + (bytes[i] - b'0') as u32;
+            let d = (bytes[i] - b'0') as u32;
+            val = val
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(d))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "DIMACS literal integer overflow")
+                })?;
+            if val > MAX_DIMACS_VAR {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("DIMACS literal {val} exceeds max variable index {MAX_DIMACS_VAR}"),
+                ));
+            }
             i += 1;
             has_digit = true;
         }
@@ -105,7 +131,7 @@ pub fn parse_dimacs_bytes(bytes: &[u8]) -> CnfInstance {
         clauses.push(cur);
     }
 
-    CnfInstance { n_vars, clauses }
+    Ok(CnfInstance { n_vars, clauses })
 }
 
 /// Verify that a model satisfies every clause in `clauses`.

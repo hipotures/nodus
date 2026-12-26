@@ -1660,6 +1660,13 @@ impl Solver {
     }
 
     #[inline]
+    pub(crate) fn sync_clause_id(&mut self, id: ClauseId) {
+        if id > self.next_clause_id {
+            self.next_clause_id = id;
+        }
+    }
+
+    #[inline]
     pub(crate) fn clause_id(&self, cref: u32) -> ClauseId {
         let base = cref as usize;
         let len = self.arena[base] as usize;

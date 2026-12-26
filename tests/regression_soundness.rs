@@ -1036,3 +1036,90 @@ fn chrono_threshold_1_vs_disabled_differential_fuzz() {
     }
     assert!(sat_cnt > 0 && unsat_cnt > 0, "sat={sat_cnt}, unsat={unsat_cnt}");
 }
+
+#[test]
+fn incremental_xor_after_bve_elimination_soundness() {
+    // 1. UNSAT variant: var 0 is inside a single length-3 explicit XOR (skipped by init_xor_engine
+    //    because component size < 2 and len < 5), eliminated by BVE in round 1, then a second
+    //    explicit XOR creates a size-2 component referencing var 0 in round 2.
+    let cfg = SolverConfig {
+        enable_xor: true,
+        enable_bve: true,
+        enable_inproc: true,
+        ..Default::default()
+    };
+    let mut s = Solver::new(8, cfg);
+    s.add_xor(&[0, 1, 2], true);
+    for v in 1..8u32 {
+        s.freeze_var(v);
+    }
+    s.add_clause(&[Lit::pos(0), Lit::pos(5)]);
+    s.add_clause(&[Lit::neg(0), Lit::pos(6)]);
+    assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Sat);
+
+    s.add_xor(&[2, 3, 4], false);
+    s.add_clause(&[Lit::neg(5)]);
+    s.add_clause(&[Lit::neg(6)]);
+    assert_eq!(
+        s.solve(SolveBudget::default()),
+        SolveStatus::Unsat,
+        "incremental XOR after BVE elimination must be UNSAT"
+    );
+
+    // 2. SAT variant: verify reconstructed model satisfies ALL explicit XORs and clauses.
+    let mut s2 = Solver::new(8, cfg);
+    s2.add_xor(&[0, 1, 2], true);
+    for v in 1..8u32 {
+        s2.freeze_var(v);
+    }
+    let extra_clauses = vec![
+        vec![Lit::pos(0), Lit::pos(5)],
+        vec![Lit::neg(0), Lit::pos(6)],
+    ];
+    for cl in &extra_clauses {
+        s2.add_clause(cl);
+    }
+    assert_eq!(s2.solve(SolveBudget::default()), SolveStatus::Sat);
+    s2.add_xor(&[2, 3, 4], false);
+    assert_eq!(s2.solve(SolveBudget::default()), SolveStatus::Sat);
+    let m: Vec<bool> = (0..8u32)
+        .map(|v| s2.value(Lit::pos(v)).unwrap_or(false))
+        .collect();
+    assert!(m[0] ^ m[1] ^ m[2], "first XOR violated in SAT model: {m:?}");
+    assert!(
+        !(m[2] ^ m[3] ^ m[4]),
+        "second XOR violated in SAT model: {m:?}"
+    );
+    assert!(
+        verify_model(&extra_clauses, |l| {
+            let v = m[l.var_idx()];
+            Some(if l.is_neg() { !v } else { v })
+        }),
+        "extra clauses violated in SAT model: {m:?}"
+    );
+}
+
+#[test]
+fn dimacs_parser_rejects_literal_overflow() {
+    use nodus::dimacs::try_parse_dimacs_bytes;
+    assert!(
+        try_parse_dimacs_bytes(b"p cnf 2 1\n4294967296 1 0\n").is_err(),
+        "u32 overflow literal must be rejected instead of wrapping to 0"
+    );
+    assert!(
+        try_parse_dimacs_bytes(b"p cnf 2 1\n-4294967297 1 0\n").is_err(),
+        "negative u32 overflow literal must be rejected"
+    );
+    assert!(
+        try_parse_dimacs_bytes(b"p cnf 2 1\n1073741824 1 0\n").is_err(),
+        "variable index exceeding Reason tag limit (0x3FFF_FFFF) must be rejected"
+    );
+    assert!(
+        try_parse_dimacs_bytes(b"p cnf 1073741824 1\n1 0\n").is_err(),
+        "header variable count exceeding 0x3FFF_FFFF must be rejected"
+    );
+    // Sanity: valid CNF still parses cleanly.
+    let inst = try_parse_dimacs_bytes(b"p cnf 2 1\n1 -2 0\n").unwrap();
+    assert_eq!(inst.n_vars, 2);
+    assert_eq!(inst.clauses.len(), 1);
+}

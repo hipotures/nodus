@@ -667,16 +667,26 @@ impl Solver {
             return;
         }
 
-        // 2. Append explicit `add_xor` equations.
+        // 2. Append explicit `add_xor` equations (skipping any referencing a BVE-eliminated var;
+        //    `encode_xor_cnf` always emits backing CNF clauses so soundness is preserved).
         for eq in &self.explicit_xors {
             let mut vars = Vec::with_capacity(eq.vars.len());
             let mut rhs = eq.rhs;
+            let mut has_elim = false;
             for &v in &eq.vars {
                 let r = self.resolve_rep(v << 1);
+                let rv = (r >> 1) as usize;
+                if self.eliminated[rv] {
+                    has_elim = true;
+                    break;
+                }
                 if (r & 1) != 0 {
                     rhs = !rhs;
                 }
                 vars.push(r >> 1);
+            }
+            if has_elim {
+                continue;
             }
             // Cancel duplicates mod 2.
             vars.sort_unstable();
@@ -815,7 +825,7 @@ impl Solver {
     ///
     /// High-fanout multi-component systems (`>= 16` matrices) retire after `2,000` conflicts;
     /// smaller spurious extracted XOR sets retire after `4,000` conflicts.
-    /// Never retires when explicit `add_xor` constraints are present (they have no backing clauses).
+    /// Never retires when explicit `add_xor` constraints are present (preserve caller XOR engine).
     pub(crate) fn maybe_retire_unproductive_xors(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
         if !self.has_xor_matrices || !self.explicit_xors.is_empty() {

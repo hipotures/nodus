@@ -997,6 +997,7 @@ impl PortfolioSolver {
             Some(ms) => {
                 let elapsed_ms = solve_start.elapsed().as_millis() as u64;
                 if elapsed_ms >= ms {
+                    self.last_stats = SolverStats::default();
                     return SolveStatus::Interrupted;
                 }
                 SolveBudget {

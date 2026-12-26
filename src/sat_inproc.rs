@@ -1557,42 +1557,92 @@ impl Solver {
                     self.trail_lim.push(tp);
                     self.enqueue(pos_lit, Reason::DECISION);
                     let re_cfl = self.propagate();
-                    if re_cfl.is_none() {
+                    if let Some(ref cfl) = re_cfl {
                         for idx in tp..self.trail.len() {
                             trail_pos[(self.trail[idx] >> 1) as usize] = idx;
                         }
-                        for &u in &common_units {
-                            if self.eval(u) == 1 {
-                                let uv = (u >> 1) as usize;
-                                let r = self.vardata[uv].reason;
-                                let final_cid = if r.is_binary() {
-                                    seed_buf.clear();
-                                    seed_buf.push(r.payload());
-                                    self.find_binary_id(r.payload(), u)
-                                } else if r.is_clause() {
-                                    let cref = r.payload();
-                                    let base = cref as usize;
-                                    let len = self.arena[base] as usize;
-                                    let start = base + CLAUSE_HDR_WORDS;
-                                    seed_buf.clear();
-                                    seed_buf.extend_from_slice(&self.arena[start + 1..start + len]);
-                                    self.clause_id(cref)
-                                } else {
-                                    continue;
-                                };
-                                self.build_probe_rup_chain(
-                                    pos_lit,
-                                    &seed_buf,
-                                    final_cid,
-                                    &trail_pos,
-                                    &mut cone_mark,
-                                    &mut cone_stamp,
-                                    &mut lvl0_ids,
-                                    &mut cone_pos,
-                                    &mut hint_buf,
-                                );
-                                pos_proofs.push((u, hint_buf.clone()));
+                        seed_buf.clear();
+                        let final_cid = match *cfl {
+                            Conflict::Binary(a, b) => {
+                                seed_buf.push(a);
+                                seed_buf.push(b);
+                                self.find_binary_id(a, b)
                             }
+                            Conflict::Clause(cref) => {
+                                let base = cref as usize;
+                                let len = self.arena[base] as usize;
+                                let start = base + CLAUSE_HDR_WORDS;
+                                seed_buf.extend_from_slice(&self.arena[start..start + len]);
+                                self.clause_id(cref)
+                            }
+                            Conflict::Xor(_, _) => unreachable!("XOR disabled when PROOF == true"),
+                        };
+                        self.build_probe_rup_chain(
+                            pos_lit,
+                            &seed_buf,
+                            final_cid,
+                            &trail_pos,
+                            &mut cone_mark,
+                            &mut cone_stamp,
+                            &mut lvl0_ids,
+                            &mut cone_pos,
+                            &mut hint_buf,
+                        );
+                        self.backtrack_no_phase(0);
+                        self.probe_units += 1;
+                        if self.eval(neg_lit) == 0 {
+                            let pre = self.trail.len();
+                            self.enqueue(neg_lit, Reason::DECISION);
+                            let uid = self.alloc_clause_id();
+                            if let Some(ref mut w) = self.lrat {
+                                w.add_clause(uid, &[neg_lit], &hint_buf);
+                            }
+                            self.unit_id[v as usize] = uid;
+                            if let Some(cfl0) = self.propagate() {
+                                self.log_level0_props_and_conflict(pre, Some(&cfl0));
+                                self.ok = false;
+                                return;
+                            }
+                            if self.trail.len() > pre {
+                                self.log_level0_props_and_conflict(pre, None);
+                            }
+                        }
+                        continue;
+                    }
+                    for idx in tp..self.trail.len() {
+                        trail_pos[(self.trail[idx] >> 1) as usize] = idx;
+                    }
+                    for &u in &common_units {
+                        if self.eval(u) == 1 {
+                            let uv = (u >> 1) as usize;
+                            let r = self.vardata[uv].reason;
+                            let final_cid = if r.is_binary() {
+                                seed_buf.clear();
+                                seed_buf.push(r.payload());
+                                self.find_binary_id(r.payload(), u)
+                            } else if r.is_clause() {
+                                let cref = r.payload();
+                                let base = cref as usize;
+                                let len = self.arena[base] as usize;
+                                let start = base + CLAUSE_HDR_WORDS;
+                                seed_buf.clear();
+                                seed_buf.extend_from_slice(&self.arena[start + 1..start + len]);
+                                self.clause_id(cref)
+                            } else {
+                                continue;
+                            };
+                            self.build_probe_rup_chain(
+                                pos_lit,
+                                &seed_buf,
+                                final_cid,
+                                &trail_pos,
+                                &mut cone_mark,
+                                &mut cone_stamp,
+                                &mut lvl0_ids,
+                                &mut cone_pos,
+                                &mut hint_buf,
+                            );
+                            pos_proofs.push((u, hint_buf.clone()));
                         }
                     }
                     self.backtrack_no_phase(0);
@@ -1600,30 +1650,31 @@ impl Solver {
                     for (u, neg_hints) in common_neg_hints.drain(..) {
                         match self.eval(u) {
                             -1 => {
-                                // Emit contradiction proof if needed using pos_proofs.
-                                if let Some((_, pos_h)) = pos_proofs.iter().find(|&&(q, _)| q == u)
-                                {
-                                    let id_pu = if !self.has_binary(neg_lit, u) {
-                                        let bid = self.alloc_clause_id();
-                                        if let Some(ref mut w) = self.lrat {
-                                            w.add_clause(bid, &[neg_lit, u], pos_h);
-                                        }
-                                        self.attach_binary_dedup_proof(neg_lit, u, bid);
-                                        bid
-                                    } else {
-                                        self.find_binary_id(neg_lit, u)
-                                    };
-                                    let u_id = self.unit_id[(u >> 1) as usize];
-                                    let mut uh = Vec::with_capacity(neg_hints.len() + 2);
-                                    uh.push(u_id);
-                                    uh.push(id_pu);
-                                    uh.extend_from_slice(&neg_hints);
-                                    let eid = self.alloc_clause_id();
+                                // Emit contradiction proof using pos_proofs; never set UNSAT without LRAT empty clause.
+                                let Some((_, pos_h)) = pos_proofs.iter().find(|&&(q, _)| q == u)
+                                else {
+                                    continue;
+                                };
+                                let id_pu = if !self.has_binary(neg_lit, u) {
+                                    let bid = self.alloc_clause_id();
                                     if let Some(ref mut w) = self.lrat {
-                                        w.add_clause(eid, &[], &uh);
+                                        w.add_clause(bid, &[neg_lit, u], pos_h);
                                     }
-                                    self.lrat_empty_emitted = true;
+                                    self.attach_binary_dedup_proof(neg_lit, u, bid);
+                                    bid
+                                } else {
+                                    self.find_binary_id(neg_lit, u)
+                                };
+                                let u_id = self.unit_id[(u >> 1) as usize];
+                                let mut uh = Vec::with_capacity(neg_hints.len() + 2);
+                                uh.push(u_id);
+                                uh.push(id_pu);
+                                uh.extend_from_slice(&neg_hints);
+                                let eid = self.alloc_clause_id();
+                                if let Some(ref mut w) = self.lrat {
+                                    w.add_clause(eid, &[], &uh);
                                 }
+                                self.lrat_empty_emitted = true;
                                 self.ok = false;
                                 return;
                             }
@@ -4177,6 +4228,7 @@ impl Solver {
                                 GateEntry { out_lit: out, proof },
                             ) {
                                 if PROOF {
+                                    found_contra = true;
                                     break 'xor3;
                                 }
                                 self.ok = false;
@@ -4200,7 +4252,7 @@ impl Solver {
                         if !d2.is_empty() { w.delete_clauses(&d2); }
                     }
                     // Keep solver's monotonic clause ID allocator synchronized.
-                    while self.alloc_clause_id() < next_id {}
+                    self.sync_clause_id(next_id);
                     self.lrat_empty_emitted = true;
                     self.ok = false;
                     return total_merged;
@@ -4224,7 +4276,7 @@ impl Solver {
                     }
                 }
                 // Sync solver's clause ID counter with `next_id`.
-                while self.alloc_clause_id() < next_id {}
+                self.sync_clause_id(next_id);
                 let mut unused_ids = Vec::new();
                 for (a, b, id_ab, id_ba) in emitted_pairs {
                     let added_ab = self.attach_binary_dedup_proof(a ^ 1, b, id_ab);
