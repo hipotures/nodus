@@ -370,16 +370,117 @@ impl Solver {
             }
         }
         let mut irred_long = 0usize;
+        let mut irred_tern = 0usize;
         for &cref in &self.clause_refs {
-            let meta = self.arena[cref as usize + 1];
+            let base = cref as usize;
+            let meta = self.arena[base + 1];
             if !meta_is_deleted(meta) && !meta_is_learnt(meta) {
                 irred_long += 1;
+                if self.arena[base] == 3 {
+                    irred_tern += 1;
+                }
             }
         }
         let total = self.bin_clause_count + irred_long;
         self.profile_bin_ratio = (self.bin_clause_count as f64) / (total.max(1) as f64);
+        self.profile_ternary_ratio = (irred_tern as f64) / (total.max(1) as f64);
         self.profile_big_roots = big_roots;
         self.profile_computed = true;
+    }
+
+    /// Collect a bounded, round-robin-rotated slice of active variables with high
+    /// irredundant ternary degree:
+    /// - up to `sel_budget` polarized ternary selectors (e.g. `sel => (a != b)` where
+    ///   one polarity dominates `mx >= 6 && mx >= 4 * mn`), and
+    /// - up to `hub_budget` high-degree ternary hubs (`p + n >= 12`).
+    fn selector_probe_candidates(&self, sel_budget: usize, hub_budget: usize) -> Vec<u32> {
+        if sel_budget == 0 && hub_budget == 0 {
+            return Vec::new();
+        }
+        let mut tpos = vec![0u32; self.n_vars];
+        let mut tneg = vec![0u32; self.n_vars];
+        for &cref in &self.clause_refs {
+            let base = cref as usize;
+            let meta = self.arena[base + 1];
+            if meta_is_deleted(meta) || meta_is_learnt(meta) || self.arena[base] != 3 {
+                continue;
+            }
+            let start = base + CLAUSE_HDR_WORDS;
+            let l0 = self.arena[start];
+            let l1 = self.arena[start + 1];
+            let l2 = self.arena[start + 2];
+            if self.values[l0 as usize] == 1
+                || self.values[l1 as usize] == 1
+                || self.values[l2 as usize] == 1
+            {
+                continue;
+            }
+            for l in [l0, l1, l2] {
+                let v = (l >> 1) as usize;
+                if !self.eliminated[v] && self.values[l as usize] == 0 {
+                    if (l & 1) == 0 {
+                        tpos[v] += 1;
+                    } else {
+                        tneg[v] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut sel_pool: Vec<(u32, u32, u32)> = Vec::new();
+        let mut hub_pool: Vec<(u32, u32, u32)> = Vec::new();
+        for v in 0..self.n_vars as u32 {
+            let vi = v as usize;
+            if self.eliminated[vi] || self.values[vi << 1] != 0 {
+                continue;
+            }
+            let p = tpos[vi];
+            let n = tneg[vi];
+            let tot = p + n;
+            let mx = p.max(n);
+            let mn = p.min(n);
+            if sel_budget > 0 && mx >= 6 && mx >= mn.saturating_mul(4) {
+                sel_pool.push((mx, tot, v));
+            }
+            if hub_budget > 0 && tot >= 12 {
+                hub_pool.push((tot, mx, v));
+            }
+        }
+
+        let sort_desc = |a: &(u32, u32, u32), b: &(u32, u32, u32)| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        };
+        sel_pool.sort_unstable_by(sort_desc);
+        hub_pool.sort_unstable_by(sort_desc);
+
+        let mut out = Vec::with_capacity(sel_budget + hub_budget);
+        let round = self.inproc_rounds as usize;
+        if !sel_pool.is_empty() && sel_budget > 0 {
+            let len = sel_pool.len();
+            let start = (round.saturating_mul(sel_budget)) % len;
+            let take = sel_budget.min(len);
+            for i in 0..take {
+                out.push(sel_pool[(start + i) % len].2);
+            }
+        }
+        if !hub_pool.is_empty() && hub_budget > 0 {
+            let len = hub_pool.len();
+            let start = (round.saturating_mul(hub_budget)) % len;
+            let mut added = 0usize;
+            for i in 0..len {
+                if added >= hub_budget {
+                    break;
+                }
+                let v = hub_pool[(start + i) % len].2;
+                if !out.contains(&v) {
+                    out.push(v);
+                    added += 1;
+                }
+            }
+        }
+        out
     }
 
     /// Run BIG (SCC + transitive reduction + probing) and AVX-512 subsumption/SSR.
@@ -1054,7 +1155,7 @@ impl Solver {
             self.log_level0_props_and_conflict(pre_len0, None);
         }
 
-        if !PROOF && !self.profile_computed {
+        if !self.profile_computed {
             self.compute_formula_profile();
         }
         // Adaptive probing mode:
@@ -1068,6 +1169,20 @@ impl Solver {
                 && (self.inproc_rounds < 2
                     || self.last_probe_units > 0
                     || (self.conflicts < 10_000 && self.zero_probe_rounds < 2)));
+        // Self-adapting selector-biased probing: on ternary-rich CNFs (e.g. conditional
+        // equivalence encodings `sel => (a != b)` alongside 3-XOR hubs), mix a bounded
+        // slice of high-ternary-degree active variables into the probe candidate set.
+        // Uses the exact same LRAT proof chain path when `PROOF == true`.
+        let use_sel_probe = self.profile_ternary_ratio >= 0.15
+            && (self.conflicts == 0
+                || self.inproc_rounds < 4
+                || self.last_probe_units > 0
+                || (self.conflicts < 10_000 && self.zero_probe_rounds < 2));
+        let sel_cands = if use_sel_probe {
+            self.selector_probe_candidates(16, 16)
+        } else {
+            Vec::new()
+        };
         let units_before = self.probe_units;
 
         let mut cands: Vec<u32> = Vec::with_capacity(if use_dom_hbr { 160 } else { 128 });
@@ -1092,19 +1207,36 @@ impl Solver {
                     act_cands.push(v);
                 }
             }
-            if root_cands.is_empty() {
+            if root_cands.is_empty() && sel_cands.is_empty() {
                 return;
             }
             root_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
             let max_cands = 160usize;
             let mut picked = vec![false; self.n_vars];
+            for &v in &sel_cands {
+                if cands.len() >= max_cands {
+                    break;
+                }
+                if !picked[v as usize] {
+                    picked[v as usize] = true;
+                    cands.push(v);
+                }
+            }
             if self.conflicts > 0 {
+                let act_cap = if sel_cands.is_empty() { 128usize } else { 96usize };
                 act_cands.sort_unstable_by(|&a, &b| {
                     self.heap.activity[b as usize].total_cmp(&self.heap.activity[a as usize])
                 });
-                for &v in act_cands.iter().take(128) {
-                    picked[v as usize] = true;
-                    cands.push(v);
+                let mut added_act = 0usize;
+                for &v in &act_cands {
+                    if added_act >= act_cap || cands.len() >= max_cands {
+                        break;
+                    }
+                    if !picked[v as usize] {
+                        picked[v as usize] = true;
+                        cands.push(v);
+                        added_act += 1;
+                    }
                 }
             }
             for &(_, v) in &root_cands {
@@ -1117,23 +1249,58 @@ impl Solver {
                 }
             }
         } else {
-            for v in 0..self.n_vars as u32 {
-                let vi = v as usize;
-                if !self.eliminated[vi]
-                    && self.values[vi << 1] == 0
-                    && (!self.bin_watches[vi << 1].is_empty()
-                        || !self.bin_watches[(vi << 1) | 1].is_empty())
-                {
+            let max_cands = 128usize;
+            if sel_cands.is_empty() {
+                for v in 0..self.n_vars as u32 {
+                    let vi = v as usize;
+                    if !self.eliminated[vi]
+                        && self.values[vi << 1] == 0
+                        && (!self.bin_watches[vi << 1].is_empty()
+                            || !self.bin_watches[(vi << 1) | 1].is_empty())
+                    {
+                        cands.push(v);
+                    }
+                }
+                if cands.is_empty() {
+                    return;
+                }
+                cands.sort_unstable_by(|&a, &b| {
+                    self.heap.activity[b as usize].total_cmp(&self.heap.activity[a as usize])
+                });
+                cands.truncate(max_cands);
+            } else {
+                let mut picked = vec![false; self.n_vars];
+                for &v in &sel_cands {
+                    if cands.len() >= max_cands {
+                        break;
+                    }
+                    if !picked[v as usize] {
+                        picked[v as usize] = true;
+                        cands.push(v);
+                    }
+                }
+                let mut act_cands: Vec<u32> = Vec::new();
+                for v in 0..self.n_vars as u32 {
+                    let vi = v as usize;
+                    if !self.eliminated[vi]
+                        && !picked[vi]
+                        && self.values[vi << 1] == 0
+                        && (!self.bin_watches[vi << 1].is_empty()
+                            || !self.bin_watches[(vi << 1) | 1].is_empty())
+                    {
+                        act_cands.push(v);
+                    }
+                }
+                act_cands.sort_unstable_by(|&a, &b| {
+                    self.heap.activity[b as usize].total_cmp(&self.heap.activity[a as usize])
+                });
+                for &v in &act_cands {
+                    if cands.len() >= max_cands {
+                        break;
+                    }
                     cands.push(v);
                 }
             }
-            if cands.is_empty() {
-                return;
-            }
-            cands.sort_unstable_by(|&a, &b| {
-                self.heap.activity[b as usize].total_cmp(&self.heap.activity[a as usize])
-            });
-            cands.truncate(128);
         }
 
         let prop_budget = if self.conflicts == 0 {
@@ -5133,6 +5300,35 @@ mod tests {
         s.add_clause(&[!g1, !g2]);
         let _ = s.run_congruence();
         assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Unsat);
+    }
+
+    #[test]
+    fn test_selector_probe_derives_unit() {
+        let mut s = Solver::new(16, SolverConfig::default());
+        let sel = Lit::pos(0);
+        let a = Lit::pos(1);
+        let b = Lit::pos(2);
+        // Under sel = true: (~sel | a) sets a=true, then (~sel | ~a | b) & (~sel | ~a | ~b) conflict.
+        s.add_clause(&[!sel, a]);
+        s.add_clause(&[!sel, !a, b]);
+        s.add_clause(&[!sel, !a, !b]);
+        // Conditional equivalence pairs (~sel | x | y), (~sel | ~x | ~y) so sel is a strong
+        // polarized ternary selector (tneg = 14, tpos = 0).
+        for i in 0..6u32 {
+            let x = Lit::pos(3 + 2 * i);
+            let y = Lit::pos(4 + 2 * i);
+            s.add_clause(&[!sel, x, y]);
+            s.add_clause(&[!sel, !x, !y]);
+        }
+        s.compute_formula_profile();
+        assert!(s.profile_ternary_ratio >= 0.8);
+        let cands = s.selector_probe_candidates(16, 16);
+        assert_eq!(cands.first().copied(), Some(0));
+
+        s.inproc_probe_hbr();
+        assert!(s.probe_units >= 1);
+        assert_eq!(s.eval(0), -1, "selector var 0 must be forced false by probing");
+        assert_eq!(s.solve(SolveBudget::default()), SolveStatus::Sat);
     }
 }
 
