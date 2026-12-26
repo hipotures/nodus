@@ -15,12 +15,11 @@
 
 use crate::sat_inproc::ReconEntry;
 use crate::sat_parallel::{
-    ClauseHub, EPOCH_IMPORT_LIMIT, ExportBuffer, SharedClause,
+    ClauseHub, EPOCH_IMPORT_LIMIT, ExportBuffer, SharedClause, TwoGenSeen,
 };
 use crate::sat_proof::{ClauseId, LratWriter};
 use crate::sat_telemetry::VisualisPublisher;
 use crate::sat_xor::{XorEq, XorMatrix, XorWatch};
-use std::collections::HashSet;
 use std::io;
 use std::ops::Not;
 use std::sync::Arc;
@@ -792,6 +791,7 @@ pub struct Solver {
     reduce_count: u64,
     fast_lbd: f64,
     slow_lbd: f64,
+    ema_size: f64,
     confs_since_restart: u64,
     pub(crate) stable: bool,
     mode_limit: u64,
@@ -900,9 +900,11 @@ pub struct Solver {
     last_import_time: Instant,
     export_buf: ExportBuffer,
     export_batch_scratch: Vec<SharedClause>,
-    local_export_seen: HashSet<u64>,
-    local_import_seen: HashSet<u64>,
-    import_buf: Vec<(Vec<u32>, u16, u64)>,
+    local_export_seen: TwoGenSeen,
+    local_import_seen: TwoGenSeen,
+    import_buf: Vec<SharedClause>,
+    last_import_accepted: usize,
+    last_import_total: usize,
     shared_imported: u64,
     shared_dropped: u64,
     shared_exported: u64,
@@ -1006,6 +1008,7 @@ impl Solver {
             reduce_count: 0,
             fast_lbd: 0.0,
             slow_lbd: 0.0,
+            ema_size: 0.0,
             confs_since_restart: 0,
             stable: cfg.initial_stable || cfg.stable_only,
             mode_limit,
@@ -1100,9 +1103,11 @@ impl Solver {
             last_import_time: now,
             export_buf: ExportBuffer::default(),
             export_batch_scratch: Vec::new(),
-            local_export_seen: HashSet::new(),
-            local_import_seen: HashSet::new(),
+            local_export_seen: TwoGenSeen::new(32_768),
+            local_import_seen: TwoGenSeen::new(32_768),
             import_buf: Vec::new(),
+            last_import_accepted: 0,
+            last_import_total: 0,
             shared_imported: 0,
             shared_dropped: 0,
             shared_exported: 0,
@@ -1390,6 +1395,56 @@ impl Solver {
             &mapped_storage
         };
         self.add_clause_internal(lits);
+    }
+
+    /// Fast loader for already-normalized (sorted, deduped, non-tautological, non-satisfied)
+    /// clauses emitted by `export_simplified_cnf_csr` during prefork transfer.
+    #[inline]
+    pub(crate) fn add_simplified_clause(&mut self, lits: &[u32]) {
+        if !self.ok {
+            return;
+        }
+        debug_assert_eq!(self.decision_level(), 0);
+        match lits.len() {
+            0 => self.ok = false,
+            1 => {
+                let u = lits[0];
+                match self.eval(u) {
+                    -1 => self.ok = false,
+                    0 => self.enqueue(u, Reason::DECISION),
+                    _ => {}
+                }
+            }
+            2 => {
+                let (a, b) = (lits[0], lits[1]);
+                let va = self.eval(a);
+                let vb = self.eval(b);
+                if va == 1 || vb == 1 {
+                    return;
+                }
+                if va == -1 && vb == -1 {
+                    self.ok = false;
+                } else if va == -1 {
+                    self.enqueue(b, Reason::DECISION);
+                } else if vb == -1 {
+                    self.enqueue(a, Reason::DECISION);
+                } else {
+                    self.bin_watches[(a ^ 1) as usize].push(b);
+                    self.bin_watches[(b ^ 1) as usize].push(a);
+                    self.bin_clause_count += 1;
+                }
+            }
+            _ => {
+                let l0 = lits[0];
+                let l1 = lits[1];
+                let cref = self.arena.len() as u32;
+                self.arena.push(lits.len() as u32);
+                self.arena.push(pack_meta(0, 0, 0));
+                self.arena.extend_from_slice(lits);
+                self.clause_refs.push(cref);
+                self.attach_clause(cref, l0, l1);
+            }
+        }
     }
 
     /// Add a clause whose literals are already in the internal variable namespace
@@ -2036,15 +2091,24 @@ impl Solver {
                 let a_slow = 1.0 / (self.conflicts.min(10_000) as f64);
                 self.fast_lbd += a_fast * (lbd as f64 - self.fast_lbd);
                 self.slow_lbd += a_slow * (lbd as f64 - self.slow_lbd);
+                self.ema_size += a_slow * (self.learnt.len() as f64 - self.ema_size);
 
                 // Stage short learnt clauses locally (zero mutex during conflict analysis).
-                // Never export clauses containing local factoring extension variables.
+                // Gimsatul adaptive filter: always export units/binaries/tier1; larger clauses
+                // must beat `0.5 * slow_lbd` and `ema_size`. Never export factoring ext vars.
                 if !PROOF {
                     if let Some(ref hub) = self.clause_hub {
                         let max_lbd = hub.max_export_lbd;
-                        let len_ok = self.learnt.len() <= 2
-                            || (lbd <= max_lbd && self.learnt.len() <= 6);
-                        if len_ok
+                        let t1 = self.tier1[self.stable as usize];
+                        let len = self.learnt.len();
+                        let export_ok = len <= 2
+                            || (lbd <= t1 && len <= 6)
+                            || (lbd <= max_lbd
+                                && len <= 6
+                                && (self.conflicts < 100
+                                    || ((lbd as f64) <= (0.5 * self.slow_lbd).max(2.0)
+                                        && (len as f64) <= self.ema_size.max(3.0))));
+                        if export_ok
                             && (!self.has_ext_vars
                                 || self
                                     .learnt
@@ -2397,25 +2461,29 @@ impl Solver {
         self.last_import_confs = self.conflicts;
         self.last_import_time = Instant::now();
 
-        let mut buf = std::mem::take(&mut self.import_buf);
-        hub.import_batch(
-            self.worker_id,
-            &mut self.hub_cursor,
-            EPOCH_IMPORT_LIMIT,
-            &mut buf,
-        );
+        let eff_limit = if self.last_import_total >= 32
+            && self.last_import_accepted.saturating_mul(4) < self.last_import_total
+        {
+            (EPOCH_IMPORT_LIMIT / 2).max(32)
+        } else {
+            EPOCH_IMPORT_LIMIT
+        };
 
-        for (raw_lits, lbd, hash) in &buf {
+        let mut buf = std::mem::take(&mut self.import_buf);
+        hub.import_batch(self.worker_id, &mut self.hub_cursor, eff_limit, &mut buf);
+
+        let mut accepted_now = 0usize;
+        let total_now = buf.len();
+        for sc in &buf {
             if !self.ok {
                 break;
             }
-            if !self.local_import_seen.insert(*hash) {
+            let raw_lits = sc.as_slice();
+            let lbd = sc.lbd;
+            let hash = sc.hash;
+            if !self.local_import_seen.insert(hash) {
                 self.shared_dropped += 1;
                 continue;
-            }
-            if self.local_import_seen.len() > 65_536 {
-                self.local_import_seen.clear();
-                self.local_import_seen.insert(*hash);
             }
             self.add_buf.clear();
             let mut skip = false;
@@ -2458,6 +2526,7 @@ impl Solver {
             match self.add_buf.len() {
                 0 => {
                     self.shared_imported += 1;
+                    accepted_now += 1;
                     self.ok = false;
                     break;
                 }
@@ -2465,6 +2534,7 @@ impl Solver {
                     let u = self.add_buf[0];
                     if self.eval(u) == 0 {
                         self.shared_imported += 1;
+                        accepted_now += 1;
                         self.enqueue(u, Reason::DECISION);
                     } else {
                         self.shared_dropped += 1;
@@ -2476,18 +2546,20 @@ impl Solver {
                     self.attach_binary_dedup(a, b);
                     if self.bin_clause_count > prev_cnt {
                         self.shared_imported += 1;
+                        accepted_now += 1;
                     } else {
                         self.shared_dropped += 1;
                     }
                 }
                 _ => {
                     self.shared_imported += 1;
+                    accepted_now += 1;
                     let l0 = self.add_buf[0];
                     let l1 = self.add_buf[1];
                     let cref = self.arena.len() as u32;
                     // Never lock foreign clauses into permanent Core tier (LBD <= 2);
                     // if locally useful, `bump_clause` will naturally promote them.
-                    let eff_lbd = (*lbd).max(3).min(self.add_buf.len() as u16);
+                    let eff_lbd = lbd.max(3).min(self.add_buf.len() as u16);
                     self.arena.push(self.add_buf.len() as u32);
                     self.arena.push(pack_meta(eff_lbd, 1, 1));
                     self.arena.extend_from_slice(&self.add_buf);
@@ -2497,6 +2569,8 @@ impl Solver {
                 }
             }
         }
+        self.last_import_accepted = accepted_now;
+        self.last_import_total = total_now;
         buf.clear();
         self.import_buf = buf;
     }

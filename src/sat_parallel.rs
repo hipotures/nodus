@@ -6,7 +6,7 @@
 
 use crate::sat_core::{Lit, SolveBudget, SolveStatus, Solver, SolverConfig, SolverStats};
 use crate::sat_telemetry::VisualisPublisher;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,19 +53,83 @@ impl Default for PortfolioConfig {
     }
 }
 
-/// Shared clause record exchanged between portfolio workers.
-#[derive(Clone)]
-pub(crate) struct SharedClause {
+/// Flat CSR snapshot of a simplified level-0 formula (zero per-clause heap allocations).
+pub(crate) struct CsrCnf {
+    pub(crate) n_vars: usize,
     pub(crate) lits: Vec<u32>,
+    pub(crate) offsets: Vec<usize>,
+}
+
+enum WorkerInput {
+    Csr(Arc<CsrCnf>),
+    Raw(Arc<Vec<Vec<Lit>>>),
+}
+
+/// Fixed-capacity two-generation hash deduplication cache: when `curr` reaches `cap`,
+/// it rotates into `prev` and `curr` starts fresh — preventing wipe-all duplicate bursts.
+pub(crate) struct TwoGenSeen {
+    curr: HashSet<u64>,
+    prev: HashSet<u64>,
+    cap: usize,
+}
+
+impl TwoGenSeen {
+    pub(crate) fn new(half_cap: usize) -> Self {
+        Self {
+            curr: HashSet::with_capacity(half_cap.min(4096)),
+            prev: HashSet::new(),
+            cap: half_cap.max(64),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, h: u64) -> bool {
+        if self.curr.contains(&h) || self.prev.contains(&h) {
+            return false;
+        }
+        if self.curr.len() >= self.cap {
+            std::mem::swap(&mut self.curr, &mut self.prev);
+            self.curr.clear();
+        }
+        self.curr.insert(h)
+    }
+}
+
+/// Inline shared clause record exchanged between portfolio workers (zero heap allocs).
+#[derive(Clone, Copy)]
+pub(crate) struct SharedClause {
+    pub(crate) lits: [u32; 6],
+    pub(crate) len: u8,
     pub(crate) lbd: u16,
     pub(crate) origin: usize,
     pub(crate) hash: u64,
 }
 
+impl SharedClause {
+    #[inline]
+    pub(crate) fn from_slice(src: &[u32], lbd: u16, origin: usize, hash: u64) -> Self {
+        debug_assert!(!src.is_empty() && src.len() <= 6);
+        let mut lits = [0u32; 6];
+        lits[..src.len()].copy_from_slice(src);
+        Self {
+            lits,
+            len: src.len() as u8,
+            lbd,
+            origin,
+            hash,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u32] {
+        &self.lits[..self.len as usize]
+    }
+}
+
 struct ClausePool {
-    items: Vec<SharedClause>,
+    items: VecDeque<SharedClause>,
     base_seq: u64,
-    seen: HashSet<u64>,
+    seen: TwoGenSeen,
 }
 
 const MAX_SHARED_POOL: usize = 32_768;
@@ -76,7 +140,7 @@ pub(crate) const EPOCH_LITERAL_BUDGET: usize = 600;
 /// Maximum clauses imported per worker in a single epoch.
 pub(crate) const EPOCH_IMPORT_LIMIT: usize = 128;
 
-/// Per-worker priority-tiered local export buffer (zero locks during conflict analysis).
+/// Per-worker priority-tiered local export buffer (zero locks, zero heap allocs on stage/drain).
 ///
 /// Priority order when flushing at an epoch boundary:
 /// 1. Level-0 units (`len == 1`) — always exported, outside literal budget.
@@ -87,8 +151,8 @@ pub(crate) const EPOCH_IMPORT_LIMIT: usize = 128;
 pub(crate) struct ExportBuffer {
     units: Vec<(u32, u64)>,
     binaries: Vec<([u32; 2], u64)>,
-    lbd2: Vec<(Vec<u32>, u64)>,
-    lbd3: Vec<(Vec<u32>, u64)>,
+    lbd2: Vec<([u32; 6], u8, u64)>,
+    lbd3: Vec<([u32; 6], u8, u64)>,
 }
 
 impl ExportBuffer {
@@ -105,14 +169,14 @@ impl ExportBuffer {
             && self.lbd3.is_empty()
     }
 
-    /// Stage a candidate clause locally (never takes any mutex).
+    /// Stage a candidate clause locally (never takes any mutex, zero heap allocation).
     #[inline]
     pub(crate) fn stage(
         &mut self,
         lits: &[u32],
         lbd: u16,
         max_lbd: u16,
-        local_seen: &mut HashSet<u64>,
+        local_seen: &mut TwoGenSeen,
     ) {
         let len = lits.len();
         if len == 0 || len > 6 {
@@ -125,10 +189,6 @@ impl ExportBuffer {
         if !local_seen.insert(h) {
             return;
         }
-        if local_seen.len() > 65_536 {
-            local_seen.clear();
-            local_seen.insert(h);
-        }
         match len {
             1 => self.units.push((lits[0], h)),
             2 => {
@@ -136,14 +196,18 @@ impl ExportBuffer {
                     self.binaries.push(([lits[0], lits[1]], h));
                 }
             }
-            _ if lbd <= 2 && len <= 6 => {
+            _ if lbd <= 2 => {
                 if self.lbd2.len() < 512 {
-                    self.lbd2.push((lits.to_vec(), h));
+                    let mut buf = [0u32; 6];
+                    buf[..len].copy_from_slice(lits);
+                    self.lbd2.push((buf, len as u8, h));
                 }
             }
             _ => {
                 if self.lbd3.len() < 256 {
-                    self.lbd3.push((lits.to_vec(), h));
+                    let mut buf = [0u32; 6];
+                    buf[..len].copy_from_slice(lits);
+                    self.lbd3.push((buf, len as u8, h));
                 }
             }
         }
@@ -161,12 +225,7 @@ impl ExportBuffer {
         let mut exported_unit = false;
         for (u, h) in self.units.drain(..) {
             exported_unit = true;
-            out.push(SharedClause {
-                lits: vec![u],
-                lbd: 1,
-                origin,
-                hash: h,
-            });
+            out.push(SharedClause::from_slice(&[u], 1, origin, h));
         }
 
         let mut used_lits = 0usize;
@@ -175,34 +234,31 @@ impl ExportBuffer {
                 break;
             }
             used_lits += 2;
-            out.push(SharedClause {
-                lits: vec![a, b],
-                lbd: 2,
-                origin,
-                hash: h,
-            });
+            out.push(SharedClause::from_slice(&[a, b], 2, origin, h));
         }
-        for (cl, h) in self.lbd2.drain(..) {
-            let n = cl.len();
+        for (lits, len, h) in self.lbd2.drain(..) {
+            let n = len as usize;
             if used_lits + n > literal_budget {
                 break;
             }
             used_lits += n;
             out.push(SharedClause {
-                lits: cl,
+                lits,
+                len,
                 lbd: 2,
                 origin,
                 hash: h,
             });
         }
-        for (cl, h) in self.lbd3.drain(..) {
-            let n = cl.len();
+        for (lits, len, h) in self.lbd3.drain(..) {
+            let n = len as usize;
             if used_lits + n > literal_budget {
                 break;
             }
             used_lits += n;
             out.push(SharedClause {
-                lits: cl,
+                lits,
+                len,
                 lbd: 3,
                 origin,
                 hash: h,
@@ -257,9 +313,9 @@ impl ClauseHub {
             live_xor_props: AtomicU64::new(0),
             live_shared_imported: AtomicU64::new(0),
             pool: Mutex::new(ClausePool {
-                items: Vec::with_capacity(4096),
+                items: VecDeque::with_capacity(4096),
                 base_seq: 0,
-                seen: HashSet::with_capacity(8192),
+                seen: TwoGenSeen::new(MAX_SHARED_SEEN / 2),
             }),
         }
     }
@@ -278,7 +334,7 @@ impl ClauseHub {
         h1 ^ h2.rotate_left(31)
     }
 
-    /// Push a pre-budgeted batch of clauses in a single mutex acquisition.
+    /// Push a pre-budgeted batch of inline clauses in a single mutex acquisition (zero allocs).
     /// Returns the number of newly accepted clauses.
     pub(crate) fn export_batch(&self, batch: &[SharedClause], has_unit: bool) -> u64 {
         if batch.is_empty() {
@@ -286,20 +342,15 @@ impl ClauseHub {
         }
         let mut pushed = 0u64;
         if let Ok(mut pool) = self.pool.lock() {
-            for sc in batch {
+            for &sc in batch {
                 if !pool.seen.insert(sc.hash) {
                     continue;
                 }
-                if pool.seen.len() > MAX_SHARED_SEEN {
-                    pool.seen.clear();
-                    pool.seen.insert(sc.hash);
-                }
                 if pool.items.len() >= MAX_SHARED_POOL {
-                    let drop_n = MAX_SHARED_POOL / 4;
-                    pool.items.drain(0..drop_n);
-                    pool.base_seq += drop_n as u64;
+                    pool.items.pop_front();
+                    pool.base_seq += 1;
                 }
-                pool.items.push(sc.clone());
+                pool.items.push_back(sc);
                 pushed += 1;
             }
             if pushed > 0 {
@@ -313,13 +364,13 @@ impl ClauseHub {
         pushed
     }
 
-    /// Import up to `max_batch` new clauses from other workers in a single lock.
+    /// Import up to `max_batch` new inline clauses from other workers in a single lock (zero allocs).
     pub(crate) fn import_batch(
         &self,
         worker_id: usize,
         cursor: &mut u64,
         max_batch: usize,
-        out: &mut Vec<(Vec<u32>, u16, u64)>,
+        out: &mut Vec<SharedClause>,
     ) {
         out.clear();
         if self.total_seq.load(Ordering::Acquire) <= *cursor {
@@ -331,9 +382,9 @@ impl ClauseHub {
             }
             let start = (*cursor - pool.base_seq) as usize;
             let end = pool.items.len().min(start + max_batch);
-            for sc in &pool.items[start..end] {
+            for sc in pool.items.range(start..end) {
                 if sc.origin != worker_id {
-                    out.push((sc.lits.clone(), sc.lbd, sc.hash));
+                    out.push(*sc);
                 }
             }
             *cursor = pool.base_seq + end as u64;
@@ -923,10 +974,11 @@ impl PortfolioSolver {
                 return SolveStatus::Sat;
             }
 
-            let (snv, scl) = master.export_simplified_cnf();
-            (Some(master), snv, Arc::new(scl))
+            let csr = master.export_simplified_cnf_csr();
+            let snv = csr.n_vars;
+            (Some(master), snv, WorkerInput::Csr(Arc::new(csr)))
         } else {
-            (None, self.n_vars, Arc::new(self.clauses.clone()))
+            (None, self.n_vars, WorkerInput::Raw(Arc::new(self.clauses.clone())))
         };
 
         let worker_budget = match budget.timeout_ms {
@@ -959,7 +1011,10 @@ impl PortfolioSolver {
         let mut handles = Vec::with_capacity(n_threads);
         for tid in 0..n_threads {
             let hub_c = Arc::clone(&hub);
-            let clauses_c = Arc::clone(&clauses);
+            let input_c = match &clauses {
+                WorkerInput::Csr(c) => WorkerInput::Csr(Arc::clone(c)),
+                WorkerInput::Raw(r) => WorkerInput::Raw(Arc::clone(r)),
+            };
             let xors_c = Arc::clone(&xors);
             let winner_c = Arc::clone(&winner);
             let agg_c = Arc::clone(&agg);
@@ -999,14 +1054,32 @@ impl PortfolioSolver {
                         solver.attach_telemetry(pub_);
                     }
                 }
-                for cl in clauses_c.iter() {
-                    if hub_c.cancel.load(Ordering::Relaxed) {
-                        if let Some(ref ts) = tel_c {
-                            *ts.lock().unwrap() = solver.take_telemetry();
+                match &input_c {
+                    WorkerInput::Csr(csr) => {
+                        let n_cl = csr.offsets.len().saturating_sub(1);
+                        for i in 0..n_cl {
+                            if (i & 1023) == 0 && hub_c.cancel.load(Ordering::Relaxed) {
+                                if let Some(ref ts) = tel_c {
+                                    *ts.lock().unwrap() = solver.take_telemetry();
+                                }
+                                return;
+                            }
+                            let s = csr.offsets[i];
+                            let e = csr.offsets[i + 1];
+                            solver.add_simplified_clause(&csr.lits[s..e]);
                         }
-                        return;
                     }
-                    solver.add_clause(cl);
+                    WorkerInput::Raw(raw) => {
+                        for cl in raw.iter() {
+                            if hub_c.cancel.load(Ordering::Relaxed) {
+                                if let Some(ref ts) = tel_c {
+                                    *ts.lock().unwrap() = solver.take_telemetry();
+                                }
+                                return;
+                            }
+                            solver.add_clause(cl);
+                        }
+                    }
                 }
                 for (vars, rhs) in xors_c.iter() {
                     if hub_c.cancel.load(Ordering::Relaxed) {

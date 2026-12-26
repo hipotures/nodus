@@ -758,9 +758,10 @@ impl Solver {
     }
 
     /// Retire redundant extracted-clause XOR matrices at decision level 0 when dynamic
-    /// Gauss-Jordan propagation yields low conflict return on high-fanout multi-component
-    /// formulas (e.g., dense mux+XOR circuit encodings), unlocking BVE/SCC/chrono.
+    /// Gauss-Jordan propagation yields low conflict return (`< 10%`), unlocking BVE/SCC/chrono.
     ///
+    /// High-fanout multi-component systems (`>= 16` matrices) retire after `2,000` conflicts;
+    /// smaller spurious extracted XOR sets retire after `4,000` conflicts.
     /// Never retires when explicit `add_xor` constraints are present (they have no backing clauses).
     pub(crate) fn maybe_retire_unproductive_xors(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
@@ -768,7 +769,12 @@ impl Solver {
             return;
         }
         let elapsed = self.conflicts.saturating_sub(self.xor_init_conflicts);
-        if elapsed < 2_000 || self.xor_matrices.len() < 16 {
+        let min_elapsed = if self.xor_matrices.len() >= 16 {
+            2_000
+        } else {
+            4_000
+        };
+        if elapsed < min_elapsed {
             return;
         }
         // Keep dynamic Gauss-Jordan active if it contributes >= 10% of conflicts.

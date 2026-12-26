@@ -220,15 +220,19 @@ impl Solver {
         (0..self.n_vars).all(|v| self.eliminated[v] || self.values[v << 1] != 0)
     }
 
-    /// Export the current simplified level-0 formula `(shared_n_vars, clauses)` for
-    /// portfolio workers sharing the exact same variable namespace (incl. factored ext vars).
-    pub(crate) fn export_simplified_cnf(&self) -> (usize, Vec<Vec<crate::sat_core::Lit>>) {
-        use crate::sat_core::Lit;
+    /// Export the current simplified level-0 formula as a flat CSR snapshot for portfolio
+    /// workers sharing the exact same variable namespace (incl. factored ext vars).
+    /// Filters out satisfied clauses and level-0 falsified literals once on master.
+    pub(crate) fn export_simplified_cnf_csr(&self) -> crate::sat_parallel::CsrCnf {
         debug_assert_eq!(self.decision_level(), 0);
-        let mut out: Vec<Vec<Lit>> =
-            Vec::with_capacity(self.trail.len() + self.bin_clause_count + self.clause_refs.len());
+        let est_clauses = self.trail.len() + self.bin_clause_count + self.clause_refs.len();
+        let mut lits = Vec::with_capacity(self.trail.len() + self.bin_clause_count * 2 + self.arena.len());
+        let mut offsets = Vec::with_capacity(est_clauses + 1);
+        offsets.push(0);
+
         for &u in &self.trail {
-            out.push(vec![Lit(u)]);
+            lits.push(u);
+            offsets.push(lits.len());
         }
         for p in 0..(2 * self.n_vars) as u32 {
             let a = p ^ 1;
@@ -237,7 +241,9 @@ impl Solver {
             }
             for &b in &self.bin_watches[p as usize] {
                 if a < b && !self.eliminated[(b >> 1) as usize] && self.values[b as usize] == 0 {
-                    out.push(vec![Lit(a), Lit(b)]);
+                    lits.push(a);
+                    lits.push(b);
+                    offsets.push(lits.len());
                 }
             }
         }
@@ -249,10 +255,30 @@ impl Solver {
             }
             let len = self.arena[base] as usize;
             let start = base + CLAUSE_HDR_WORDS;
-            let cl: Vec<Lit> = self.arena[start..start + len].iter().map(|&l| Lit(l)).collect();
-            out.push(cl);
+            let mark = lits.len();
+            let mut sat = false;
+            for k in 0..len {
+                let l = self.arena[start + k];
+                match self.eval(l) {
+                    1 => {
+                        sat = true;
+                        break;
+                    }
+                    -1 => continue,
+                    _ => lits.push(l),
+                }
+            }
+            if sat {
+                lits.truncate(mark);
+            } else {
+                offsets.push(lits.len());
+            }
         }
-        (self.n_vars, out)
+        crate::sat_parallel::CsrCnf {
+            n_vars: self.n_vars,
+            lits,
+            offsets,
+        }
     }
 
     /// Compact `arena` and rebuild `watches` cleanly at decision level 0.
