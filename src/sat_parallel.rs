@@ -74,6 +74,15 @@ pub(crate) struct TwoGenSeen {
 }
 
 impl TwoGenSeen {
+    /// Zero-allocation placeholder for single-thread solvers that never share clauses.
+    pub(crate) fn empty() -> Self {
+        Self {
+            curr: HashSet::new(),
+            prev: HashSet::new(),
+            cap: 0,
+        }
+    }
+
     pub(crate) fn new(half_cap: usize) -> Self {
         Self {
             curr: HashSet::with_capacity(half_cap.min(4096)),
@@ -84,6 +93,9 @@ impl TwoGenSeen {
 
     #[inline]
     pub(crate) fn insert(&mut self, h: u64) -> bool {
+        if self.cap == 0 {
+            return true;
+        }
         if self.curr.contains(&h) || self.prev.contains(&h) {
             return false;
         }

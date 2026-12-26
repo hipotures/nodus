@@ -859,6 +859,7 @@ pub struct Solver {
     // Phase 3 XOR Gauss-Jordan state & stats
     pub(crate) explicit_xors: Vec<XorEq>,
     pub(crate) xor_matrices: Vec<XorMatrix>,
+    pub(crate) wide_xor_mats: Vec<u16>,
     pub(crate) xor_watches: Vec<Vec<XorWatch>>,
     pub(crate) xor_var_locs: Vec<Vec<(u16, u8)>>,
     pub(crate) xor_sync_cursor: usize,
@@ -1066,6 +1067,7 @@ impl Solver {
             prefork_ms: 0.0,
             explicit_xors: Vec::new(),
             xor_matrices: Vec::new(),
+            wide_xor_mats: Vec::new(),
             xor_watches: vec![Vec::new(); n_vars],
             xor_var_locs: vec![Vec::new(); n_vars],
             xor_sync_cursor: 0,
@@ -1103,8 +1105,8 @@ impl Solver {
             last_import_time: now,
             export_buf: ExportBuffer::default(),
             export_batch_scratch: Vec::new(),
-            local_export_seen: TwoGenSeen::new(32_768),
-            local_import_seen: TwoGenSeen::new(32_768),
+            local_export_seen: TwoGenSeen::empty(),
+            local_import_seen: TwoGenSeen::empty(),
             import_buf: Vec::new(),
             last_import_accepted: 0,
             last_import_total: 0,
@@ -1187,6 +1189,8 @@ impl Solver {
     pub(crate) fn attach_clause_hub(&mut self, hub: Arc<ClauseHub>, worker_id: usize) {
         self.clause_hub = Some(hub);
         self.worker_id = worker_id;
+        self.local_export_seen = TwoGenSeen::new(32_768);
+        self.local_import_seen = TwoGenSeen::new(32_768);
     }
 
     /// Number of allocated external (user) variables.
@@ -1429,9 +1433,7 @@ impl Solver {
                 } else if vb == -1 {
                     self.enqueue(a, Reason::DECISION);
                 } else {
-                    self.bin_watches[(a ^ 1) as usize].push(b);
-                    self.bin_watches[(b ^ 1) as usize].push(a);
-                    self.bin_clause_count += 1;
+                    self.attach_binary_dedup(a, b);
                 }
             }
             _ => {
@@ -2091,12 +2093,12 @@ impl Solver {
                 let a_slow = 1.0 / (self.conflicts.min(10_000) as f64);
                 self.fast_lbd += a_fast * (lbd as f64 - self.fast_lbd);
                 self.slow_lbd += a_slow * (lbd as f64 - self.slow_lbd);
-                self.ema_size += a_slow * (self.learnt.len() as f64 - self.ema_size);
 
                 // Stage short learnt clauses locally (zero mutex during conflict analysis).
                 // Gimsatul adaptive filter: always export units/binaries/tier1; larger clauses
                 // must beat `0.5 * slow_lbd` and `ema_size`. Never export factoring ext vars.
-                if !PROOF {
+                if !PROOF && self.clause_hub.is_some() {
+                    self.ema_size += a_slow * (self.learnt.len() as f64 - self.ema_size);
                     if let Some(ref hub) = self.clause_hub {
                         let max_lbd = hub.max_export_lbd;
                         let t1 = self.tier1[self.stable as usize];
@@ -2914,26 +2916,42 @@ impl Solver {
                 }
 
                 let len = unsafe { *arena.get_unchecked(base) } as usize;
-                let mut found_alt = false;
-                let end = start + len;
-                for k in (start + 2)..end {
-                    let cand = unsafe { *arena.get_unchecked(k) };
+                if len == 3 {
+                    let cand = unsafe { *arena.get_unchecked(start + 2) };
                     if unsafe { *values.get_unchecked(cand as usize) } != -1 {
                         unsafe {
                             *arena.get_unchecked_mut(start) = first;
                             *arena.get_unchecked_mut(start + 1) = cand;
-                            *arena.get_unchecked_mut(k) = false_lit;
+                            *arena.get_unchecked_mut(start + 2) = false_lit;
                             watches.get_unchecked_mut((cand ^ 1) as usize).push(Watch {
                                 blocker: first,
                                 cref: w.cref,
                             });
                         }
-                        found_alt = true;
-                        break;
+                        continue;
                     }
-                }
-                if found_alt {
-                    continue;
+                } else {
+                    let mut found_alt = false;
+                    let end = start + len;
+                    for k in (start + 2)..end {
+                        let cand = unsafe { *arena.get_unchecked(k) };
+                        if unsafe { *values.get_unchecked(cand as usize) } != -1 {
+                            unsafe {
+                                *arena.get_unchecked_mut(start) = first;
+                                *arena.get_unchecked_mut(start + 1) = cand;
+                                *arena.get_unchecked_mut(k) = false_lit;
+                                watches.get_unchecked_mut((cand ^ 1) as usize).push(Watch {
+                                    blocker: first,
+                                    cref: w.cref,
+                                });
+                            }
+                            found_alt = true;
+                            break;
+                        }
+                    }
+                    if found_alt {
+                        continue;
+                    }
                 }
 
                 if l0 == false_lit {

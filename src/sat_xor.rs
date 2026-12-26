@@ -109,9 +109,50 @@ pub(crate) struct XorMatrix {
     pub(crate) blocks: Vec<AlignedBlock512>,
     /// Blocks per row (`0` means fast inline `u64` storage in `rows_u64`).
     pub(crate) stride: usize,
+    /// Inline satisfied-row bitmask used when `meta.len() <= 64` (CMS `satisfied_xors` cache).
+    pub(crate) sat_rows_u64: u64,
+    /// Byte-per-row satisfied cache used only when `meta.len() > 64`.
+    pub(crate) sat_rows: Vec<u8>,
+    /// Fast guard: `true` if any row is currently marked satisfied.
+    pub(crate) any_sat: bool,
 }
 
 impl XorMatrix {
+    #[inline]
+    pub(crate) fn is_row_satisfied(&self, r: usize) -> bool {
+        if !self.any_sat {
+            return false;
+        }
+        if self.sat_rows.is_empty() {
+            (self.sat_rows_u64 & (1u64 << r)) != 0
+        } else {
+            unsafe { *self.sat_rows.get_unchecked(r) != 0 }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_row_satisfied(&mut self, r: usize) {
+        self.any_sat = true;
+        if self.sat_rows.is_empty() {
+            self.sat_rows_u64 |= 1u64 << r;
+        } else {
+            unsafe { *self.sat_rows.get_unchecked_mut(r) = 1 };
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_all_satisfied(&mut self) {
+        if !self.any_sat {
+            return;
+        }
+        if self.sat_rows.is_empty() {
+            self.sat_rows_u64 = 0;
+        } else {
+            self.sat_rows.fill(0);
+        }
+        self.any_sat = false;
+    }
+
     /// Iterate over all set local column indices in row `r`.
     #[inline]
     pub(crate) fn for_each_row_col<F: FnMut(usize)>(&self, r: usize, mut f: F) {
@@ -290,7 +331,7 @@ impl XorMatrix {
                 if pop == 0 {
                     if rhs {
                         return (
-                            Self { col_to_var: vars, meta: Vec::new(), rows_u64: Vec::new(), unass_u64: 0, true_u64: 0, blocks: Vec::new(), stride },
+                            Self { col_to_var: vars, meta: Vec::new(), rows_u64: Vec::new(), unass_u64: 0, true_u64: 0, blocks: Vec::new(), stride, sat_rows_u64: 0, sat_rows: Vec::new(), any_sat: false },
                             Vec::new(),
                             false,
                         );
@@ -332,7 +373,7 @@ impl XorMatrix {
                 if pop == 0 {
                     if rhs {
                         return (
-                            Self { col_to_var: vars, meta: Vec::new(), rows_u64: Vec::new(), unass_u64: 0, true_u64: 0, blocks: Vec::new(), stride },
+                            Self { col_to_var: vars, meta: Vec::new(), rows_u64: Vec::new(), unass_u64: 0, true_u64: 0, blocks: Vec::new(), stride, sat_rows_u64: 0, sat_rows: Vec::new(), any_sat: false },
                             Vec::new(),
                             false,
                         );
@@ -385,6 +426,12 @@ impl XorMatrix {
             }
         }
 
+        let sat_rows = if active_meta.len() > 64 {
+            vec![0u8; active_meta.len()]
+        } else {
+            Vec::new()
+        };
+
         (
             Self {
                 col_to_var: vars,
@@ -394,6 +441,9 @@ impl XorMatrix {
                 true_u64,
                 blocks: active_blocks,
                 stride,
+                sat_rows_u64: 0,
+                sat_rows,
+                any_sat: false,
             },
             units,
             true,
@@ -702,6 +752,8 @@ impl Solver {
                 for (c, &v) in mat.col_to_var.iter().enumerate() {
                     self.xor_var_locs[v as usize].push((mat_id, c as u8));
                 }
+            } else {
+                self.wide_xor_mats.push(mat_id);
             }
             for &v in &mat.col_to_var {
                 self.in_xor[v as usize] = true;
@@ -746,6 +798,7 @@ impl Solver {
             }
         }
         self.xor_matrices.clear();
+        self.wide_xor_mats.clear();
         for ws in &mut self.xor_watches {
             ws.clear();
         }
@@ -829,6 +882,17 @@ impl Solver {
                 let bit = 1u64 << col;
                 mat.unass_u64 |= bit;
                 mat.true_u64 &= !bit;
+                mat.clear_all_satisfied();
+            }
+        }
+        // Wide matrices (`stride > 0`) are not indexed in `xor_var_locs`; clear their row cache directly.
+        if !self.wide_xor_mats.is_empty() {
+            for &mid in &self.wide_xor_mats {
+                unsafe {
+                    self.xor_matrices
+                        .get_unchecked_mut(mid as usize)
+                        .clear_all_satisfied();
+                }
             }
         }
         self.xor_sync_cursor = limit;
@@ -865,6 +929,11 @@ impl Solver {
                 let mat = unsafe { self.xor_matrices.get_unchecked(mat_id) };
                 let row = unsafe { mat.meta.get_unchecked(row_id) };
                 if !row.active {
+                    continue;
+                }
+                if mat.is_row_satisfied(row_id) {
+                    ws[j] = w;
+                    j += 1;
                     continue;
                 }
                 (row.watch0 == cu, row.watch1 == cu)
@@ -1028,6 +1097,14 @@ impl Solver {
                                     rw ^= piv_word;
                                     mat.rows_u64[r_idx] = rw;
                                     mat.meta[r_idx].rhs ^= piv_rhs;
+                                    if mat.any_sat {
+                                        if mat.sat_rows.is_empty() {
+                                            mat.sat_rows_u64 &= !(1u64 << r_idx);
+                                            mat.any_sat = mat.sat_rows_u64 != 0;
+                                        } else {
+                                            unsafe { *mat.sat_rows.get_unchecked_mut(r_idx) = 0 };
+                                        }
+                                    }
 
                                     let rw1 = mat.meta[r_idx].watch1;
                                     if rw1 == u32::MAX || (rw & (1u64 << rw1)) == 0 {
@@ -1082,6 +1159,14 @@ impl Solver {
                                     }
                                     xor_rows(row_blocks, piv_slice);
                                     mat.meta[r_idx].rhs ^= piv_rhs;
+                                    if mat.any_sat {
+                                        if mat.sat_rows.is_empty() {
+                                            mat.sat_rows_u64 &= !(1u64 << r_idx);
+                                            mat.any_sat = mat.sat_rows_u64 != 0;
+                                        } else {
+                                            unsafe { *mat.sat_rows.get_unchecked_mut(r_idx) = 0 };
+                                        }
+                                    }
                                     let rw1 = mat.meta[r_idx].watch1;
                                     let rw1_valid = rw1 != u32::MAX && {
                                         let c = rw1 as usize;
@@ -1248,11 +1333,24 @@ impl Solver {
             };
             self.xor_props += 1;
             self.enqueue(lit, Reason::xor(mat_id as u16, row_id as u16));
+            // Sync immediately so any backtrack past this unit observes `xor_sync_cursor > limit`
+            // and invalidates `sat_row[row_id]` cleanly.
+            self.xor_sync_trail();
+            unsafe {
+                self.xor_matrices
+                    .get_unchecked_mut(mat_id)
+                    .set_row_satisfied(row_id);
+            }
             None
         } else if (cur_val > 0) != needed_true {
             self.xor_conflicts += 1;
             Some(Conflict::Xor(mat_id as u16, row_id as u16))
         } else {
+            unsafe {
+                self.xor_matrices
+                    .get_unchecked_mut(mat_id)
+                    .set_row_satisfied(row_id);
+            }
             None
         }
     }
@@ -1284,6 +1382,11 @@ impl Solver {
             self.xor_conflicts += 1;
             Some(Conflict::Xor(mat_id as u16, row_id as u16))
         } else {
+            unsafe {
+                self.xor_matrices
+                    .get_unchecked_mut(mat_id)
+                    .set_row_satisfied(row_id);
+            }
             None
         }
     }
