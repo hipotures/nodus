@@ -724,6 +724,7 @@ fn print_usage() {
          \x20 --kissat <path>            Optional external kissat binary for comparison\n\
          \x20 --only <substr>            Filter generated instances by family or name substring\n\
          \x20 --no-xor                   Disable native XOR solver in nodus\n\
+         \x20 --sym-break                Enable static 1-WL symmetry breaking (1T & Portfolio)\n\
          \x20 --gen-only                 Generate CNFs and exit without solving\n\
          \x20 -h, --help                 Show this help message"
     );
@@ -738,6 +739,7 @@ fn main() {
     let mut kissat_bin: Option<String> = None;
     let mut only: Option<String> = None;
     let mut enable_xor = true;
+    let mut sym_break = false;
     let mut gen_only = false;
 
     let mut i = 1;
@@ -788,6 +790,9 @@ fn main() {
         } else if arg == "--xor" {
             enable_xor = true;
             i += 1;
+        } else if arg == "--sym-break" {
+            sym_break = true;
+            i += 1;
         } else if arg == "--gen-only" {
             gen_only = true;
             i += 1;
@@ -806,10 +811,11 @@ fn main() {
     }
 
     println!(
-        "Generated {} CNFs in {} | xor={} timeout={}s threads={} pin={:?} kissat={}",
+        "Generated {} CNFs in {} | xor={} sym_break={} timeout={}s threads={} pin={:?} kissat={}",
         specs.len(),
         out_dir.display(),
         enable_xor,
+        sym_break,
         timeout_s,
         threads,
         pin,
@@ -851,6 +857,7 @@ fn main() {
     };
     let base_cfg = SolverConfig {
         enable_xor,
+        enable_sym_break: sym_break,
         ..SolverConfig::default()
     };
 
@@ -862,16 +869,34 @@ fn main() {
 
         // 1T run.
         let t0 = Instant::now();
-        let mut s1 = Solver::new(inst.n_vars, base_cfg);
+        let (sym_n_vars, sym_clauses) = if sym_break {
+            let sym = nodus::sat_sym::break_symmetries(inst.n_vars, &inst.clauses);
+            (sym.n_vars, sym.clauses)
+        } else {
+            (inst.n_vars, Vec::new())
+        };
+        let mut s1 = Solver::new(sym_n_vars, base_cfg);
         for cl in &inst.clauses {
+            s1.add_clause(cl);
+        }
+        for cl in &sym_clauses {
             s1.add_clause(cl);
         }
         let st1 = s1.solve(budget);
         let ms1 = t0.elapsed().as_secs_f64() * 1e3;
         let stats1 = s1.stats();
         if st1 == SolveStatus::Sat {
+            let model_1t: Vec<Option<bool>> = (0..inst.n_vars)
+                .map(|v| s1.value(Lit::pos(v as u32)))
+                .collect();
             assert!(
-                verify_model(&inst.clauses, |l| s1.value(l)),
+                verify_model(&inst.clauses, |l| {
+                    model_1t
+                        .get(l.var_idx())
+                        .copied()
+                        .flatten()
+                        .map(|val| val ^ l.is_neg())
+                }),
                 "INVALID 1T MODEL on {:?}",
                 spec.path
             );
