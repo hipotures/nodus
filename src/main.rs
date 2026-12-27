@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 fn usage() {
     eprintln!(
         "Usage: nodus <file.cnf> [--time-limit <sec>] [--timeout-ms <ms>] [--print-model] \
-         [--threads <N>] [--pin <off|ccd0|physical>] [--lrat <path>] \
+         [--threads <N>] [--pin <off|ccd0|physical>] [--lrat <path>] [--xor|--no-xor] \
+         [--unsat] [--seed <u64>] \
          [--visualis-spool <dir>] [--experiment-id <id>] [--session-id <id>] \
          [--session-title <title>] [--group-id <id>] [--group-title <title>] \
          [--telemetry-interval-s <f>] [--no-telemetry]"
@@ -35,6 +36,9 @@ fn main() {
     let mut threads: usize = 1;
     let mut pin = PinMode::Off;
     let mut lrat_path: Option<PathBuf> = None;
+    let mut enable_xor: Option<bool> = None;
+    let mut unsat_mode = false;
+    let mut seed: Option<u64> = None;
     let mut visualis_spool: Option<PathBuf> = None;
     let mut experiment_id: Option<String> = None;
     let mut session_id: Option<String> = None;
@@ -81,6 +85,15 @@ fn main() {
                 i += 1;
                 if i < args.len() {
                     lrat_path = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--xor" => enable_xor = Some(true),
+            "--no-xor" => enable_xor = Some(false),
+            "--unsat" => unsat_mode = true,
+            "--seed" => {
+                i += 1;
+                if i < args.len() {
+                    seed = args[i].parse().ok();
                 }
             }
             "--visualis-spool" => {
@@ -211,8 +224,18 @@ fn main() {
     let use_portfolio = threads > 1 && lrat_path.is_none();
     let (status, st, model_vals): (SolveStatus, nodus::SolverStats, Vec<Option<bool>>) =
         if use_portfolio {
-            let mut base_config = SolverConfig::default();
+            let mut base_config = if unsat_mode {
+                SolverConfig::unsat()
+            } else {
+                SolverConfig::default()
+            };
             base_config.enable_sym_break = true;
+            if let Some(x) = enable_xor {
+                base_config.enable_xor = x;
+            }
+            if let Some(s) = seed {
+                base_config.seed = s;
+            }
             let pcfg = PortfolioConfig {
                 threads,
                 pin,
@@ -258,7 +281,18 @@ fn main() {
             } else {
                 (inst.n_vars, Vec::new())
             };
-            let mut solver = Solver::new(sym_n_vars, SolverConfig::default());
+            let mut cfg = if unsat_mode {
+                SolverConfig::unsat()
+            } else {
+                SolverConfig::default()
+            };
+            if let Some(x) = enable_xor {
+                cfg.enable_xor = x;
+            }
+            if let Some(s) = seed {
+                cfg.seed = s;
+            }
+            let mut solver = Solver::new(sym_n_vars, cfg);
             if let Some(ref lp) = lrat_path {
                 let f = match File::create(lp) {
                     Ok(f) => f,

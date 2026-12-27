@@ -13,6 +13,7 @@
 use crate::sat_core::{
     CLAUSE_HDR_WORDS, Conflict, Reason, Solver, meta_is_deleted, meta_is_learnt,
 };
+use crate::sat_proof::ClauseId;
 
 /// 64-byte-aligned 512-bit (8 × `u64`) bit-vector block for AVX-512 `VPXORQ`.
 #[repr(align(64))]
@@ -71,6 +72,58 @@ pub struct XorEq {
     pub rhs: bool,
 }
 
+/// Original `k in {2, 3, 4}` parity equation with exact live backing `ClauseId`s
+/// for lazy on-demand LRAT certification.
+/// `cids` is indexed by `polarity_mask >> 1` (exact bijection for `k = 2, 3, 4`).
+#[derive(Clone, Copy, Debug)]
+pub struct OrigXorEq {
+    pub vars: [u32; 4],
+    pub len: u8,
+    pub rhs: bool,
+    pub cids: [ClauseId; 8],
+}
+
+/// Internal parity equation carrying optional backing clause IDs (`PROOF == true`).
+#[derive(Clone, Debug)]
+pub(crate) struct BackedXorEq {
+    pub(crate) vars: Vec<u32>,
+    pub(crate) rhs: bool,
+    pub(crate) cids: [ClauseId; 8],
+}
+
+impl BackedXorEq {
+    #[inline]
+    fn to_orig(&self) -> Option<OrigXorEq> {
+        let len = self.vars.len();
+        if !(2..=4).contains(&len) {
+            return None;
+        }
+        let n_slots = 1usize << (len - 1);
+        for s in 0..n_slots {
+            if self.cids[s] == 0 {
+                return None;
+            }
+        }
+        let mut vars = [0u32; 4];
+        for i in 0..len {
+            vars[i] = self.vars[i];
+        }
+        Some(OrigXorEq {
+            vars,
+            len: len as u8,
+            rhs: self.rhs,
+            cids: self.cids,
+        })
+    }
+}
+
+/// Pair of contradictory parity equations over the same sorted variables (`even` and `odd`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BackedXorContra {
+    pub(crate) eq_even: OrigXorEq,
+    pub(crate) eq_odd: OrigXorEq,
+}
+
 /// Watch entry attached to a global variable `v` in `Solver::xor_watches[v]`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct XorWatch {
@@ -115,6 +168,11 @@ pub(crate) struct XorMatrix {
     pub(crate) sat_rows: Vec<u8>,
     /// Fast guard: `true` if any row is currently marked satisfied.
     pub(crate) any_sat: bool,
+    /// Original backed equations for this component (populated only when `PROOF == true`).
+    pub(crate) orig_eqs: Vec<OrigXorEq>,
+    /// Companion provenance bitmask (`prov_u64[r]` = subset of `orig_eqs` XOR-summing to row `r`).
+    /// Empty when `PROOF == false`; maintained identically on every swap and row elimination.
+    pub(crate) prov_u64: Vec<u64>,
 }
 
 impl XorMatrix {
@@ -184,9 +242,14 @@ impl XorMatrix {
     }
 
     /// Build a matrix from a component's equations, run initial RREF (single-`u64` fast path
-    /// or AVX-512 `VPXORQ`), and return `(matrix, level0_units, ok)`.
-    /// If `ok == false`, the component is immediately UNSAT (`0 = 1`) at level 0.
-    fn build_and_rref(eqs: &[XorEq], values: &[i8]) -> (Self, Vec<u32>, bool) {
+    /// or AVX-512 `VPXORQ`), and return `(matrix, level0_units, ok, contra_prov)`.
+    /// Each unit entry is `(lit, prov_mask)` (`prov_mask == 0` when `!track_prov`).
+    /// If `ok == false`, the component is immediately UNSAT (`0 = 1`) at level 0 with `contra_prov`.
+    fn build_and_rref(
+        eqs: &[BackedXorEq],
+        values: &[i8],
+        track_prov: bool,
+    ) -> (Self, Vec<(u32, u64)>, bool, u64) {
         // Collect unique unassigned variables in this component.
         let mut vars: Vec<u32> = Vec::new();
         for eq in eqs {
@@ -203,6 +266,14 @@ impl XorMatrix {
         let n_rows = eqs.len();
         let compact = n_cols <= 64;
         let stride = if compact { 0 } else { (n_cols + 511) / 512 };
+        let use_prov = track_prov && n_rows <= 64;
+
+        let orig_eqs: Vec<OrigXorEq> = if use_prov {
+            eqs.iter().filter_map(|e| e.to_orig()).collect()
+        } else {
+            Vec::new()
+        };
+        let use_prov = use_prov && orig_eqs.len() == n_rows;
 
         let mut rows_u64 = if compact { vec![0u64; n_rows] } else { Vec::new() };
         let mut blocks = if compact {
@@ -211,6 +282,11 @@ impl XorMatrix {
             vec![AlignedBlock512::default(); n_rows * stride]
         };
         let mut rhs_vec = vec![false; n_rows];
+        let mut prov_vec: Vec<u64> = if use_prov {
+            (0..n_rows).map(|e| 1u64 << e).collect()
+        } else {
+            Vec::new()
+        };
 
         for (r, eq) in eqs.iter().enumerate() {
             let mut rhs = eq.rhs;
@@ -254,13 +330,20 @@ impl XorMatrix {
                 if fr != piv_row {
                     rows_u64.swap(fr, piv_row);
                     rhs_vec.swap(fr, piv_row);
+                    if use_prov {
+                        prov_vec.swap(fr, piv_row);
+                    }
                 }
                 let pw = rows_u64[piv_row];
                 let pr = rhs_vec[piv_row];
+                let pp = if use_prov { prov_vec[piv_row] } else { 0 };
                 for r in 0..n_rows {
                     if r != piv_row && (rows_u64[r] & mask) != 0 {
                         rows_u64[r] ^= pw;
                         rhs_vec[r] ^= pr;
+                        if use_prov {
+                            prov_vec[r] ^= pp;
+                        }
                     }
                 }
                 piv_cols.push(col);
@@ -288,8 +371,12 @@ impl XorMatrix {
                         blocks.swap(fr * stride + s, piv_row * stride + s);
                     }
                     rhs_vec.swap(fr, piv_row);
+                    if use_prov {
+                        prov_vec.swap(fr, piv_row);
+                    }
                 }
                 let pr = rhs_vec[piv_row];
+                let pp = if use_prov { prov_vec[piv_row] } else { 0 };
                 let p_off = piv_row * stride;
                 let (before, rest) = blocks.split_at_mut(p_off);
                 let (piv_slice, after) = rest.split_at_mut(stride);
@@ -298,6 +385,9 @@ impl XorMatrix {
                     if (before[r_off + blk].0[word] & mask) != 0 {
                         xor_rows(&mut before[r_off..r_off + stride], piv_slice);
                         rhs_vec[r] ^= pr;
+                        if use_prov {
+                            prov_vec[r] ^= pp;
+                        }
                     }
                 }
                 for off in 0..(n_rows - piv_row - 1) {
@@ -306,6 +396,9 @@ impl XorMatrix {
                     if (after[r_off + blk].0[word] & mask) != 0 {
                         xor_rows(&mut after[r_off..r_off + stride], piv_slice);
                         rhs_vec[r] ^= pr;
+                        if use_prov {
+                            prov_vec[r] ^= pp;
+                        }
                     }
                 }
                 piv_cols.push(col);
@@ -314,7 +407,7 @@ impl XorMatrix {
         }
 
         // Pack surviving active rows into compact contiguous slab.
-        let mut units: Vec<u32> = Vec::new();
+        let mut units: Vec<(u32, u64)> = Vec::new();
         let mut active_meta: Vec<XorRowMeta> = Vec::with_capacity(piv_row);
         let mut active_u64: Vec<u64> = if compact { Vec::with_capacity(piv_row) } else { Vec::new() };
         let mut active_blocks: Vec<AlignedBlock512> = if compact {
@@ -322,18 +415,38 @@ impl XorMatrix {
         } else {
             Vec::with_capacity(piv_row * stride)
         };
+        let mut active_prov: Vec<u64> = if use_prov {
+            Vec::with_capacity(piv_row)
+        } else {
+            Vec::new()
+        };
 
         for r_idx in 0..n_rows {
             let rhs = rhs_vec[r_idx];
+            let rp = if use_prov { prov_vec[r_idx] } else { 0 };
             if compact {
                 let w = rows_u64[r_idx];
                 let pop = w.count_ones() as usize;
                 if pop == 0 {
                     if rhs {
                         return (
-                            Self { col_to_var: vars, meta: Vec::new(), rows_u64: Vec::new(), unass_u64: 0, true_u64: 0, blocks: Vec::new(), stride, sat_rows_u64: 0, sat_rows: Vec::new(), any_sat: false },
-                            Vec::new(),
+                            Self {
+                                col_to_var: vars,
+                                meta: Vec::new(),
+                                rows_u64: Vec::new(),
+                                unass_u64: 0,
+                                true_u64: 0,
+                                blocks: Vec::new(),
+                                stride,
+                                sat_rows_u64: 0,
+                                sat_rows: Vec::new(),
+                                any_sat: false,
+                                orig_eqs,
+                                prov_u64: Vec::new(),
+                            },
+                            units,
                             false,
+                            rp,
                         );
                     }
                     continue;
@@ -341,7 +454,7 @@ impl XorMatrix {
                 if pop == 1 {
                     let col = w.trailing_zeros() as usize;
                     let v = vars[col];
-                    units.push(if rhs { v << 1 } else { (v << 1) | 1 });
+                    units.push((if rhs { v << 1 } else { (v << 1) | 1 }, rp));
                     continue;
                 }
                 let pcol = piv_cols[r_idx];
@@ -349,6 +462,9 @@ impl XorMatrix {
                 let w1 = rest.trailing_zeros();
                 debug_assert!(w1 < 64);
                 active_u64.push(w);
+                if use_prov {
+                    active_prov.push(rp);
+                }
                 active_meta.push(XorRowMeta {
                     rhs,
                     watch0: pcol as u32,
@@ -373,16 +489,30 @@ impl XorMatrix {
                 if pop == 0 {
                     if rhs {
                         return (
-                            Self { col_to_var: vars, meta: Vec::new(), rows_u64: Vec::new(), unass_u64: 0, true_u64: 0, blocks: Vec::new(), stride, sat_rows_u64: 0, sat_rows: Vec::new(), any_sat: false },
-                            Vec::new(),
+                            Self {
+                                col_to_var: vars,
+                                meta: Vec::new(),
+                                rows_u64: Vec::new(),
+                                unass_u64: 0,
+                                true_u64: 0,
+                                blocks: Vec::new(),
+                                stride,
+                                sat_rows_u64: 0,
+                                sat_rows: Vec::new(),
+                                any_sat: false,
+                                orig_eqs,
+                                prov_u64: Vec::new(),
+                            },
+                            units,
                             false,
+                            rp,
                         );
                     }
                     continue;
                 }
                 if pop == 1 {
                     let v = vars[first];
-                    units.push(if rhs { v << 1 } else { (v << 1) | 1 });
+                    units.push((if rhs { v << 1 } else { (v << 1) | 1 }, rp));
                     continue;
                 }
                 let pcol = piv_cols[r_idx];
@@ -404,6 +534,9 @@ impl XorMatrix {
                 }
                 debug_assert_ne!(w1, u32::MAX);
                 active_blocks.extend_from_slice(row_slice);
+                if use_prov {
+                    active_prov.push(rp);
+                }
                 active_meta.push(XorRowMeta {
                     rhs,
                     watch0: pcol as u32,
@@ -444,9 +577,12 @@ impl XorMatrix {
                 sat_rows_u64: 0,
                 sat_rows,
                 any_sat: false,
+                orig_eqs,
+                prov_u64: active_prov,
             },
             units,
             true,
+            0,
         )
     }
 }
@@ -459,10 +595,29 @@ pub fn extract_xors_from_clauses<'a, I>(clauses: I) -> (Vec<XorEq>, bool)
 where
     I: IntoIterator<Item = &'a [u32]>,
 {
-    let mut c3: Vec<([u32; 3], u8)> = Vec::new();
-    let mut c4: Vec<([u32; 4], u8)> = Vec::new();
+    let (backed, contra) = extract_xors_from_clauses_with_ids(clauses.into_iter().map(|cl| (cl, 0)));
+    let eqs = backed
+        .into_iter()
+        .map(|b| XorEq {
+            vars: b.vars,
+            rhs: b.rhs,
+        })
+        .collect();
+    (eqs, contra.is_some())
+}
 
-    for cl in clauses {
+/// Extract complete `k = 3` (4-clause) and `k = 4` (8-clause) parity encodings while tracking
+/// each backing clause's LRAT `ClauseId` indexed by `polarity_mask >> 1`.
+pub(crate) fn extract_xors_from_clauses_with_ids<'a, I>(
+    clauses: I,
+) -> (Vec<BackedXorEq>, Option<BackedXorContra>)
+where
+    I: IntoIterator<Item = (&'a [u32], ClauseId)>,
+{
+    let mut c3: Vec<([u32; 3], u8, ClauseId)> = Vec::new();
+    let mut c4: Vec<([u32; 4], u8, ClauseId)> = Vec::new();
+
+    for (cl, cid) in clauses {
         match cl.len() {
             3 => {
                 let mut pairs = [
@@ -484,7 +639,7 @@ where
                     continue;
                 }
                 let mask = pairs[0].1 | (pairs[1].1 << 1) | (pairs[2].1 << 2);
-                c3.push(([pairs[0].0, pairs[1].0, pairs[2].0], mask));
+                c3.push(([pairs[0].0, pairs[1].0, pairs[2].0], mask, cid));
             }
             4 => {
                 let mut pairs = [
@@ -502,7 +657,7 @@ where
                 }
                 let mask =
                     pairs[0].1 | (pairs[1].1 << 1) | (pairs[2].1 << 2) | (pairs[3].1 << 3);
-                c4.push(([pairs[0].0, pairs[1].0, pairs[2].0, pairs[3].0], mask));
+                c4.push(([pairs[0].0, pairs[1].0, pairs[2].0, pairs[3].0], mask, cid));
             }
             _ => {}
         }
@@ -511,78 +666,135 @@ where
     let mut out = Vec::new();
 
     // Group 3-clauses.
-    c3.sort_unstable_by_key(|&(k, _)| k);
+    c3.sort_unstable_by_key(|&(k, _, _)| k);
     let mut i = 0;
     while i < c3.len() {
         let key = c3[i].0;
         let mut even_bits = 0u8;
         let mut odd_bits = 0u8;
+        let mut even_cids = [0u64; 8];
+        let mut odd_cids = [0u64; 8];
         while i < c3.len() && c3[i].0 == key {
             let m = c3[i].1;
+            let cid = c3[i].2;
+            let slot = (m >> 1) as usize;
             if (m.count_ones() & 1) == 0 {
                 even_bits |= 1u8 << m;
+                if even_cids[slot] == 0 {
+                    even_cids[slot] = cid;
+                }
             } else {
                 odd_bits |= 1u8 << m;
+                if odd_cids[slot] == 0 {
+                    odd_cids[slot] = cid;
+                }
             }
             i += 1;
         }
         let has_even = even_bits.count_ones() == 4;
         let has_odd = odd_bits.count_ones() == 4;
         if has_even && has_odd {
-            return (out, true);
+            let vars = [key[0], key[1], key[2], 0];
+            return (
+                out,
+                Some(BackedXorContra {
+                    eq_even: OrigXorEq {
+                        vars,
+                        len: 3,
+                        rhs: true,
+                        cids: even_cids,
+                    },
+                    eq_odd: OrigXorEq {
+                        vars,
+                        len: 3,
+                        rhs: false,
+                        cids: odd_cids,
+                    },
+                }),
+            );
         }
         if has_even {
-            out.push(XorEq {
+            out.push(BackedXorEq {
                 vars: key.to_vec(),
                 rhs: true,
+                cids: even_cids,
             });
         } else if has_odd {
-            out.push(XorEq {
+            out.push(BackedXorEq {
                 vars: key.to_vec(),
                 rhs: false,
+                cids: odd_cids,
             });
         }
     }
 
     // Group 4-clauses.
-    c4.sort_unstable_by_key(|&(k, _)| k);
+    c4.sort_unstable_by_key(|&(k, _, _)| k);
     let mut i = 0;
     while i < c4.len() {
         let key = c4[i].0;
         let mut even_bits = 0u16;
         let mut odd_bits = 0u16;
+        let mut even_cids = [0u64; 8];
+        let mut odd_cids = [0u64; 8];
         while i < c4.len() && c4[i].0 == key {
             let m = c4[i].1;
+            let cid = c4[i].2;
+            let slot = (m >> 1) as usize;
             if (m.count_ones() & 1) == 0 {
                 even_bits |= 1u16 << m;
+                if even_cids[slot] == 0 {
+                    even_cids[slot] = cid;
+                }
             } else {
                 odd_bits |= 1u16 << m;
+                if odd_cids[slot] == 0 {
+                    odd_cids[slot] = cid;
+                }
             }
             i += 1;
         }
         let has_even = even_bits.count_ones() == 8;
         let has_odd = odd_bits.count_ones() == 8;
         if has_even && has_odd {
-            return (out, true);
+            return (
+                out,
+                Some(BackedXorContra {
+                    eq_even: OrigXorEq {
+                        vars: key,
+                        len: 4,
+                        rhs: true,
+                        cids: even_cids,
+                    },
+                    eq_odd: OrigXorEq {
+                        vars: key,
+                        len: 4,
+                        rhs: false,
+                        cids: odd_cids,
+                    },
+                }),
+            );
         }
         if has_even {
-            out.push(XorEq {
+            out.push(BackedXorEq {
                 vars: key.to_vec(),
                 rhs: true,
+                cids: even_cids,
             });
         } else if has_odd {
-            out.push(XorEq {
+            out.push(BackedXorEq {
                 vars: key.to_vec(),
                 rhs: false,
+                cids: odd_cids,
             });
         }
     }
 
-    (out, false)
+    (out, None)
 }
 
 /// Partition XOR equations into connected components via union-find on shared variables.
-fn partition_components(eqs: &[XorEq], n_vars: usize) -> Vec<Vec<XorEq>> {
+fn partition_components(eqs: &[BackedXorEq], n_vars: usize) -> Vec<Vec<BackedXorEq>> {
     if eqs.is_empty() {
         return Vec::new();
     }
@@ -611,7 +823,7 @@ fn partition_components(eqs: &[XorEq], n_vars: usize) -> Vec<Vec<XorEq>> {
     }
 
     let mut comp_id: Vec<i32> = vec![-1; n_vars];
-    let mut comps: Vec<Vec<XorEq>> = Vec::new();
+    let mut comps: Vec<Vec<BackedXorEq>> = Vec::new();
 
     for eq in eqs {
         if eq.vars.is_empty() {
@@ -628,10 +840,384 @@ fn partition_components(eqs: &[XorEq], n_vars: usize) -> Vec<Vec<XorEq>> {
     comps
 }
 
+/// Compute bipartite cycle rank (first Betti number) of a single connected XOR component.
+fn comp_cycle_rank(comp: &[BackedXorEq]) -> usize {
+    let mut vars: Vec<u32> = Vec::new();
+    let mut edges = 0usize;
+    for eq in comp {
+        edges += eq.vars.len();
+        vars.extend_from_slice(&eq.vars);
+    }
+    vars.sort_unstable();
+    vars.dedup();
+    let n_eqs = comp.len();
+    let n_vars = vars.len();
+    edges.saturating_sub(n_eqs + n_vars - 1)
+}
+
+/// Maximum recursion depth for Tier 2a bounded cyclic splitting.
+const MAX_XOR_SPLIT_DEPTH: u32 = 6;
+
+/// Lookup the exact backing LRAT clause ID for `eq` under scratch assignment `val`
+/// (`0` = unassigned, `1` = true, `-1` = false).
+/// When `unass_idx` is `None`, all vars in `eq` are assigned and parity must violate `eq.rhs`.
+/// When `unass_idx` is `Some(pos)`, only `eq.vars[pos]` is unassigned; returns its forced `(var, val)`.
+#[inline]
+fn eq_backing_cid(
+    eq: &OrigXorEq,
+    val: &[i8],
+    unass_idx: Option<usize>,
+) -> (ClauseId, Option<(u32, i8)>) {
+    let k = eq.len as usize;
+    let mut mask = 0u8;
+    let mut known_par = false;
+    for j in 0..k {
+        if Some(j) == unass_idx {
+            continue;
+        }
+        let v = eq.vars[j] as usize;
+        let s = if val[v] > 0 { 1u8 } else { 0u8 };
+        mask |= s << j;
+        known_par ^= s != 0;
+    }
+    match unass_idx {
+        None => {
+            debug_assert_ne!(known_par, eq.rhs, "eq_backing_cid called on satisfied eq");
+            (eq.cids[(mask >> 1) as usize], None)
+        }
+        Some(pos) => {
+            let need_true = known_par ^ eq.rhs;
+            let forb = (!need_true) as u8;
+            mask |= forb << pos;
+            let cid = eq.cids[(mask >> 1) as usize];
+            let u = eq.vars[pos];
+            let u_val = if need_true { 1i8 } else { -1i8 };
+            (cid, Some((u, u_val)))
+        }
+    }
+}
+
+/// Recursive Tier 1 (Tree-RUP unit peeling) + Tier 2a (bounded cyclic split, `depth <= 6`)
+/// certifier for a target clause `c_xor` implied by the XOR subset `prov_mask` of `orig_eqs`.
+#[allow(clippy::too_many_arguments)]
+fn certify_xor_rec(
+    orig_eqs: &[OrigXorEq],
+    prov_mask: u64,
+    c_xor: &mut Vec<u32>,
+    val: &mut [i8],
+    hints: &mut Vec<ClauseId>,
+    depth: u32,
+    max_depth: u32,
+    alloc_id: &mut impl FnMut() -> ClauseId,
+    emit_add: &mut impl FnMut(ClauseId, &[u32], &[ClauseId]),
+    temp_del_ids: &mut Vec<ClauseId>,
+) -> Option<ClauseId> {
+    let mut undo_trail: Vec<u32> = Vec::new();
+    let mut local_splits = 0u32;
+
+    let res = 'outer: loop {
+        // Tier 1: unit peeling until conflict or fixpoint.
+        loop {
+            let mut progressed = false;
+            let mut m = prov_mask;
+            while m != 0 {
+                let e = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let eq = &orig_eqs[e];
+                let k = eq.len as usize;
+                let mut unass_cnt = 0usize;
+                let mut unass_pos = 0usize;
+                let mut par = false;
+                for j in 0..k {
+                    let vj = eq.vars[j] as usize;
+                    let vj_val = val[vj];
+                    if vj_val == 0 {
+                        unass_cnt += 1;
+                        unass_pos = j;
+                    } else if vj_val > 0 {
+                        par = !par;
+                    }
+                }
+                if unass_cnt == 0 {
+                    if par != eq.rhs {
+                        let (cid, _) = eq_backing_cid(eq, val, None);
+                        if cid == 0 {
+                            break 'outer None;
+                        }
+                        hints.push(cid);
+                        let new_id = alloc_id();
+                        emit_add(new_id, c_xor, hints);
+                        break 'outer Some(new_id);
+                    }
+                } else if unass_cnt == 1 {
+                    let (cid, forced) = eq_backing_cid(eq, val, Some(unass_pos));
+                    if cid == 0 {
+                        break 'outer None;
+                    }
+                    let (u, u_val) = forced.unwrap();
+                    hints.push(cid);
+                    val[u as usize] = u_val;
+                    undo_trail.push(u);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        // Tier 2a: bounded cyclic split on a max-degree variable in a shortest remaining eq.
+        if depth + local_splits >= max_depth {
+            break 'outer None;
+        }
+        let mut min_len = usize::MAX;
+        let mut m = prov_mask;
+        while m != 0 {
+            let e = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let eq = &orig_eqs[e];
+            let k = eq.len as usize;
+            let mut ucnt = 0usize;
+            for j in 0..k {
+                if val[eq.vars[j] as usize] == 0 {
+                    ucnt += 1;
+                }
+            }
+            if ucnt >= 2 && ucnt < min_len {
+                min_len = ucnt;
+            }
+        }
+        if min_len == usize::MAX {
+            // No remaining unassigned variables and no conflict found.
+            break 'outer None;
+        }
+
+        let mut best_var: Option<u32> = None;
+        let mut best_deg = 0usize;
+        let mut m = prov_mask;
+        while m != 0 {
+            let e = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let eq = &orig_eqs[e];
+            let k = eq.len as usize;
+            let mut ucnt = 0usize;
+            for j in 0..k {
+                if val[eq.vars[j] as usize] == 0 {
+                    ucnt += 1;
+                }
+            }
+            if ucnt != min_len {
+                continue;
+            }
+            for j in 0..k {
+                let cand = eq.vars[j];
+                if val[cand as usize] != 0 {
+                    continue;
+                }
+                let mut deg = 0usize;
+                let mut m2 = prov_mask;
+                while m2 != 0 {
+                    let e2 = m2.trailing_zeros() as usize;
+                    m2 &= m2 - 1;
+                    let eq2 = &orig_eqs[e2];
+                    let k2 = eq2.len as usize;
+                    for j2 in 0..k2 {
+                        if eq2.vars[j2] == cand {
+                            deg += 1;
+                            break;
+                        }
+                    }
+                }
+                if deg > best_deg {
+                    best_deg = deg;
+                    best_var = Some(cand);
+                }
+            }
+        }
+
+        let Some(y) = best_var else {
+            break 'outer None;
+        };
+
+        // Branch 1: certify `c_xor U {+y}` (under `~c_xor`, forces `y = 0`).
+        let saved_c_len = c_xor.len();
+        c_xor.push(y << 1);
+        let mut b_hints = hints.clone();
+        val[y as usize] = -1;
+        let branch_id = certify_xor_rec(
+            orig_eqs,
+            prov_mask,
+            c_xor,
+            val,
+            &mut b_hints,
+            depth + local_splits + 1,
+            max_depth,
+            alloc_id,
+            emit_add,
+            temp_del_ids,
+        );
+        val[y as usize] = 0;
+        c_xor.truncate(saved_c_len);
+
+        let Some(bid) = branch_id else {
+            break 'outer None;
+        };
+        temp_del_ids.push(bid);
+        // Back in parent: `bid` is strictly unit forcing `y = 1` under `~c_xor` + `hints`.
+        hints.push(bid);
+        val[y as usize] = 1;
+        undo_trail.push(y);
+        local_splits += 1;
+    };
+
+    for &u in undo_trail.iter().rev() {
+        val[u as usize] = 0;
+    }
+    res
+}
+
 impl Solver {
+    /// Certify an arbitrary target clause `c_xor` implied by `prov_mask` in `orig_eqs`.
+    /// Uses `self.values`/`self.vardata`/`self.unit_id` ONLY for level-0 fixed variables.
+    /// Any temporary Tier-2a branch clause IDs are pushed to `self.xor_temp_del_ids`.
+    /// Does NOT push the returned `cid` itself to `self.xor_temp_del_ids`.
+    fn certify_xor_subset(
+        &mut self,
+        orig_eqs: &[OrigXorEq],
+        prov_mask: u64,
+        c_xor: &[u32],
+    ) -> Option<ClauseId> {
+        debug_assert!(prov_mask != 0);
+        if self.xor_cert_val.len() < self.n_vars {
+            self.xor_cert_val.resize(self.n_vars, 0);
+        }
+        let mut val = std::mem::take(&mut self.xor_cert_val);
+        let mut hints = std::mem::take(&mut self.xor_cert_hints);
+        let mut c_buf = std::mem::take(&mut self.xor_cert_c_buf);
+        let mut init_trail = std::mem::take(&mut self.xor_cert_init);
+        hints.clear();
+        c_buf.clear();
+        c_buf.extend_from_slice(c_xor);
+        init_trail.clear();
+
+        // 1. Seed scratch assignment from `~c_xor`.
+        for &lit in c_xor {
+            let v = (lit >> 1) as usize;
+            if val[v] == 0 {
+                val[v] = if (lit & 1) == 0 { -1 } else { 1 };
+                init_trail.push(v as u32);
+            }
+        }
+
+        // 2. Seed level-0 fixed variables occurring in `S_r` and record their `unit_id[v]`.
+        let mut m = prov_mask;
+        while m != 0 {
+            let e = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let eq = &orig_eqs[e];
+            let k = eq.len as usize;
+            for j in 0..k {
+                let v = eq.vars[j] as usize;
+                if val[v] != 0 {
+                    continue;
+                }
+                let lv0_val = self.values[v << 1];
+                let uid = self.unit_id[v];
+                if lv0_val != 0 && self.vardata[v].level == 0 && uid != 0 {
+                    hints.push(uid);
+                    val[v] = lv0_val;
+                    init_trail.push(v as u32);
+                }
+            }
+        }
+
+        let mut next_id = self.next_clause_id;
+        let mut temp_del = std::mem::take(&mut self.xor_temp_del_ids);
+        let mut lrat = self.lrat.take();
+        let mut alloc_id = || {
+            next_id += 1;
+            next_id
+        };
+        let mut emit_add = |id: ClauseId, lits: &[u32], hs: &[ClauseId]| {
+            if let Some(ref mut w) = lrat {
+                w.add_clause(id, lits, hs);
+            }
+        };
+
+        let out = certify_xor_rec(
+            orig_eqs,
+            prov_mask,
+            &mut c_buf,
+            &mut val,
+            &mut hints,
+            0,
+            MAX_XOR_SPLIT_DEPTH,
+            &mut alloc_id,
+            &mut emit_add,
+            &mut temp_del,
+        );
+
+        self.lrat = lrat;
+        self.next_clause_id = next_id;
+        self.xor_temp_del_ids = temp_del;
+
+        for &v in &init_trail {
+            val[v as usize] = 0;
+        }
+        init_trail.clear();
+        self.xor_cert_val = val;
+        self.xor_cert_hints = hints;
+        self.xor_cert_c_buf = c_buf;
+        self.xor_cert_init = init_trail;
+        out
+    }
+
+    /// Lazily certify a live XOR matrix row on demand (for `Conflict::Xor` when `prop_lit == None`,
+    /// or `Reason::Xor` when `prop_lit == Some(lit)`).
+    /// Returns the newly emitted LRAT `ClauseId` of `c_xor`.
+    /// Any temporary Tier-2a branch clause IDs are pushed to `self.xor_temp_del_ids`.
+    pub(crate) fn certify_xor_row(
+        &mut self,
+        mat_id: u16,
+        row_id: u16,
+        prop_lit: Option<u32>,
+    ) -> ClauseId {
+        let skip_var = prop_lit.map(|l| l >> 1);
+        let mut c_xor: Vec<u32> = Vec::with_capacity(16);
+        let prov_mask: u64;
+        let orig_eqs: Vec<OrigXorEq>;
+        {
+            let mat = &self.xor_matrices[mat_id as usize];
+            debug_assert!(
+                !mat.prov_u64.is_empty(),
+                "certify_xor_row called on matrix without provenance"
+            );
+            prov_mask = mat.prov_u64[row_id as usize];
+            orig_eqs = mat.orig_eqs.clone();
+            mat.for_each_row_col(row_id as usize, |c| {
+                let v = mat.col_to_var[c];
+                if skip_var == Some(v) {
+                    return;
+                }
+                let vi = v as usize;
+                if self.vardata[vi].level == 0 {
+                    return;
+                }
+                let val = self.values[vi << 1];
+                debug_assert!(val != 0, "certify_xor_row: var {v} is unassigned!");
+                c_xor.push(if val > 0 { (v << 1) | 1 } else { v << 1 });
+            });
+            if let Some(pl) = prop_lit {
+                c_xor.push(pl);
+            }
+        }
+        self.certify_xor_subset(&orig_eqs, prov_mask, &c_xor)
+            .expect("lazy XOR-LRAT certification failed on tracked component")
+    }
+
     /// Extract XOR gates from irredundant clauses (plus explicit `add_xor` equations),
     /// partition into connected components, run initial AVX-512 RREF, and attach watches.
-    pub(crate) fn init_xor_engine(&mut self) {
+    pub(crate) fn init_xor_engine_impl<const PROOF: bool>(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
         if self.xor_initialized || !self.cfg.enable_xor || !self.ok {
             return;
@@ -642,9 +1228,16 @@ impl Solver {
             self.clear_xor_engine();
         }
 
-        if self.propagate().is_some() {
+        let pre_prop = self.trail.len();
+        if let Some(cfl) = self.propagate_inner::<false, PROOF>(u32::MAX) {
+            if PROOF {
+                self.log_level0_props_and_conflict(pre_prop, Some(&cfl));
+            }
             self.ok = false;
             return;
+        }
+        if PROOF && self.trail.len() > pre_prop {
+            self.log_level0_props_and_conflict(pre_prop, None);
         }
 
         // 1. Extract 3-var and 4-var XOR gates from active irredundant clauses.
@@ -658,17 +1251,37 @@ impl Solver {
                     return None;
                 }
                 let start = base + CLAUSE_HDR_WORDS;
-                Some(&arena[start..start + len])
+                let cid = if PROOF {
+                    let pos = start + len;
+                    (arena[pos] as u64) | ((arena[pos + 1] as u64) << 32)
+                } else {
+                    0
+                };
+                Some((&arena[start..start + len], cid))
             });
-            extract_xors_from_clauses(iter)
+            extract_xors_from_clauses_with_ids(iter)
         };
-        if contra {
+        if let Some(pair) = contra {
+            if PROOF && !self.lrat_empty_emitted {
+                let _ = self.certify_xor_subset(&[pair.eq_even, pair.eq_odd], 0b11, &[]);
+                if !self.xor_temp_del_ids.is_empty() {
+                    if let Some(ref mut w) = self.lrat {
+                        w.delete_clauses(&self.xor_temp_del_ids);
+                    }
+                    self.xor_temp_del_ids.clear();
+                }
+                self.lrat_empty_emitted = true;
+            }
             self.ok = false;
             return;
         }
 
         // 2. Append explicit `add_xor` equations (skipping any referencing a BVE-eliminated var;
         //    `encode_xor_cnf` always emits backing CNF clauses so soundness is preserved).
+        //    In `PROOF == true`, `encode_xor_cnf` already inserted all `k = 3, 4` clauses (including
+        //    split `k >= 5` equations) extracted above with exact live `ClauseId`s, so only add
+        //    backed `k = 2` explicit equations here to avoid duplicates.
+        let mut explicit_vars: Vec<u32> = Vec::new();
         for eq in &self.explicit_xors {
             let mut vars = Vec::with_capacity(eq.vars.len());
             let mut rhs = eq.rhs;
@@ -707,11 +1320,40 @@ impl Solver {
                 }
                 continue;
             }
-            eqs.push(XorEq { vars: reduced, rhs });
+            explicit_vars.extend_from_slice(&reduced);
+            if PROOF {
+                if reduced.len() == 2 {
+                    let (v0, v1) = (reduced[0], reduced[1]);
+                    // Forbidden assignments have s0 ^ s1 != rhs:
+                    // s1 = 0 => s0 = !rhs (slot 0); s1 = 1 => s0 = rhs (slot 1).
+                    let c0 = self.find_binary_id_opt((v0 << 1) | ((!rhs) as u32), v1 << 1);
+                    let c1 = self.find_binary_id_opt((v0 << 1) | (rhs as u32), (v1 << 1) | 1);
+                    if let (Some(id0), Some(id1)) = (c0, c1) {
+                        let mut cids = [0u64; 8];
+                        cids[0] = id0;
+                        cids[1] = id1;
+                        eqs.push(BackedXorEq {
+                            vars: reduced,
+                            rhs,
+                            cids,
+                        });
+                    }
+                }
+                continue;
+            }
+            eqs.push(BackedXorEq {
+                vars: reduced,
+                rhs,
+                cids: [0u64; 8],
+            });
         }
 
         if eqs.is_empty() {
             return;
+        }
+        if !explicit_vars.is_empty() {
+            explicit_vars.sort_unstable();
+            explicit_vars.dedup();
         }
 
         self.xor_extracted_eqs += eqs.len() as u64;
@@ -720,7 +1362,8 @@ impl Solver {
         let comps = partition_components(&eqs, self.n_vars);
 
         // 4. Build RREF matrices for non-trivial components (`>= 2` equations, or single eq len >= 5).
-        let mut all_units: Vec<u32> = Vec::new();
+        let mut all_units: Vec<(u32, u64, usize)> = Vec::new();
+        let mut unit_orig_sets: Vec<Vec<OrigXorEq>> = Vec::new();
         for comp in comps {
             if comp.len() < 2 && comp[0].vars.len() < 5 {
                 continue;
@@ -728,13 +1371,68 @@ impl Solver {
             if self.xor_matrices.len() >= 16383 {
                 break;
             }
+            // Pure-tree clause-extracted XOR components (`cycle_rank == 0`, no explicit `add_xor`)
+            // are deductively complete under clause BCP alone; keeping them in `xor_matrices` blocks
+            // vivification of their backing clauses and adds matrix watch overhead.
+            let cycle_rank = comp_cycle_rank(&comp);
+            if cycle_rank == 0 {
+                let has_explicit = !explicit_vars.is_empty()
+                    && comp
+                        .iter()
+                        .any(|e| e.vars.iter().any(|v| explicit_vars.binary_search(v).is_ok()));
+                if !has_explicit {
+                    continue;
+                }
+            }
+            if PROOF {
+                if comp.len() > 64 || cycle_rank > MAX_XOR_SPLIT_DEPTH as usize {
+                    continue;
+                }
+                if comp.iter().any(|e| e.to_orig().is_none()) {
+                    continue;
+                }
+            }
             self.xor_components += 1;
-            let (mat, units, ok) = XorMatrix::build_and_rref(&comp, &self.values);
+            let (mat, units, ok, contra_prov) = XorMatrix::build_and_rref(&comp, &self.values, PROOF);
             if !ok {
+                if PROOF && !self.lrat_empty_emitted {
+                    let _ = self.certify_xor_subset(&mat.orig_eqs, contra_prov, &[]);
+                    if !self.xor_temp_del_ids.is_empty() {
+                        if let Some(ref mut w) = self.lrat {
+                            w.delete_clauses(&self.xor_temp_del_ids);
+                        }
+                        self.xor_temp_del_ids.clear();
+                    }
+                    self.lrat_empty_emitted = true;
+                }
                 self.ok = false;
                 return;
             }
-            all_units.extend_from_slice(&units);
+            if !units.is_empty() {
+                if PROOF {
+                    let set_idx = unit_orig_sets.len();
+                    unit_orig_sets.push(mat.orig_eqs.clone());
+                    for (u, up) in units {
+                        all_units.push((u, up, set_idx));
+                    }
+                } else {
+                    for (u, _) in units {
+                        all_units.push((u, 0, 0));
+                    }
+                }
+            }
+            if PROOF {
+                // Protect all backing clauses in `mat.orig_eqs` from level-0 compaction/vivify deletion.
+                for eq in &mat.orig_eqs {
+                    let n_slots = 1usize << (eq.len as usize - 1);
+                    for s in 0..n_slots {
+                        let cid = eq.cids[s];
+                        if cid != 0 {
+                            self.xor_backing_ids.insert(cid);
+                        }
+                    }
+                }
+            }
             if mat.meta.is_empty() || mat.meta.len() > 65535 {
                 continue;
             }
@@ -779,18 +1477,53 @@ impl Solver {
         }
 
         // Enqueue any level-0 units discovered by RREF.
-        for u in all_units {
+        for (u, up, set_idx) in all_units {
             match self.eval(u) {
                 -1 => {
+                    if PROOF && !self.lrat_empty_emitted {
+                        let uid = self
+                            .certify_xor_subset(&unit_orig_sets[set_idx], up, &[u])
+                            .expect("level-0 RREF unit certification failed");
+                        let existing = self.unit_id[(u >> 1) as usize];
+                        let eid = self.alloc_clause_id();
+                        if let Some(ref mut w) = self.lrat {
+                            w.add_clause(eid, &[], &[existing, uid]);
+                        }
+                        self.xor_temp_del_ids.push(uid);
+                        if let Some(ref mut w) = self.lrat {
+                            w.delete_clauses(&self.xor_temp_del_ids);
+                        }
+                        self.xor_temp_del_ids.clear();
+                        self.lrat_empty_emitted = true;
+                    }
                     self.ok = false;
                     return;
                 }
                 0 => {
+                    if PROOF {
+                        let uid = self
+                            .certify_xor_subset(&unit_orig_sets[set_idx], up, &[u])
+                            .expect("level-0 RREF unit certification failed");
+                        if !self.xor_temp_del_ids.is_empty() {
+                            if let Some(ref mut w) = self.lrat {
+                                w.delete_clauses(&self.xor_temp_del_ids);
+                            }
+                            self.xor_temp_del_ids.clear();
+                        }
+                        self.unit_id[(u >> 1) as usize] = uid;
+                    }
                     self.xor_props += 1;
+                    let pre = self.trail.len();
                     self.enqueue(u, Reason::DECISION);
-                    if self.propagate().is_some() {
+                    if let Some(cfl) = self.propagate_inner::<false, PROOF>(u32::MAX) {
+                        if PROOF {
+                            self.log_level0_props_and_conflict(pre, Some(&cfl));
+                        }
                         self.ok = false;
                         return;
+                    }
+                    if PROOF && self.trail.len() > pre {
+                        self.log_level0_props_and_conflict(pre, None);
                     }
                 }
                 _ => {}
@@ -818,10 +1551,11 @@ impl Solver {
         self.in_xor.fill(false);
         self.has_xor_matrices = false;
         self.xor_sync_cursor = 0;
+        self.xor_backing_ids.clear();
     }
 
     /// Retire redundant extracted-clause XOR matrices at decision level 0 when dynamic
-    /// Gauss-Jordan propagation yields low conflict return (`< 10%`), unlocking BVE/SCC/chrono.
+    /// Gauss-Jordan propagation yields low conflict AND low propagation return, unlocking BVE/SCC/chrono.
     ///
     /// High-fanout multi-component systems (`>= 16` matrices) retire after `2,000` conflicts;
     /// smaller spurious extracted XOR sets retire after `4,000` conflicts.
@@ -840,8 +1574,10 @@ impl Solver {
         if elapsed < min_elapsed {
             return;
         }
-        // Keep dynamic Gauss-Jordan active if it contributes >= 10% of conflicts.
-        if self.xor_conflicts.saturating_mul(10) >= elapsed {
+        // Keep dynamic Gauss-Jordan active if it contributes >= 10% conflicts OR >= 50% propagations.
+        if self.xor_conflicts.saturating_mul(10) >= elapsed
+            || self.xor_props.saturating_mul(2) >= elapsed
+        {
             return;
         }
         self.clear_xor_engine();
@@ -1107,6 +1843,10 @@ impl Solver {
                                     rw ^= piv_word;
                                     mat.rows_u64[r_idx] = rw;
                                     mat.meta[r_idx].rhs ^= piv_rhs;
+                                    if !mat.prov_u64.is_empty() {
+                                        let pp = mat.prov_u64[row_id];
+                                        mat.prov_u64[r_idx] ^= pp;
+                                    }
                                     if mat.any_sat {
                                         if mat.sat_rows.is_empty() {
                                             mat.sat_rows_u64 &= !(1u64 << r_idx);
@@ -1158,6 +1898,11 @@ impl Solver {
                                 let bit = new_piv & 63;
                                 let piv_mask = 1u64 << bit;
                                 let p_off = row_id * stride;
+                                let piv_prov = if !mat.prov_u64.is_empty() {
+                                    mat.prov_u64[row_id]
+                                } else {
+                                    0
+                                };
                                 let (before, rest) = mat.blocks.split_at_mut(p_off);
                                 let (piv_slice, after) = rest.split_at_mut(stride);
 
@@ -1169,6 +1914,9 @@ impl Solver {
                                     }
                                     xor_rows(row_blocks, piv_slice);
                                     mat.meta[r_idx].rhs ^= piv_rhs;
+                                    if !mat.prov_u64.is_empty() {
+                                        mat.prov_u64[r_idx] ^= piv_prov;
+                                    }
                                     if mat.any_sat {
                                         if mat.sat_rows.is_empty() {
                                             mat.sat_rows_u64 &= !(1u64 << r_idx);
@@ -1567,5 +2315,35 @@ mod tests {
                 "extra clause {cl:?} violated in SAT model: {m:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_xor_retire_keeps_productive_propagator() {
+        let mut s = Solver::new(8, SolverConfig::default());
+        s.add_xor(&[0, 1, 2], false);
+        s.add_xor(&[1, 2, 3], true);
+        s.init_xor_engine_impl::<false>();
+        // Clear explicit_xors to simulate extracted-clause XOR matrices.
+        s.explicit_xors.clear();
+        assert!(s.has_xor_matrices);
+
+        // Simulate 4,000 elapsed conflicts with 0 XOR conflicts but 2,500 XOR props (>= 50%).
+        s.xor_init_conflicts = 0;
+        s.conflicts = 4_000;
+        s.xor_conflicts = 0;
+        s.xor_props = 2_500;
+        s.maybe_retire_unproductive_xors();
+        assert!(
+            s.has_xor_matrices,
+            "productive XOR propagator (xor_props * 2 >= elapsed) must NOT be retired"
+        );
+
+        // Now drop xor_props below 50% (and xor_conflicts remains 0) -> must retire.
+        s.xor_props = 1_000;
+        s.maybe_retire_unproductive_xors();
+        assert!(
+            !s.has_xor_matrices,
+            "unproductive XOR propagator must be retired when both conflicts and props are low"
+        );
     }
 }

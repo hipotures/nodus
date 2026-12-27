@@ -670,7 +670,7 @@ impl Solver {
             return 0;
         }
         let pre_len0 = self.trail.len();
-        if let Some(cfl) = self.propagate() {
+        if let Some(cfl) = self.propagate_inner::<false, PROOF>(u32::MAX) {
             if PROOF {
                 self.log_level0_props_and_conflict(pre_len0, Some(&cfl));
             }
@@ -1137,7 +1137,7 @@ impl Solver {
                                 self.unit_id[uv] = uid;
                             }
                             self.enqueue(u, Reason::DECISION);
-                            if let Some(cfl0) = self.propagate() {
+                            if let Some(cfl0) = self.propagate_inner::<false, PROOF>(u32::MAX) {
                                 if PROOF {
                                     self.log_level0_props_and_conflict(pre, Some(&cfl0));
                                 }

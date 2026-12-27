@@ -17,9 +17,10 @@ use crate::sat_inproc::ReconEntry;
 use crate::sat_parallel::{
     ClauseHub, EPOCH_IMPORT_LIMIT, ExportBuffer, SharedClause, TwoGenSeen,
 };
-use crate::sat_proof::{ClauseId, LratWriter};
+use crate::sat_proof::{ClauseId, LratHintSet, LratWriter};
 use crate::sat_telemetry::VisualisPublisher;
 use crate::sat_xor::{XorEq, XorMatrix, XorWatch};
+use std::collections::HashSet;
 use std::io;
 use std::ops::Not;
 use std::sync::Arc;
@@ -166,6 +167,14 @@ pub struct SolverConfig {
     pub enable_sym_break: bool,
     /// Enable Kissat-style dynamic Tier-1 / Tier-2 glue quantile adaptation (50% / 90% of conflict-used learnt clauses).
     pub auto_tiers: bool,
+    /// Enable Kissat-style focused-mode random decisions (`randec`).
+    pub enable_randec: bool,
+    /// Initial conflict interval for focused-mode random decision bursts.
+    pub randec_init: u64,
+    /// Base burst length (scaled by `round(log10(n_vars))`) for focused-mode random decisions.
+    pub randec_length: u32,
+    /// Vivification propagation effort percentage relative to search propagations (default: `10`, `--unsat`: `25`).
+    pub vivify_effort_pct: u64,
 }
 
 impl Default for SolverConfig {
@@ -199,6 +208,28 @@ impl Default for SolverConfig {
             tier2_lbd_focused: 8,
             enable_sym_break: false,
             auto_tiers: true,
+            enable_randec: true,
+            randec_init: 500,
+            randec_length: 10,
+            vivify_effort_pct: 10,
+        }
+    }
+}
+
+impl SolverConfig {
+    /// Preset tuned for UNSAT proving (matching Kissat / CaDiCaL `--unsat`):
+    /// focused-only VMTF search, random decisions, reason-side bumping, rapid
+    /// Glucose restarts with slower `slow_lbd` EMA, tighter local clause eviction,
+    /// stronger certified vivification effort, and skipped target/best phase trail snapshots.
+    pub fn unsat() -> Self {
+        Self {
+            focused_only: true,
+            enable_randec: true,
+            enable_reason_bump: true,
+            restart_min_confs: 2,
+            tier2_lbd_focused: 6,
+            vivify_effort_pct: 10,
+            ..Self::default()
         }
     }
 }
@@ -257,7 +288,49 @@ pub struct SolverStats {
 #[derive(Clone, Copy)]
 pub(crate) struct Watch {
     pub(crate) blocker: u32,
-    pub(crate) cref: u32,
+    /// Low 30 bits: clause offset in `arena`; top 2 bits: length tag (`0 = len>=5, 1 = len==3, 2 = len==4`).
+    cref_tagged: u32,
+}
+
+impl Watch {
+    pub(crate) const CREF_MASK: u32 = 0x3FFF_FFFF;
+    pub(crate) const TAG_SHIFT: u32 = 30;
+    pub(crate) const TAG_LONG: u32 = 0;
+    pub(crate) const TAG_LEN3: u32 = 1;
+    pub(crate) const TAG_LEN4: u32 = 2;
+
+    #[inline(always)]
+    pub(crate) const fn new(blocker: u32, cref: u32, len: u32) -> Self {
+        let tag = if len == 3 {
+            Self::TAG_LEN3
+        } else if len == 4 {
+            Self::TAG_LEN4
+        } else {
+            Self::TAG_LONG
+        };
+        Self {
+            blocker,
+            cref_tagged: (cref & Self::CREF_MASK) | (tag << Self::TAG_SHIFT),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn with_tag(blocker: u32, cref: u32, tag: u32) -> Self {
+        Self {
+            blocker,
+            cref_tagged: (cref & Self::CREF_MASK) | (tag << Self::TAG_SHIFT),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn cref(self) -> u32 {
+        self.cref_tagged & Self::CREF_MASK
+    }
+
+    #[inline(always)]
+    pub(crate) const fn len_tag(self) -> u32 {
+        self.cref_tagged >> Self::TAG_SHIFT
+    }
 }
 
 /// Inline clause header helpers in `arena: Vec<u32>`.
@@ -813,6 +886,12 @@ pub struct Solver {
     rephase_count: u64,
     luby_idx: u64,
 
+    // Focused-mode random decisions (Kissat `randec`)
+    randec_remaining: u32,
+    randec_next: u64,
+    randec_count: u64,
+    rng_state: u64,
+
     // Dynamic Kissat-style Tier-1 / Tier-2 glue adaptation (index 0 = Focused, 1 = Stable)
     pub(crate) used_glue: [[u64; 128]; 2],
     pub(crate) tier1: [u16; 2],
@@ -834,6 +913,7 @@ pub struct Solver {
     // Arena compaction & inprocessing backoff economics
     pub(crate) dirty_deleted_words: usize,
     pub(crate) dirty_lvl0_trail: usize,
+    bin_purge_trail_len: usize,
     pub(crate) sub_backoff: u64,
     pub(crate) sub_next_round: u64,
     pub(crate) tr_backoff: u64,
@@ -850,6 +930,9 @@ pub struct Solver {
     pub(crate) probe_trail_pos: Vec<usize>,
     pub(crate) probe_cone_mark: Vec<u32>,
     pub(crate) probe_cone_stamp: u32,
+    pub(crate) viv_trail_pos: Vec<u32>,
+    pub(crate) viv_cone_mark: Vec<u32>,
+    pub(crate) viv_cone_stamp: u32,
     pub(crate) compact_arena_scratch: Vec<u32>,
     pub(crate) compact_refs_scratch: Vec<u32>,
     pub(crate) compact_tmp_scratch: Vec<u32>,
@@ -904,18 +987,30 @@ pub struct Solver {
 
     // Phase 4 LRAT proof streaming state (unused & empty when PROOF == false)
     pub(crate) lrat: Option<LratWriter>,
-    next_clause_id: ClauseId,
+    pub(crate) next_clause_id: ClauseId,
     pub(crate) unit_id: Vec<ClauseId>,
     pub(crate) bin_ids: Vec<Vec<ClauseId>>,
+    pub(crate) bin_reason_id: Vec<ClauseId>,
+    pub(crate) bin_conflict_id: ClauseId,
+    lrat_init_empty: Option<ClauseId>,
     lrat_init_conflict: Option<(ClauseId, ClauseId)>,
     pub(crate) lrat_empty_emitted: bool,
     proof_inproc_done: bool,
     lrat_lvl0_hints: Vec<ClauseId>,
     lrat_min_hints: Vec<ClauseId>,
+    lrat_shrink_hints: Vec<ClauseId>,
     lrat_res_hints: Vec<ClauseId>,
     lrat_dropped: Vec<u32>,
     lrat_hints: Vec<ClauseId>,
+    pub(crate) lrat_hint_set: LratHintSet,
     pub(crate) lrat_del_ids: Vec<ClauseId>,
+    // Phase 2 lazy XOR-LRAT state (empty & zero-alloc when PROOF == false)
+    pub(crate) xor_backing_ids: HashSet<ClauseId>,
+    pub(crate) xor_temp_del_ids: Vec<ClauseId>,
+    pub(crate) xor_cert_val: Vec<i8>,
+    pub(crate) xor_cert_hints: Vec<ClauseId>,
+    pub(crate) xor_cert_c_buf: Vec<u32>,
+    pub(crate) xor_cert_init: Vec<u32>,
 
     // Phase 4 multi-threaded portfolio clause sharing state (None when 1 thread)
     clause_hub: Option<Arc<ClauseHub>>,
@@ -1046,6 +1141,14 @@ impl Solver {
             rephase_limit: 1000,
             rephase_count: cfg.rephase_offset,
             luby_idx: 0,
+            randec_remaining: 0,
+            randec_next: cfg.randec_init,
+            randec_count: 0,
+            rng_state: if cfg.seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                cfg.seed
+            },
             used_glue: [[0; 128]; 2],
             tier1: [2, 2],
             tier2: [cfg.tier2_lbd_focused.max(2), cfg.tier2_lbd_stable.max(2)],
@@ -1062,6 +1165,7 @@ impl Solver {
             auto_sweep_active: false,
             dirty_deleted_words: 0,
             dirty_lvl0_trail: 0,
+            bin_purge_trail_len: 0,
             sub_backoff: 1,
             sub_next_round: 0,
             tr_backoff: 1,
@@ -1078,6 +1182,9 @@ impl Solver {
             probe_trail_pos: Vec::new(),
             probe_cone_mark: Vec::new(),
             probe_cone_stamp: 0,
+            viv_trail_pos: Vec::new(),
+            viv_cone_mark: Vec::new(),
+            viv_cone_stamp: 0,
             compact_arena_scratch: Vec::new(),
             compact_refs_scratch: Vec::new(),
             compact_tmp_scratch: Vec::with_capacity(64),
@@ -1129,15 +1236,26 @@ impl Solver {
             next_clause_id: 0,
             unit_id: Vec::new(),
             bin_ids: Vec::new(),
+            bin_reason_id: Vec::new(),
+            bin_conflict_id: 0,
+            lrat_init_empty: None,
             lrat_init_conflict: None,
             lrat_empty_emitted: false,
             proof_inproc_done: false,
             lrat_lvl0_hints: Vec::new(),
             lrat_min_hints: Vec::new(),
+            lrat_shrink_hints: Vec::new(),
             lrat_res_hints: Vec::new(),
             lrat_dropped: Vec::new(),
             lrat_hints: Vec::new(),
+            lrat_hint_set: LratHintSet::empty(),
             lrat_del_ids: Vec::new(),
+            xor_backing_ids: HashSet::new(),
+            xor_temp_del_ids: Vec::new(),
+            xor_cert_val: Vec::new(),
+            xor_cert_hints: Vec::new(),
+            xor_cert_c_buf: Vec::new(),
+            xor_cert_init: Vec::new(),
             clause_hub: None,
             worker_id: 0,
             hub_cursor: 0,
@@ -1192,8 +1310,8 @@ impl Solver {
     }
 
     /// Attach an ASCII LRAT proof writer before loading clauses (`add_clause`).
-    /// Keeps non-LRAT-logged transforms (`bve`, `xor`, `vivify`, `subsumption`, `scc`) off
-    /// while enabling LRAT-certified congruence closure (RUP) and clause factoring (RAT).
+    /// Keeps non-LRAT-logged `bve` off while enabling LRAT-certified congruence closure (RUP),
+    /// clause factoring (RAT), and lazy on-demand XOR-LRAT (when `cfg.enable_xor` is true).
     pub fn attach_lrat(&mut self, writer: LratWriter) {
         assert_eq!(
             self.next_clause_id, 0,
@@ -1201,9 +1319,10 @@ impl Solver {
         );
         self.lrat = Some(writer);
         self.cfg.enable_bve = false;
-        self.cfg.enable_xor = false;
         self.unit_id.resize(self.n_vars, 0);
         self.bin_ids.resize_with(2 * self.n_vars, Vec::new);
+        self.bin_reason_id.resize(self.n_vars, 0);
+        self.lrat_hint_set.ensure_init();
     }
 
     /// Flush the attached LRAT proof writer (no-op if none is attached).
@@ -1400,6 +1519,7 @@ impl Solver {
         if self.lrat.is_some() {
             self.unit_id.resize(n_vars, 0);
             self.bin_ids.resize_with(2 * n_vars, Vec::new);
+            self.bin_reason_id.resize(n_vars, 0);
         }
         self.rep_map.reserve(2 * n_vars - old_lits);
         for l in old_lits..(2 * n_vars) {
@@ -1493,11 +1613,12 @@ impl Solver {
                 let l0 = lits[0];
                 let l1 = lits[1];
                 let cref = self.arena.len() as u32;
-                self.arena.push(lits.len() as u32);
+                let clen = lits.len() as u32;
+                self.arena.push(clen);
                 self.arena.push(pack_meta(0, 0, 0));
                 self.arena.extend_from_slice(lits);
                 self.clause_refs.push(cref);
-                self.attach_clause(cref, l0, l1);
+                self.attach_clause(cref, l0, l1, clen);
             }
         }
     }
@@ -1604,11 +1725,12 @@ impl Solver {
                 let l0 = self.add_buf[0];
                 let l1 = self.add_buf[1];
                 let cref = self.arena.len() as u32;
-                self.arena.push(self.add_buf.len() as u32);
+                let clen = self.add_buf.len() as u32;
+                self.arena.push(clen);
                 self.arena.push(pack_meta(0, 0, 0));
                 self.arena.extend_from_slice(&self.add_buf);
                 self.clause_refs.push(cref);
-                self.attach_clause(cref, l0, l1);
+                self.attach_clause(cref, l0, l1, clen);
             }
         }
     }
@@ -1744,18 +1866,22 @@ impl Solver {
     }
 
     #[inline]
-    pub(crate) fn find_binary_id(&self, a: u32, b: u32) -> ClauseId {
+    pub(crate) fn find_binary_id_opt(&self, a: u32, b: u32) -> Option<ClauseId> {
         let wa = &self.bin_watches[(a ^ 1) as usize];
         if let Some(pos) = wa.iter().position(|&x| x == b) {
-            self.bin_ids[(a ^ 1) as usize][pos]
+            Some(self.bin_ids[(a ^ 1) as usize][pos])
         } else {
             let wb = &self.bin_watches[(b ^ 1) as usize];
-            let pos = wb
-                .iter()
+            wb.iter()
                 .position(|&x| x == a)
-                .expect("binary clause missing from bin_watches in LRAT mode");
-            self.bin_ids[(b ^ 1) as usize][pos]
+                .map(|pos| self.bin_ids[(b ^ 1) as usize][pos])
         }
+    }
+
+    #[inline]
+    pub(crate) fn find_binary_id(&self, a: u32, b: u32) -> ClauseId {
+        self.find_binary_id_opt(a, b)
+            .expect("binary clause missing from bin_watches in LRAT mode")
     }
 
     /// Proof-logging `add_clause`: assigns exact 1-based original clause IDs matching
@@ -1813,7 +1939,9 @@ impl Solver {
         match self.add_buf.len() {
             0 => {
                 self.ok = false;
-                self.lrat_empty_emitted = true;
+                if self.lrat_init_empty.is_none() {
+                    self.lrat_init_empty = Some(orig_id);
+                }
             }
             1 => {
                 let u = self.add_buf[0];
@@ -1838,12 +1966,13 @@ impl Solver {
                 let l0 = self.add_buf[0];
                 let l1 = self.add_buf[1];
                 let cref = self.arena.len() as u32;
-                self.arena.push(self.add_buf.len() as u32);
+                let clen = self.add_buf.len() as u32;
+                self.arena.push(clen);
                 self.arena.push(pack_meta(0, 0, 0));
                 self.arena.extend_from_slice(&self.add_buf);
                 Self::push_clause_id_words(&mut self.arena, orig_id);
                 self.clause_refs.push(cref);
-                self.attach_clause(cref, l0, l1);
+                self.attach_clause(cref, l0, l1, clen);
             }
         }
     }
@@ -1861,13 +1990,23 @@ impl Solver {
             }
             let r = self.vardata[v].reason;
             self.lrat_hints.clear();
+            self.lrat_hint_set.clear();
             if r.is_binary() {
                 let other = r.payload();
                 let u_id = self.unit_id[(other >> 1) as usize];
-                let b_id = self.find_binary_id(other, lit);
+                let b_id = self.bin_reason_id[v];
+                let b_id = if b_id != 0 {
+                    b_id
+                } else {
+                    self.find_binary_id(other, lit)
+                };
                 debug_assert!(u_id != 0 && b_id != 0);
-                self.lrat_hints.push(u_id);
-                self.lrat_hints.push(b_id);
+                if self.lrat_hint_set.insert(u_id) {
+                    self.lrat_hints.push(u_id);
+                }
+                if self.lrat_hint_set.insert(b_id) {
+                    self.lrat_hints.push(b_id);
+                }
             } else if r.is_clause() {
                 let cref = r.payload();
                 let base = cref as usize;
@@ -1878,12 +2017,26 @@ impl Solver {
                     if q != lit {
                         let u_id = self.unit_id[(q >> 1) as usize];
                         debug_assert!(u_id != 0);
-                        if !self.lrat_hints.contains(&u_id) {
+                        if self.lrat_hint_set.insert(u_id) {
                             self.lrat_hints.push(u_id);
                         }
                     }
                 }
-                self.lrat_hints.push(self.clause_id(cref));
+                let cid = self.clause_id(cref);
+                if self.lrat_hint_set.insert(cid) {
+                    self.lrat_hints.push(cid);
+                }
+            } else if r.is_xor() {
+                let (m_id, r_id) = r.xor_ids();
+                let new_id = self.certify_xor_row(m_id, r_id, Some(lit));
+                if !self.xor_temp_del_ids.is_empty() {
+                    if let Some(ref mut w) = self.lrat {
+                        w.delete_clauses(&self.xor_temp_del_ids);
+                    }
+                    self.xor_temp_del_ids.clear();
+                }
+                self.unit_id[v] = new_id;
+                continue;
             } else {
                 continue;
             }
@@ -1897,16 +2050,25 @@ impl Solver {
         if let Some(c) = confl {
             if !self.lrat_empty_emitted {
                 self.lrat_hints.clear();
+                self.lrat_hint_set.clear();
                 match *c {
                     Conflict::Binary(a, b) => {
                         let ua = self.unit_id[(a >> 1) as usize];
                         let ub = self.unit_id[(b >> 1) as usize];
-                        let bid = self.find_binary_id(a, b);
-                        self.lrat_hints.push(ua);
-                        if ub != ua {
+                        let bid = if self.bin_conflict_id != 0 {
+                            self.bin_conflict_id
+                        } else {
+                            self.find_binary_id(a, b)
+                        };
+                        if self.lrat_hint_set.insert(ua) {
+                            self.lrat_hints.push(ua);
+                        }
+                        if self.lrat_hint_set.insert(ub) {
                             self.lrat_hints.push(ub);
                         }
-                        self.lrat_hints.push(bid);
+                        if self.lrat_hint_set.insert(bid) {
+                            self.lrat_hints.push(bid);
+                        }
                     }
                     Conflict::Clause(cref) => {
                         let base = cref as usize;
@@ -1914,13 +2076,26 @@ impl Solver {
                         let start = base + CLAUSE_HDR_WORDS;
                         for k in 0..len {
                             let u_id = self.unit_id[(self.arena[start + k] >> 1) as usize];
-                            if !self.lrat_hints.contains(&u_id) {
+                            if self.lrat_hint_set.insert(u_id) {
                                 self.lrat_hints.push(u_id);
                             }
                         }
-                        self.lrat_hints.push(self.clause_id(cref));
+                        let cid = self.clause_id(cref);
+                        if self.lrat_hint_set.insert(cid) {
+                            self.lrat_hints.push(cid);
+                        }
                     }
-                    Conflict::Xor(_, _) => unreachable!("XOR disabled when PROOF == true"),
+                    Conflict::Xor(m_id, r_id) => {
+                        let _ = self.certify_xor_row(m_id, r_id, None);
+                        if !self.xor_temp_del_ids.is_empty() {
+                            if let Some(ref mut w) = self.lrat {
+                                w.delete_clauses(&self.xor_temp_del_ids);
+                            }
+                            self.xor_temp_del_ids.clear();
+                        }
+                        self.lrat_empty_emitted = true;
+                        return;
+                    }
                 }
                 let empty_id = self.alloc_clause_id();
                 if let Some(ref mut w) = self.lrat {
@@ -1963,7 +2138,13 @@ impl Solver {
         }
         if !self.ok {
             if PROOF && !self.lrat_empty_emitted {
-                if let Some((u1, u2)) = self.lrat_init_conflict.take() {
+                if let Some(orig_id) = self.lrat_init_empty.take() {
+                    let empty_id = self.alloc_clause_id();
+                    if let Some(ref mut w) = self.lrat {
+                        w.add_clause(empty_id, &[], &[orig_id]);
+                    }
+                    self.lrat_empty_emitted = true;
+                } else if let Some((u1, u2)) = self.lrat_init_conflict.take() {
                     let empty_id = self.alloc_clause_id();
                     if let Some(ref mut w) = self.lrat {
                         w.add_clause(empty_id, &[], &[u1, u2]);
@@ -1974,7 +2155,7 @@ impl Solver {
             return SolveStatus::Unsat;
         }
         let pre_len = self.trail.len();
-        if let Some(cfl) = self.propagate() {
+        if let Some(cfl) = self.propagate_inner::<false, PROOF>(u32::MAX) {
             if PROOF {
                 self.log_level0_props_and_conflict(pre_len, Some(&cfl));
             }
@@ -1984,12 +2165,52 @@ impl Solver {
         if PROOF && self.trail.len() > pre_len {
             self.log_level0_props_and_conflict(pre_len, None);
         }
-        // In LRAT proof mode, run certified level-0 congruence closure (RUP),
+        // In LRAT proof mode, compact away initial level-0 falsified literals first so
+        // certified congruence closure (multi-pass RUP + certified Tarjan SCC),
         // biclique factoring (RAT), and failed-literal probing + dominator HBR (RUP)
-        // once before search.
+        // see all simplified gates before search.
         if PROOF && !self.proof_inproc_done && self.conflicts == 0 {
             self.proof_inproc_done = true;
+            // Level-0 compaction loop (strips cube / fixed literals with 1-step RUP proofs).
+            for _ in 0..4 {
+                let pre_c = self.trail.len();
+                self.reduce_db_and_compact_inner::<true>(false);
+                if !self.ok {
+                    return SolveStatus::Unsat;
+                }
+                let pre_p = self.trail.len();
+                if let Some(cfl) = self.propagate_inner::<false, true>(u32::MAX) {
+                    self.log_level0_props_and_conflict(pre_p, Some(&cfl));
+                    self.ok = false;
+                    return SolveStatus::Unsat;
+                }
+                if self.trail.len() > pre_p {
+                    self.log_level0_props_and_conflict(pre_p, None);
+                }
+                if self.trail.len() == pre_c {
+                    break;
+                }
+            }
             if self.cfg.enable_congruence {
+                let m0 = self.inproc_tarjan_scc_impl::<true>();
+                if !self.ok {
+                    return SolveStatus::Unsat;
+                }
+                if m0 > 0 {
+                    let pre_p = self.trail.len();
+                    if let Some(cfl) = self.propagate_inner::<false, true>(u32::MAX) {
+                        self.log_level0_props_and_conflict(pre_p, Some(&cfl));
+                        self.ok = false;
+                        return SolveStatus::Unsat;
+                    }
+                    if self.trail.len() > pre_p {
+                        self.log_level0_props_and_conflict(pre_p, None);
+                    }
+                    self.reduce_db_and_compact_inner::<true>(false);
+                    if !self.ok {
+                        return SolveStatus::Unsat;
+                    }
+                }
                 self.run_congruence_impl::<true>();
                 if !self.ok {
                     return SolveStatus::Unsat;
@@ -2006,6 +2227,25 @@ impl Solver {
                 if !self.ok {
                     return SolveStatus::Unsat;
                 }
+                let m_scc = self.inproc_tarjan_scc_impl::<true>();
+                if !self.ok {
+                    return SolveStatus::Unsat;
+                }
+                if m_scc > 0 {
+                    let pre_p = self.trail.len();
+                    if let Some(cfl) = self.propagate_inner::<false, true>(u32::MAX) {
+                        self.log_level0_props_and_conflict(pre_p, Some(&cfl));
+                        self.ok = false;
+                        return SolveStatus::Unsat;
+                    }
+                    if self.trail.len() > pre_p {
+                        self.log_level0_props_and_conflict(pre_p, None);
+                    }
+                    self.reduce_db_and_compact_inner::<true>(false);
+                    if !self.ok {
+                        return SolveStatus::Unsat;
+                    }
+                }
             }
             if self.cfg.enable_sweep {
                 self.run_sweep_impl::<true>();
@@ -2016,9 +2256,8 @@ impl Solver {
         }
         // If explicit `add_xor` constraints were supplied, initialize AVX-512 Gauss-Jordan
         // immediately before search (zero overhead for pure DIMACS Gear-1 CNFs).
-        if !PROOF && self.cfg.enable_xor && !self.xor_initialized && !self.explicit_xors.is_empty()
-        {
-            self.init_xor_engine();
+        if self.cfg.enable_xor && !self.xor_initialized && !self.explicit_xors.is_empty() {
+            self.init_xor_engine_impl::<PROOF>();
             if !self.ok {
                 return SolveStatus::Unsat;
             }
@@ -2067,7 +2306,7 @@ impl Solver {
             } else {
                 0
             };
-            if let Some(confl) = self.propagate() {
+            if let Some(confl) = self.propagate_inner::<false, PROOF>(u32::MAX) {
                 self.conflicts += 1;
                 self.confs_since_restart += 1;
 
@@ -2120,7 +2359,9 @@ impl Solver {
                     }
                 }
 
-                self.snapshot_phases();
+                if !self.cfg.focused_only {
+                    self.snapshot_phases();
+                }
                 let (jump_level, lbd) = self.analyze::<PROOF>(confl);
 
                 if self.cfg.auto_tiers && self.conflicts > self.next_retier_conflicts {
@@ -2153,8 +2394,13 @@ impl Solver {
                 // mode so long Stable phases cannot lift `slow_lbd` and suppress Focused restarts.
                 if !self.stable {
                     self.focused_confs += 1;
+                    let slow_win = if self.cfg.focused_only {
+                        100_000
+                    } else {
+                        10_000
+                    };
                     let a_fast = 1.0 / (self.focused_confs.min(33) as f64);
-                    let a_slow = 1.0 / (self.focused_confs.min(10_000) as f64);
+                    let a_slow = 1.0 / (self.focused_confs.min(slow_win) as f64);
                     self.fast_lbd += a_fast * (lbd as f64 - self.fast_lbd);
                     self.slow_lbd += a_slow * (lbd as f64 - self.slow_lbd);
                 }
@@ -2197,6 +2443,10 @@ impl Solver {
                     let cid = self.alloc_clause_id();
                     if let Some(ref mut w) = self.lrat {
                         w.add_clause(cid, &self.learnt, &self.lrat_hints);
+                        if !self.xor_temp_del_ids.is_empty() {
+                            w.delete_clauses(&self.xor_temp_del_ids);
+                            self.xor_temp_del_ids.clear();
+                        }
                     }
                     cid
                 } else {
@@ -2215,7 +2465,12 @@ impl Solver {
                     2 => {
                         let (l0, l1) = (self.learnt[0], self.learnt[1]);
                         if PROOF {
-                            self.attach_binary_dedup_proof(l0, l1, learnt_id);
+                            let attached = if self.attach_binary_dedup_proof(l0, l1, learnt_id) {
+                                learnt_id
+                            } else {
+                                self.find_binary_id(l0, l1)
+                            };
+                            self.bin_reason_id[(l0 >> 1) as usize] = attached;
                         } else {
                             self.attach_binary_dedup(l0, l1);
                         }
@@ -2224,8 +2479,9 @@ impl Solver {
                     _ => {
                         let l0 = self.learnt[0];
                         let l1 = self.learnt[1];
+                        let clen = self.learnt.len() as u32;
                         let cref = self.add_clause_arena_from_learnt::<PROOF>(lbd, learnt_id);
-                        self.attach_clause(cref, l0, l1);
+                        self.attach_clause(cref, l0, l1, clen);
                         self.enqueue_at_level(l0, Reason::clause(cref), jump_level);
                     }
                 }
@@ -2240,18 +2496,17 @@ impl Solver {
                     continue;
                 }
 
-                let xor_due = !PROOF
-                    && self.cfg.enable_xor
+                let xor_due = self.cfg.enable_xor
                     && !self.xor_initialized
                     && self.conflicts >= self.cfg.gear2_conflict_threshold;
                 let inproc_due = xor_due
                     || (self.cfg.enable_inproc
                         && self.conflicts >= self.cfg.gear2_conflict_threshold
                         && (self.conflicts >= self.vivify_limit
+                            || self.conflicts >= self.inproc_limit
                             || (!PROOF
-                                && (self.conflicts >= self.inproc_limit
-                                    || (self.cfg.enable_factor
-                                        && self.conflicts >= self.factor_limit)
+                                && ((self.cfg.enable_factor
+                                    && self.conflicts >= self.factor_limit)
                                     || (self.cfg.enable_bve
                                         && self.conflicts >= self.bve_limit)))));
 
@@ -2401,30 +2656,68 @@ impl Solver {
                             }
                         }
                         // Strictly Gear 2 deferred XOR extraction + inprocessing (zero overhead below threshold).
-                        if !PROOF
-                            && self.cfg.enable_xor
+                        if self.cfg.enable_xor
                             && !self.xor_initialized
                             && self.conflicts >= self.cfg.gear2_conflict_threshold
                         {
-                            self.init_xor_engine();
+                            self.init_xor_engine_impl::<PROOF>();
                             if !self.ok {
                                 return SolveStatus::Unsat;
                             }
                         }
-                        if !PROOF && self.has_xor_matrices {
+                        if self.has_xor_matrices {
                             self.maybe_retire_unproductive_xors();
                         }
                         if self.cfg.enable_inproc
                             && self.conflicts >= self.cfg.gear2_conflict_threshold
                         {
-                            if !PROOF && self.conflicts >= self.inproc_limit {
-                                self.run_big_and_subsumption();
-                                if !self.ok {
-                                    return SolveStatus::Unsat;
+                            if self.conflicts >= self.inproc_limit {
+                                if PROOF {
+                                    if self.conflicts >= 25_000 {
+                                        let prev_u = self.probe_units;
+                                        let prev_h = self.probe_hbr;
+                                        let saved_xor = self.has_xor_matrices;
+                                        self.has_xor_matrices = false;
+                                        self.run_probe_hbr_impl::<true>();
+                                        self.has_xor_matrices = saved_xor;
+                                        if !self.ok {
+                                            return SolveStatus::Unsat;
+                                        }
+                                        self.inproc_rounds += 1;
+                                        if self.probe_units > prev_u || self.probe_hbr > prev_h {
+                                            self.probe_backoff = 1;
+                                        } else {
+                                            self.probe_backoff = (self.probe_backoff * 2).min(8);
+                                        }
+                                        let delta = ((20_000
+                                            + (self.inproc_rounds * 5_000).min(30_000))
+                                            * self.probe_backoff)
+                                            as f64
+                                            * self.cfg.inproc_scale;
+                                        self.inproc_limit =
+                                            self.conflicts + (delta as u64).max(20_000);
+                                    } else {
+                                        self.inproc_limit = 25_000;
+                                    }
+                                } else {
+                                    self.run_big_and_subsumption();
+                                    if !self.ok {
+                                        return SolveStatus::Unsat;
+                                    }
                                 }
                             }
                             if self.conflicts >= self.vivify_limit {
+                                let saved_xor = if PROOF {
+                                    let s = self.has_xor_matrices;
+                                    self.has_xor_matrices = false;
+                                    s
+                                } else {
+                                    false
+                                };
                                 self.run_vivify_impl::<PROOF>();
+                                if PROOF {
+                                    self.has_xor_matrices = saved_xor;
+                                }
                                 if !self.ok {
                                     return SolveStatus::Unsat;
                                 }
@@ -2654,12 +2947,13 @@ impl Solver {
                     // Never lock foreign clauses into permanent Core tier (LBD <= 2);
                     // if locally useful, `bump_clause` will naturally promote them.
                     let eff_lbd = lbd.max(3).min(self.add_buf.len() as u16);
-                    self.arena.push(self.add_buf.len() as u32);
+                    let clen = self.add_buf.len() as u32;
+                    self.arena.push(clen);
                     self.arena.push(pack_meta(eff_lbd, 1, 1));
                     self.arena.extend_from_slice(&self.add_buf);
                     self.clause_refs.push(cref);
                     self.learnt_live += 1;
-                    self.attach_clause(cref, l0, l1);
+                    self.attach_clause(cref, l0, l1, clen);
                 }
             }
         }
@@ -2876,15 +3170,16 @@ impl Solver {
     }
 
     #[inline]
-    pub(crate) fn attach_clause(&mut self, cref: u32, l0: u32, l1: u32) {
-        self.watches[(l0 ^ 1) as usize].push(Watch { blocker: l1, cref });
-        self.watches[(l1 ^ 1) as usize].push(Watch { blocker: l0, cref });
+    pub(crate) fn attach_clause(&mut self, cref: u32, l0: u32, l1: u32, len: u32) {
+        debug_assert!(cref <= Watch::CREF_MASK);
+        self.watches[(l0 ^ 1) as usize].push(Watch::new(l1, cref, len));
+        self.watches[(l1 ^ 1) as usize].push(Watch::new(l0, cref, len));
     }
 
     #[inline]
     pub(crate) fn detach_watch(&mut self, lit: u32, cref: u32) {
         let ws = &mut self.watches[(lit ^ 1) as usize];
-        if let Some(pos) = ws.iter().position(|w| w.cref == cref) {
+        if let Some(pos) = ws.iter().position(|w| w.cref() == cref) {
             ws.swap_remove(pos);
         }
     }
@@ -2926,6 +3221,8 @@ impl Solver {
         let vardata = &mut self.vardata;
         let trail = &mut self.trail;
         let bin_watches = &self.bin_watches;
+        let bin_ids = &self.bin_ids;
+        let bin_reason_id = &mut self.bin_reason_id;
         let watches = &mut self.watches;
         let arena = &mut self.arena;
         let mut props = 0u64;
@@ -2939,12 +3236,17 @@ impl Solver {
                 props += 1;
                 let false_lit = p ^ 1;
                 let bw = unsafe { bin_watches.get_unchecked(p as usize) };
-                for &other in bw {
+                for (bi, &other) in bw.iter().enumerate() {
                     let val = unsafe { *values.get_unchecked(other as usize) };
                     if val == 1 {
                         continue;
                     }
                     if val == -1 {
+                        if PROOF {
+                            self.bin_conflict_id = unsafe {
+                                *bin_ids.get_unchecked(p as usize).get_unchecked(bi)
+                            };
+                        }
                         self.propagations += props;
                         return Some(Conflict::Binary(false_lit, other));
                     }
@@ -2956,6 +3258,10 @@ impl Solver {
                             level: cur_lvl,
                             reason: Reason::binary(false_lit),
                         };
+                        if PROOF {
+                            *bin_reason_id.get_unchecked_mut(v) =
+                                *bin_ids.get_unchecked(p as usize).get_unchecked(bi);
+                        }
                         let tlen = trail.len();
                         *trail.as_mut_ptr().add(tlen) = other;
                         trail.set_len(tlen + 1);
@@ -2985,7 +3291,8 @@ impl Solver {
                 let mut w = unsafe { *ws.get_unchecked(i) };
                 i += 1;
 
-                if IGNORE && w.cref == ignore_cref {
+                let cref = w.cref();
+                if IGNORE && cref == ignore_cref {
                     if j + 1 != i {
                         unsafe { *ws.get_unchecked_mut(j) = w };
                     }
@@ -3002,20 +3309,20 @@ impl Solver {
                     continue;
                 }
 
-                // Branchless lookahead-1 prefetch for the next watch's clause arena line.
+                // Branchless lookahead-2 prefetch to hide L3/DRAM latency on the clause arena line.
                 #[cfg(target_arch = "x86_64")]
-                if i < ws_len {
-                    let nw = unsafe { *ws.get_unchecked(i) };
+                if i + 1 < ws_len {
+                    let nw = unsafe { *ws.get_unchecked(i + 1) };
                     unsafe {
                         core::arch::x86_64::_mm_prefetch(
-                            arena.as_ptr().add(nw.cref as usize) as *const i8,
+                            arena.as_ptr().add(nw.cref() as usize) as *const i8,
                             core::arch::x86_64::_MM_HINT_T0,
                         );
                     }
                 }
 
                 // Single cache-line fetch: inline header + literals at arena[base..].
-                let base = w.cref as usize;
+                let base = cref as usize;
                 if IGNORE {
                     let meta = unsafe { *arena.get_unchecked(base + 1) };
                     if meta_is_deleted(meta) {
@@ -3036,22 +3343,47 @@ impl Solver {
                     continue;
                 }
 
-                let len = unsafe { *arena.get_unchecked(base) } as usize;
-                if len == 3 {
+                let tag = w.len_tag();
+                if tag == Watch::TAG_LEN3 {
                     let cand = unsafe { *arena.get_unchecked(start + 2) };
                     if unsafe { *values.get_unchecked(cand as usize) } != -1 {
                         unsafe {
                             *arena.get_unchecked_mut(start) = first;
                             *arena.get_unchecked_mut(start + 1) = cand;
                             *arena.get_unchecked_mut(start + 2) = false_lit;
-                            watches.get_unchecked_mut((cand ^ 1) as usize).push(Watch {
-                                blocker: first,
-                                cref: w.cref,
-                            });
+                            watches.get_unchecked_mut((cand ^ 1) as usize).push(
+                                Watch::with_tag(first, cref, Watch::TAG_LEN3),
+                            );
+                        }
+                        continue;
+                    }
+                } else if tag == Watch::TAG_LEN4 {
+                    let c2 = unsafe { *arena.get_unchecked(start + 2) };
+                    if unsafe { *values.get_unchecked(c2 as usize) } != -1 {
+                        unsafe {
+                            *arena.get_unchecked_mut(start) = first;
+                            *arena.get_unchecked_mut(start + 1) = c2;
+                            *arena.get_unchecked_mut(start + 2) = false_lit;
+                            watches.get_unchecked_mut((c2 ^ 1) as usize).push(
+                                Watch::with_tag(first, cref, Watch::TAG_LEN4),
+                            );
+                        }
+                        continue;
+                    }
+                    let c3 = unsafe { *arena.get_unchecked(start + 3) };
+                    if unsafe { *values.get_unchecked(c3 as usize) } != -1 {
+                        unsafe {
+                            *arena.get_unchecked_mut(start) = first;
+                            *arena.get_unchecked_mut(start + 1) = c3;
+                            *arena.get_unchecked_mut(start + 3) = false_lit;
+                            watches.get_unchecked_mut((c3 ^ 1) as usize).push(
+                                Watch::with_tag(first, cref, Watch::TAG_LEN4),
+                            );
                         }
                         continue;
                     }
                 } else {
+                    let len = unsafe { *arena.get_unchecked(base) } as usize;
                     let mut found_alt = false;
                     let end = start + len;
                     for k in (start + 2)..end {
@@ -3061,10 +3393,9 @@ impl Solver {
                                 *arena.get_unchecked_mut(start) = first;
                                 *arena.get_unchecked_mut(start + 1) = cand;
                                 *arena.get_unchecked_mut(k) = false_lit;
-                                watches.get_unchecked_mut((cand ^ 1) as usize).push(Watch {
-                                    blocker: first,
-                                    cref: w.cref,
-                                });
+                                watches.get_unchecked_mut((cand ^ 1) as usize).push(
+                                    Watch::with_tag(first, cref, Watch::TAG_LONG),
+                                );
                             }
                             found_alt = true;
                             break;
@@ -3085,7 +3416,7 @@ impl Solver {
                 unsafe { *ws.get_unchecked_mut(j) = w };
                 j += 1;
                 if fv == -1 {
-                    confl = Some(Conflict::Clause(w.cref));
+                    confl = Some(Conflict::Clause(cref));
                     break;
                 } else {
                     let fv_idx = (first >> 1) as usize;
@@ -3094,7 +3425,7 @@ impl Solver {
                         *values.get_unchecked_mut((first ^ 1) as usize) = -1;
                         *vardata.get_unchecked_mut(fv_idx) = VarData {
                             level: cur_lvl,
-                            reason: Reason::clause(w.cref),
+                            reason: Reason::clause(cref),
                         };
                         let tlen = trail.len();
                         *trail.as_mut_ptr().add(tlen) = first;
@@ -3362,8 +3693,16 @@ impl Solver {
     }
 
     /// Apply OTFS mutation to `cref` after the fused resolution pass confirmed
-    /// `R \ {~pivot} ⊆ C \ {pivot}`.
-    fn apply_otfs(&mut self, cref: u32, pivot: u32) {
+    /// `R \ {~pivot} ⊆ C \ {pivot}`. When `PROOF == true`, `eff_id` is the LRAT ID
+    /// of the shortened clause `C' = C \ {pivot}` and `emit_new` indicates whether a
+    /// new binary clause must be inserted into `bin_watches`/`bin_ids`.
+    fn apply_otfs<const PROOF: bool>(
+        &mut self,
+        cref: u32,
+        pivot: u32,
+        eff_id: ClauseId,
+        emit_new: bool,
+    ) {
         let base = cref as usize;
         let meta = self.arena[base + 1];
         let len = self.arena[base] as usize;
@@ -3378,13 +3717,25 @@ impl Solver {
             let a = self.arena[start + 1];
             let b = self.arena[start + 2];
             self.arena[base + 1] = meta | FLAG_DELETED;
+            if PROOF {
+                // Zero stored ClauseId words so compaction never double-deletes `cid`.
+                self.arena[start + len] = 0;
+                self.arena[start + len + 1] = 0;
+            }
             self.dirty_deleted_words += CLAUSE_HDR_WORDS + len;
             if meta_is_learnt(meta) {
                 self.learnt_live -= 1;
             }
             self.detach_watch(old_l0, cref);
             self.detach_watch(old_l1, cref);
-            self.attach_binary_dedup(a, b);
+            if PROOF {
+                if emit_new {
+                    let inserted = self.attach_binary_dedup_proof(a, b, eff_id);
+                    debug_assert!(inserted);
+                }
+            } else {
+                self.attach_binary_dedup(a, b);
+            }
             self.vardata[(pivot >> 1) as usize].reason = Reason::DECISION;
             return;
         }
@@ -3395,6 +3746,12 @@ impl Solver {
         let new_len = len - 1;
         self.arena[start] = self.arena[start + new_len];
         self.arena[base] = new_len as u32;
+        if PROOF {
+            let id_pos = start + new_len;
+            self.arena[id_pos] = eff_id as u32;
+            self.arena[id_pos + 1] = (eff_id >> 32) as u32;
+            self.dirty_deleted_words += 1;
+        }
         if meta_is_learnt(meta) && meta_lbd(meta) > new_len as u16 {
             self.arena[base + 1] = meta_set_lbd(meta, new_len as u16);
         }
@@ -3423,7 +3780,7 @@ impl Solver {
 
         let new_l0 = self.arena[start];
         let new_l1 = self.arena[start + 1];
-        self.attach_clause(cref, new_l0, new_l1);
+        self.attach_clause(cref, new_l0, new_l1, new_len as u32);
         self.vardata[(pivot >> 1) as usize].reason = Reason::DECISION;
     }
 
@@ -3557,13 +3914,45 @@ impl Solver {
         if r.is_binary() {
             let other = r.payload();
             self.collect_min_hints_dfs((other >> 1) as usize);
+            let bid = self.bin_reason_id[v];
+            let bid = if bid != 0 {
+                bid
+            } else {
+                let true_lit = if self.values[v << 1] == 1 {
+                    (v as u32) << 1
+                } else {
+                    ((v as u32) << 1) | 1
+                };
+                self.find_binary_id(other, true_lit)
+            };
+            self.lrat_min_hints.push(bid);
+        } else if r.is_xor() {
+            let (m_id, r_id) = r.xor_ids();
+            let base_len = self.xor_cols_scratch.len();
+            {
+                let mat = &self.xor_matrices[m_id as usize];
+                let cols = &mut self.xor_cols_scratch;
+                mat.for_each_row_col(r_id as usize, |c| {
+                    let u = mat.col_to_var[c] as usize;
+                    if u != v {
+                        cols.push(u);
+                    }
+                });
+            }
+            let end_len = self.xor_cols_scratch.len();
+            for idx in base_len..end_len {
+                let u = self.xor_cols_scratch[idx];
+                self.collect_min_hints_dfs(u);
+            }
+            self.xor_cols_scratch.truncate(base_len);
             let true_lit = if self.values[v << 1] == 1 {
                 (v as u32) << 1
             } else {
                 ((v as u32) << 1) | 1
             };
-            let bid = self.find_binary_id(other, true_lit);
-            self.lrat_min_hints.push(bid);
+            let xid = self.certify_xor_row(m_id, r_id, Some(true_lit));
+            self.xor_temp_del_ids.push(xid);
+            self.lrat_min_hints.push(xid);
         } else if r.is_clause() {
             let cref = r.payload();
             let base = cref as usize;
@@ -3592,7 +3981,7 @@ impl Solver {
     /// containing `>= 2` literals in `self.learnt[1..]`, resolve them backward along
     /// `self.trail` within level `lvl` down to a single level-local UIP whenever all
     /// off-level dependencies are already covered by `self.learnt` or level 0.
-    fn shrink_learnt_clause(&mut self) {
+    fn shrink_learnt_clause<const PROOF: bool>(&mut self) {
         if self.learnt.len() <= 2 {
             return;
         }
@@ -3647,6 +4036,8 @@ impl Solver {
             let mut open = block_len;
             let mut shrunk_uip: Option<u32> = None;
             let mut aborted = false;
+            let saved_sh_len = if PROOF { self.lrat_shrink_hints.len() } else { 0 };
+            let saved_l0_len = if PROOF { self.lrat_lvl0_hints.len() } else { 0 };
 
             for idx in (lvl_start..lvl_end).rev() {
                 let p = unsafe { *self.trail.get_unchecked(idx) };
@@ -3669,9 +4060,13 @@ impl Solver {
                     let u = (q >> 1) as usize;
                     let ulv = self.vardata[u].level;
                     if ulv == 0 {
-                        continue;
-                    }
-                    if ulv == lvl {
+                        if PROOF {
+                            let uid = self.unit_id[u];
+                            if uid != 0 {
+                                self.lrat_lvl0_hints.push(uid);
+                            }
+                        }
+                    } else if ulv == lvl {
                         if self.shrink_mark[u] != blk_stamp {
                             self.shrink_mark[u] = blk_stamp;
                             open += 1;
@@ -3680,8 +4075,18 @@ impl Solver {
                         aborted = true;
                         break;
                     }
+                    if PROOF {
+                        let bid = self.bin_reason_id[v];
+                        let bid = if bid != 0 {
+                            bid
+                        } else {
+                            self.find_binary_id(q, p)
+                        };
+                        self.lrat_shrink_hints.push(bid);
+                    }
                 } else {
-                    let base = r.payload() as usize;
+                    let cref = r.payload();
+                    let base = cref as usize;
                     let len = self.arena[base] as usize;
                     let start = base + CLAUSE_HDR_WORDS;
                     for k in 1..len {
@@ -3689,6 +4094,12 @@ impl Solver {
                         let u = (q >> 1) as usize;
                         let ulv = self.vardata[u].level;
                         if ulv == 0 {
+                            if PROOF {
+                                let uid = self.unit_id[u];
+                                if uid != 0 {
+                                    self.lrat_lvl0_hints.push(uid);
+                                }
+                            }
                             continue;
                         }
                         if ulv == lvl {
@@ -3703,6 +4114,9 @@ impl Solver {
                     }
                     if aborted {
                         break;
+                    }
+                    if PROOF {
+                        self.lrat_shrink_hints.push(self.clause_id(cref));
                     }
                 }
             }
@@ -3722,7 +4136,11 @@ impl Solver {
                     continue;
                 }
             }
-            // Aborted: restore original block literals and their keep_stamp.
+            // Aborted: restore original block literals, their keep_stamp, and truncate proof hints.
+            if PROOF {
+                self.lrat_shrink_hints.truncate(saved_sh_len);
+                self.lrat_lvl0_hints.truncate(saved_l0_len);
+            }
             for &l in &sorted[i..j] {
                 self.shrink_mark[(l >> 1) as usize] = keep_stamp;
             }
@@ -3733,6 +4151,8 @@ impl Solver {
         if any_shrunk && self.shrink_buf.len() < self.learnt.len() {
             self.learnt.clear();
             self.learnt.extend_from_slice(&self.shrink_buf);
+        } else if PROOF {
+            self.lrat_shrink_hints.clear();
         }
         self.shrink_sorted = sorted;
     }
@@ -3781,16 +4201,27 @@ impl Solver {
         if PROOF {
             self.lrat_lvl0_hints.clear();
             self.lrat_min_hints.clear();
+            self.lrat_shrink_hints.clear();
             self.lrat_res_hints.clear();
             self.lrat_dropped.clear();
             self.lrat_hints.clear();
+            self.lrat_hint_set.clear();
         }
         let mut counter = 0usize;
-        let confl_id: ClauseId;
+        let mut confl_id: ClauseId;
 
         match confl {
             Conflict::Binary(a, b) => {
-                confl_id = if PROOF { self.find_binary_id(a, b) } else { 0 };
+                confl_id = if PROOF {
+                    let cid = self.bin_conflict_id;
+                    if cid != 0 {
+                        cid
+                    } else {
+                        self.find_binary_id(a, b)
+                    }
+                } else {
+                    0
+                };
                 self.see_lit::<PROOF>(a, cur_lvl, &mut counter);
                 self.see_lit::<PROOF>(b, cur_lvl, &mut counter);
             }
@@ -3806,7 +4237,13 @@ impl Solver {
                 }
             }
             Conflict::Xor(m_id, r_id) => {
-                confl_id = 0;
+                confl_id = if PROOF {
+                    let xid = self.certify_xor_row(m_id, r_id, None);
+                    self.xor_temp_del_ids.push(xid);
+                    xid
+                } else {
+                    0
+                };
                 let mut buf = std::mem::take(&mut self.xor_reason_buf);
                 self.materialize_xor_reason(m_id, r_id, None, &mut buf);
                 for &q in &buf {
@@ -3840,12 +4277,22 @@ impl Solver {
             let r = self.vardata[v].reason;
             if r.is_binary() {
                 if PROOF {
-                    let bid = self.find_binary_id(r.payload(), p);
+                    let bid = self.bin_reason_id[v];
+                    let bid = if bid != 0 {
+                        bid
+                    } else {
+                        self.find_binary_id(r.payload(), p)
+                    };
                     self.lrat_res_hints.push(bid);
                 }
                 self.see_lit::<PROOF>(r.payload(), cur_lvl, &mut counter);
             } else if r.is_xor() {
                 let (m_id, r_id) = r.xor_ids();
+                if PROOF {
+                    let xid = self.certify_xor_row(m_id, r_id, Some(p));
+                    self.xor_temp_del_ids.push(xid);
+                    self.lrat_res_hints.push(xid);
+                }
                 let mut buf = std::mem::take(&mut self.xor_reason_buf);
                 self.materialize_xor_reason(m_id, r_id, Some(v as u32), &mut buf);
                 for &q in &buf {
@@ -3858,23 +4305,30 @@ impl Solver {
                 self.xor_reason_buf = buf;
             } else if r.is_clause() {
                 let cref = r.payload();
-                if PROOF {
-                    let cid = self.clause_id(cref);
-                    self.lrat_res_hints.push(cid);
-                }
                 let base = cref as usize;
                 let meta = self.arena[base + 1];
                 let len = self.arena[base] as usize;
                 let start = base + CLAUSE_HDR_WORDS;
+                let is_learnt = meta_is_learnt(meta);
+                let cid = if PROOF { self.clause_id(cref) } else { 0 };
+                let prev_res_len = if PROOF {
+                    let prev = self.lrat_res_hints.len();
+                    self.lrat_res_hints.push(cid);
+                    prev
+                } else {
+                    0
+                };
 
                 // Fused single pass: OTFS match count + LBD promotion + see_lit.
                 let resolvent_other = counter + (self.learnt.len() - 1);
-                let check_otfs = !PROOF
-                    && !ooo
+                let check_otfs = !ooo
                     && !meta_is_deleted(meta)
                     && len >= 3
-                    && (len - 1) >= resolvent_other;
-                let is_learnt = meta_is_learnt(meta);
+                    && (len - 1) >= resolvent_other
+                    && (!PROOF
+                        || is_learnt
+                        || self.xor_backing_ids.is_empty()
+                        || !self.xor_backing_ids.contains(&cid));
                 let old_lbd = meta_lbd(meta);
                 let mode = self.stable as usize;
                 let t1 = self.tier1[mode];
@@ -3939,22 +4393,70 @@ impl Solver {
                     self.arena[base + 1] = new_meta;
                 }
 
-                if !PROOF && check_otfs && !has_lvl0 && matched == resolvent_other {
-                    self.apply_otfs(cref, p);
+                if check_otfs && !has_lvl0 && matched == resolvent_other {
+                    if PROOF {
+                        let (eff_id, emit_new) = if len == 3 {
+                            let a = self.arena[start + 1];
+                            let b = self.arena[start + 2];
+                            if let Some(existing_id) = self.find_binary_id_opt(a, b) {
+                                (existing_id, false)
+                            } else {
+                                (self.alloc_clause_id(), true)
+                            }
+                        } else {
+                            (self.alloc_clause_id(), true)
+                        };
+                        if emit_new {
+                            self.lrat_hints.clear();
+                            self.lrat_hint_set.clear();
+                            for &uid in &self.lrat_lvl0_hints {
+                                if self.lrat_hint_set.insert(uid) {
+                                    self.lrat_hints.push(uid);
+                                }
+                            }
+                            if cid != 0 && self.lrat_hint_set.insert(cid) {
+                                self.lrat_hints.push(cid);
+                            }
+                            for &rid in self.lrat_res_hints[..prev_res_len].iter().rev() {
+                                if rid != 0 && self.lrat_hint_set.insert(rid) {
+                                    self.lrat_hints.push(rid);
+                                }
+                            }
+                            if confl_id != 0 && self.lrat_hint_set.insert(confl_id) {
+                                self.lrat_hints.push(confl_id);
+                            }
+                            let c_prime = &self.arena[start + 1..start + len];
+                            if let Some(ref mut w) = self.lrat {
+                                w.add_clause(eff_id, c_prime, &self.lrat_hints);
+                            }
+                            self.lrat_hints.clear();
+                            self.lrat_hint_set.clear();
+                        }
+                        if cid != 0 {
+                            self.xor_temp_del_ids.push(cid);
+                        }
+                        self.apply_otfs::<true>(cref, p, eff_id, emit_new);
+                        // Reset resolution chain cleanly to `eff_id` (since Res(R, C, p) == C').
+                        confl_id = eff_id;
+                        self.lrat_res_hints.clear();
+                        self.lrat_lvl0_hints.clear();
+                    } else {
+                        self.apply_otfs::<false>(cref, p, 0, false);
+                    }
                 }
             } else {
                 unreachable!("counter > 0 reached decision");
             }
         }
 
-        // Block-wise clause shrinking (CaDiCaL/Kissat) in Gear 2 when not in LRAT proof mode
-        // and trail levels are monotonic; followed by recursive minimization.
-        if !PROOF
-            && self.cfg.enable_shrink
+        // Block-wise clause shrinking (CaDiCaL/Kissat) in Gear 2 (including LRAT-certified
+        // shrink hints when `PROOF == true`) when trail levels are monotonic; followed by
+        // recursive minimization.
+        if self.cfg.enable_shrink
             && !self.has_out_of_order_levels
             && self.conflicts >= self.cfg.gear2_conflict_threshold
         {
-            self.shrink_learnt_clause();
+            self.shrink_learnt_clause::<PROOF>();
         }
 
         // Recursive learnt-clause minimization with abstract level bitmask.
@@ -3987,27 +4489,33 @@ impl Solver {
                 let q = self.lrat_dropped[di];
                 self.collect_min_hints_dfs((q >> 1) as usize);
             }
-            // Assemble ordered LRAT RUP hint chain:
+            // Assemble ordered LRAT RUP hint chain in O(H) using L1-resident stamp hash set:
             // 1) level-0 unit IDs (deduped),
             // 2) minimization hints (topologically ordered via post-order DFS),
-            // 3) resolution hints in forward trail order (reverse of backward walk),
-            // 4) conflict clause ID last.
+            // 3) shrink hints (ascending decision level, forward trail order),
+            // 4) resolution hints in forward trail order (reverse of backward walk),
+            // 5) conflict clause ID last.
             for &uid in &self.lrat_lvl0_hints {
-                if !self.lrat_hints.contains(&uid) {
+                if self.lrat_hint_set.insert(uid) {
                     self.lrat_hints.push(uid);
                 }
             }
             for &mid in &self.lrat_min_hints {
-                if !self.lrat_hints.contains(&mid) {
+                if self.lrat_hint_set.insert(mid) {
                     self.lrat_hints.push(mid);
                 }
             }
+            for &sid in self.lrat_shrink_hints.iter().rev() {
+                if self.lrat_hint_set.insert(sid) {
+                    self.lrat_hints.push(sid);
+                }
+            }
             for &rid in self.lrat_res_hints.iter().rev() {
-                if !self.lrat_hints.contains(&rid) {
+                if self.lrat_hint_set.insert(rid) {
                     self.lrat_hints.push(rid);
                 }
             }
-            if confl_id != 0 && !self.lrat_hints.contains(&confl_id) {
+            if confl_id != 0 && self.lrat_hint_set.insert(confl_id) {
                 self.lrat_hints.push(confl_id);
             }
         }
@@ -4168,63 +4676,73 @@ impl Solver {
     }
 
     pub(crate) fn reduce_db_and_compact<const PROOF: bool>(&mut self) {
+        self.reduce_db_and_compact_inner::<PROOF>(true);
+    }
+
+    pub(crate) fn reduce_db_and_compact_inner<const PROOF: bool>(&mut self, drop_learnt: bool) {
         // Must only be called at decision level 0.
         if PROOF {
             self.lrat_del_ids.clear();
         }
-        self.update_tier_limits();
-        let mode = self.stable as usize;
-        let tier1_lbd: u16 = self.tier1[mode];
-        let tier2_lbd: u16 = self.tier2[mode];
-        let mut irred_long = 0usize;
-        let mut core_cands: Vec<(u8, u32, usize)> = Vec::new();
-        let mut cands: Vec<(u16, u32, usize)> = Vec::new();
-        for &cref in &self.clause_refs {
-            let base = cref as usize;
-            let meta = self.arena[base + 1];
-            if meta_is_deleted(meta) {
-                continue;
-            }
-            if !meta_is_learnt(meta) {
-                irred_long += 1;
-                continue;
-            }
-            let lbd = meta_lbd(meta);
-            let len = self.arena[base];
-            let used = meta_used(meta);
-            if lbd <= tier1_lbd {
-                if len <= 3 {
-                    continue; // Truly short core ternary clauses remain permanent
-                }
-                // Decay Core usage counter so stale core clauses are demoted first once
-                // Core exceeds `core_budget` (preserving zero regression on short runs).
-                self.arena[base + 1] = meta_set_used(meta, used.saturating_sub(1));
-                core_cands.push((used, len, base));
-                continue;
-            }
-            if lbd <= tier2_lbd && used > 0 {
-                self.arena[base + 1] = meta_set_used(meta, used - 1); // Tier-2 survival
-                continue;
-            }
-            cands.push((lbd, len, base));
-        }
-        let core_budget = (irred_long / 4).clamp(4000, 12_000);
-        // Bound Core tier size (Kissat/CaDiCaL-style): demote oldest/longest Core clauses
-        // beyond `core_budget` to Tier-2 with one grace cycle before eviction.
-        if core_cands.len() > core_budget {
-            core_cands.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-            let excess = core_cands.len() - core_budget;
-            let demote_lbd = (tier1_lbd + 1).min(tier2_lbd);
-            for &(_, _, base) in &core_cands[..excess] {
+        if drop_learnt {
+            self.update_tier_limits();
+            let mode = self.stable as usize;
+            let tier1_lbd: u16 = self.tier1[mode];
+            let tier2_lbd: u16 = self.tier2[mode];
+            let mut irred_long = 0usize;
+            let mut core_cands: Vec<(u8, u32, usize)> = Vec::new();
+            let mut cands: Vec<(u16, u32, usize)> = Vec::new();
+            for &cref in &self.clause_refs {
+                let base = cref as usize;
                 let meta = self.arena[base + 1];
-                self.arena[base + 1] = meta_set_lbd(meta_set_used(meta, 1), demote_lbd);
+                if meta_is_deleted(meta) {
+                    continue;
+                }
+                if !meta_is_learnt(meta) {
+                    irred_long += 1;
+                    continue;
+                }
+                let lbd = meta_lbd(meta);
+                let len = self.arena[base];
+                let used = meta_used(meta);
+                if lbd <= tier1_lbd {
+                    if len <= 3 {
+                        continue; // Truly short core ternary clauses remain permanent
+                    }
+                    // Decay Core usage counter so stale core clauses are demoted first once
+                    // Core exceeds `core_budget` (preserving zero regression on short runs).
+                    self.arena[base + 1] = meta_set_used(meta, used.saturating_sub(1));
+                    core_cands.push((used, len, base));
+                    continue;
+                }
+                if lbd <= tier2_lbd && used > 0 {
+                    self.arena[base + 1] = meta_set_used(meta, used - 1); // Tier-2 survival
+                    continue;
+                }
+                cands.push((lbd, len, base));
             }
-        }
-        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let drop_cnt = (cands.len() * 2) / 3;
-        for &(_, _, base) in &cands[..drop_cnt] {
-            self.arena[base + 1] |= FLAG_DELETED;
-            self.dirty_deleted_words += CLAUSE_HDR_WORDS + self.arena[base] as usize;
+            let core_budget = (irred_long / 4).clamp(4000, 12_000);
+            // Bound Core tier size (Kissat/CaDiCaL-style): demote oldest/longest Core clauses
+            // beyond `core_budget` to Tier-2 with one grace cycle before eviction.
+            if core_cands.len() > core_budget {
+                core_cands.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+                let excess = core_cands.len() - core_budget;
+                let demote_lbd = (tier1_lbd + 1).min(tier2_lbd);
+                for &(_, _, base) in &core_cands[..excess] {
+                    let meta = self.arena[base + 1];
+                    self.arena[base + 1] = meta_set_lbd(meta_set_used(meta, 1), demote_lbd);
+                }
+            }
+            cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            let drop_cnt = if self.cfg.focused_only {
+                (cands.len() * 3) / 4
+            } else {
+                (cands.len() * 2) / 3
+            };
+            for &(_, _, base) in &cands[..drop_cnt] {
+                self.arena[base + 1] |= FLAG_DELETED;
+                self.dirty_deleted_words += CLAUSE_HDR_WORDS + self.arena[base] as usize;
+            }
         }
 
         // Clear level-0 reasons so arena compaction can never leave dangling crefs.
@@ -4255,12 +4773,30 @@ impl Solver {
                 }
                 continue;
             }
-            tmp.clear();
             let len = self.arena[base] as usize;
             let start = base + CLAUSE_HDR_WORDS;
+            if PROOF
+                && !meta_is_learnt(meta)
+                && !self.xor_backing_ids.is_empty()
+                && self.xor_backing_ids.contains(&old_id)
+            {
+                let new_cref = new_arena.len() as u32;
+                let new_meta = pack_meta(meta_lbd(meta), meta_used(meta), meta_flags(meta));
+                new_arena.push(len as u32);
+                new_arena.push(new_meta);
+                let l0 = self.arena[start];
+                let l1 = self.arena[start + 1];
+                new_arena.extend_from_slice(&self.arena[start..start + len]);
+                Self::push_clause_id_words(&mut new_arena, old_id);
+                new_refs.push(new_cref);
+                self.attach_clause(new_cref, l0, l1, len as u32);
+                continue;
+            }
+            tmp.clear();
             let mut sat = false;
             if PROOF {
                 self.lrat_hints.clear();
+                self.lrat_hint_set.clear();
             }
             for k in 0..len {
                 let l = self.arena[start + k];
@@ -4272,7 +4808,7 @@ impl Solver {
                     -1 => {
                         if PROOF {
                             let uid = self.unit_id[(l >> 1) as usize];
-                            if uid != 0 && !self.lrat_hints.contains(&uid) {
+                            if uid != 0 && self.lrat_hint_set.insert(uid) {
                                 self.lrat_hints.push(uid);
                             }
                         }
@@ -4289,7 +4825,9 @@ impl Solver {
             }
             let strengthened = tmp.len() < len;
             let eff_id = if PROOF && strengthened {
-                self.lrat_hints.push(old_id);
+                if self.lrat_hint_set.insert(old_id) {
+                    self.lrat_hints.push(old_id);
+                }
                 let new_id = self.alloc_clause_id();
                 if let Some(ref mut w) = self.lrat {
                     w.add_clause(new_id, &tmp, &self.lrat_hints);
@@ -4343,9 +4881,66 @@ impl Solver {
                     if meta_is_learnt(meta) {
                         live_learnt += 1;
                     }
-                    self.attach_clause(new_cref, tmp[0], tmp[1]);
+                    self.attach_clause(new_cref, tmp[0], tmp[1], tmp.len() as u32);
                 }
             }
+        }
+
+        // Purge level-0 satisfied binary watches (and matching LRAT IDs in lockstep)
+        // so dead binary clauses do not bloat BCP watches monotonically.
+        if self.ok
+            && !self.trail.is_empty()
+            && (self.trail.len() != self.bin_purge_trail_len || self.reduce_count == 0)
+        {
+            let mut total_entries = 0usize;
+            for p in 0..(2 * self.n_vars) as u32 {
+                let a = p ^ 1;
+                let a_sat = self.values[a as usize] == 1;
+                let bw = &mut self.bin_watches[p as usize];
+                if bw.is_empty() {
+                    continue;
+                }
+                if PROOF {
+                    let bi = &mut self.bin_ids[p as usize];
+                    let xor_backing = &self.xor_backing_ids;
+                    if a_sat && xor_backing.is_empty() {
+                        for r in 0..bw.len() {
+                            let b = bw[r];
+                            let id = bi[r];
+                            if a < b && id != 0 {
+                                self.lrat_del_ids.push(id);
+                            }
+                        }
+                        bw.clear();
+                        bi.clear();
+                    } else {
+                        let mut w = 0usize;
+                        for r in 0..bw.len() {
+                            let b = bw[r];
+                            let id = bi[r];
+                            let protected = !xor_backing.is_empty() && xor_backing.contains(&id);
+                            if !protected && (a_sat || self.values[b as usize] == 1) {
+                                if a < b && id != 0 {
+                                    self.lrat_del_ids.push(id);
+                                }
+                            } else {
+                                bw[w] = b;
+                                bi[w] = id;
+                                w += 1;
+                            }
+                        }
+                        bw.truncate(w);
+                        bi.truncate(w);
+                    }
+                } else if a_sat {
+                    bw.clear();
+                } else {
+                    bw.retain(|&b| self.values[b as usize] != 1);
+                }
+                total_entries += bw.len();
+            }
+            self.bin_clause_count = total_entries / 2;
+            self.bin_purge_trail_len = self.trail.len();
         }
 
         if PROOF && !self.lrat_del_ids.is_empty() {
@@ -4357,10 +4952,12 @@ impl Solver {
 
         self.swap_compacted_arena(new_arena, new_refs, tmp, pre_trail_len);
         self.learnt_live = live_learnt;
-        self.reduce_count += 1;
-        let base_int = 900 + 200 * self.reduce_count;
-        let deep_cap = ((self.conflicts as f64).sqrt() as u64 * 10).clamp(4000, 8000);
-        self.reduce_limit = self.conflicts + base_int.min(deep_cap);
+        if drop_learnt {
+            self.reduce_count += 1;
+            let base_int = 900 + 200 * self.reduce_count;
+            let deep_cap = ((self.conflicts as f64).sqrt() as u64 * 10).clamp(4000, 8000);
+            self.reduce_limit = self.conflicts + base_int.min(deep_cap);
+        }
     }
 
     fn rephase(&mut self) {
@@ -4413,6 +5010,16 @@ impl Solver {
     }
 
     #[inline]
+    fn next_rand_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    #[inline]
     fn pick_branch_lit(&mut self) -> Option<u32> {
         if self.stable {
             while let Some(v) = self.heap.pop_max() {
@@ -4428,6 +5035,35 @@ impl Solver {
             }
             None
         } else {
+            if self.cfg.enable_randec && self.n_vars > 0 {
+                if self.randec_remaining == 0
+                    && self.decision_level() <= 1
+                    && self.conflicts >= self.randec_next
+                {
+                    let log_vars =
+                        ((self.n_vars.max(10) as f64).log10().round().max(1.0)) as u64;
+                    self.randec_remaining =
+                        (self.cfg.randec_length as u64 * log_vars).clamp(10, 100) as u32;
+                    self.randec_count += 1;
+                    let interval = self
+                        .cfg
+                        .randec_init
+                        .saturating_mul(log_vars)
+                        .saturating_mul(self.randec_count.min(16));
+                    self.randec_next = self.conflicts + interval;
+                }
+                if self.randec_remaining > 0 {
+                    self.randec_remaining -= 1;
+                    for _ in 0..16 {
+                        let v = (self.next_rand_u64() as usize) % self.n_vars;
+                        if self.values[v << 1] == 0 && !self.eliminated[v] {
+                            let ph = self.saved_phase[v];
+                            let vu = v as u32;
+                            return Some(if ph > 0 { vu << 1 } else { (vu << 1) | 1 });
+                        }
+                    }
+                }
+            }
             let v = self.vmtf.pick(&self.values, &self.eliminated)?;
             let ph = self.saved_phase[v as usize];
             Some(if ph > 0 { v << 1 } else { (v << 1) | 1 })
