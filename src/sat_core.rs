@@ -3002,6 +3002,18 @@ impl Solver {
                     continue;
                 }
 
+                // Branchless lookahead-1 prefetch for the next watch's clause arena line.
+                #[cfg(target_arch = "x86_64")]
+                if i < ws_len {
+                    let nw = unsafe { *ws.get_unchecked(i) };
+                    unsafe {
+                        core::arch::x86_64::_mm_prefetch(
+                            arena.as_ptr().add(nw.cref as usize) as *const i8,
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+
                 // Single cache-line fetch: inline header + literals at arena[base..].
                 let base = w.cref as usize;
                 if IGNORE {
