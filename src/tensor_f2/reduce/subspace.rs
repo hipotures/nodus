@@ -43,9 +43,9 @@ impl Row {
 
 fn lower(t: &TensorF2, forms: &[u32]) -> usize {
     let [_, b, c] = t.dims;
-    match forms {
-        &[h] => rank(matrix(t, h)),
-        &[h, k] => pencil::rows(&matrix(t, h), &matrix(t, k), c).lower(),
+    match *forms {
+        [h] => rank(matrix(t, h)),
+        [h, k] => pencil::rows(&matrix(t, h), &matrix(t, k), c).lower(),
         _ => {
             let u = TensorF2 {
                 dims: [forms.len(), b, c],
@@ -124,19 +124,16 @@ fn propose(
     let mut col: Vec<_> = (0..width).collect();
     let mut a = vec![vec![0.; width + 1]; m + 1];
     for (i, row) in rows.iter().enumerate() {
-        for j in 0..width {
-            a[i][j] = u8::from(inside(&row.forms, j as u32 + 1)) as f64;
+        for (j, value) in a[i][..width].iter_mut().enumerate() {
+            *value = u8::from(inside(&row.forms, j as u32 + 1)) as f64;
         }
         a[i][width] = cap.checked_sub(row.lower)? as f64;
     }
     a[m][..width].fill(-1.);
-    loop {
-        let Some(j) = (0..width)
-            .filter(|&j| a[m][j] < -1e-8)
-            .min_by(|&j, &k| a[m][j].total_cmp(&a[m][k]))
-        else {
-            break;
-        };
+    while let Some(j) = (0..width)
+        .filter(|&j| a[m][j] < -1e-8)
+        .min_by(|&j, &k| a[m][j].total_cmp(&a[m][k]))
+    {
         *pivots = pivots.checked_sub(1)?;
         let ratio = |i: usize| a[i][width] / a[i][j];
         let i = (0..m)

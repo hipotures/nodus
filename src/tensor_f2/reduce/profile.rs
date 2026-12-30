@@ -81,6 +81,7 @@ pub(super) fn restore(t: &TensorF2, axis: usize, mut w: Vec<Triple>) -> Vec<Trip
 struct Search {
     limit: usize,
     stats: Stats,
+    required: Option<u32>,
 }
 impl Search {
     fn spend(&mut self) -> bool {
@@ -209,6 +210,12 @@ impl Search {
         }
         if left == 0 {
             self.stats.profiles += 1;
+            if let Some(x) = self.required {
+                xs.push(x);
+                let result = self.finish(t, xs);
+                xs.pop();
+                return result;
+            }
             return self.finish(t, xs);
         }
         for x in xs.last().copied().unwrap_or(1)..1 << t.dims[0] {
@@ -238,6 +245,7 @@ pub fn complete(t: &TensorF2, axis: usize, factors: &[u32], budget: usize) -> (C
     let mut search = Search {
         limit: budget,
         stats: Stats::default(),
+        required: None,
     };
     let Some(v) = orient(t, axis) else {
         return (Completion::Unresolved, search.stats);
@@ -259,7 +267,7 @@ pub fn complete(t: &TensorF2, axis: usize, factors: &[u32], budget: usize) -> (C
 /// Unrestricted rank decision, with a shared budget for all lengths,
 /// profile prefixes and attempted pairs, including rejected candidates.
 pub fn search(t: &TensorF2, axis: usize, cap: usize, budget: usize) -> (Decision, Stats) {
-    enumerate(t, axis, cap, budget, &[])
+    enumerate(t, axis, cap, budget, &[], None)
 }
 
 /// Run separation once. Even an inconclusive LP can supply exact
@@ -275,20 +283,23 @@ pub fn resolve(
     if lp.certificate.is_some() {
         return (Decision::Excluded, Stats::default(), lp);
     }
-    let (answer, stats) = enumerate(t, axis, cap, budget, &lp.constraints);
+    let (answer, stats) = enumerate(t, axis, cap, budget, &lp.constraints, None);
     (answer, stats, lp)
 }
 
-fn enumerate(
+// Internal only. With a required factor an exclusion is branch-local.
+pub(super) fn enumerate(
     t: &TensorF2,
     axis: usize,
     cap: usize,
     budget: usize,
     selected: &[subspace::Row],
+    required: Option<u32>,
 ) -> (Decision, Stats) {
     let mut search = Search {
         limit: budget,
         stats: Stats::default(),
+        required,
     };
     let Some(v) = orient(t, axis) else {
         return (Decision::Unresolved, search.stats);
@@ -303,10 +314,14 @@ fn enumerate(
     } else {
         selected
     };
-    let floor = *super::flattenings(&v).iter().max().unwrap();
-    let mut counts = vec![0; rows.len()];
+    let fixed = usize::from(required.is_some());
+    let floor = fixed.max(*super::flattenings(&v).iter().max().unwrap());
+    let mut counts: Vec<_> = rows
+        .iter()
+        .map(|row| usize::from(required.is_some_and(|x| row.applies(x))))
+        .collect();
     for r in (floor..=cap).rev() {
-        match search.multisets(&v, rows, &mut counts, &mut vec![], r) {
+        match search.multisets(&v, rows, &mut counts, &mut vec![], r - fixed) {
             Completion::Impossible => (),
             Completion::Model(w) => {
                 return (Decision::VerifiedModel(restore(t, axis, w)), search.stats);

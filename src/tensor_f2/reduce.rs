@@ -367,6 +367,7 @@ fn normal(b: &[u64; 64], mut x: u64) -> u64 {
 }
 pub mod adaptive;
 pub mod capacity;
+pub mod lift;
 pub mod mixed;
 pub mod pencil;
 pub mod profile;
@@ -775,6 +776,19 @@ mod tests {
             capacity::tests::oracle(&t, r);
             for cap in r.saturating_sub(1)..=r + 1 {
                 let (out, _) = profile::search(&t, 0, cap, 20000);
+                if let Some(plan) = mixed::Mixed::fixed(&t, &[(0, 3)]) {
+                    let tree = adaptive::ReductionTree {
+                        config: Default::default(),
+                    };
+                    let result = lift::cover(&t, &plan, cap, &tree, 20_000, 8);
+                    match result {
+                        adaptive::Decision::Excluded => assert!(r > cap),
+                        adaptive::Decision::VerifiedModel(w) => {
+                            assert!(r <= cap && w.len() <= cap && t.verified(&w))
+                        }
+                        _ => panic!("incomplete lift"),
+                    }
+                }
                 match out {
                     adaptive::Decision::Excluded => assert!(r > cap),
                     adaptive::Decision::VerifiedModel(w) => {

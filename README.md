@@ -103,6 +103,12 @@ Use `reduce::subspace::separate(t, axis, cap, pivots)` on axes of dimension 2 th
 
 `profile::search` covers all admissible lengths and sorted multisets, including repeated factors. `profile::resolve` first runs lazy separation and reuses the selected inequalities even if the LP was inconclusive. The profile budget counts recursive multiset nodes and attempted pairs. Selected axes must have dimension 2 through 7 and profiles at most 32 terms. Limits leave the result open.
 
+### Lifting quotient models
+
+`reduce::lift::model` takes the original input, a one-step mixed plan, a branch index, and a decomposition of that exact child. It undoes sorting and compression, searches the free kernel bits in Gray order and factors the missing contraction into the spare terms. Every success is verified on the original tensor. A failed fixed lift carries no parent bound.
+
+`lift::cover` combines the ordinary reducer with this constructive search for compact axes of dimension 2 through 7. When necessary it enumerates all parent profiles containing the branch kernel, retaining repeated factors. This covers other decompositions and nonminimal projections. Every branch must be excluded before returning a parent exclusion. The profile budget is shared, with separate bounds on the child reducer and on each fixed lift.
+
 ### Multiplicity cuts across one-step covers
 
 [Capacity](src/tensor_f2/reduce/capacity.rs) is a separate inference for unrestricted rank. Start with `Capacity::new(&plan, r)` for a single substitution in a compact mode of dimension 2 through 16. For every proven exclusion at cap g call `record(&plan, index, g)`. A branch with kernel x kills every term carrying x, so its exclusion limits the multiplicity to r − g − 1. Only the strongest bound for x matters. Plans must share the same compact tensor and axis. Omit unknowns, local models and restricted searches.

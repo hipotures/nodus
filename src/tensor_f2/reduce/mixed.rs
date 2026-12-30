@@ -1,7 +1,7 @@
 //! Sequential graph projections. A search over a sampled subset is only a
 //! diagnostic. Exclusion by ordinary coverage requires the full product.
 use super::{TensorF2, directions, independent, permute};
-use crate::tensor_f2::centroid::{concise, transform};
+use crate::tensor_f2::centroid::{Block, concise, transform};
 
 #[derive(Debug, Clone)]
 pub struct Mixed {
@@ -116,24 +116,27 @@ impl Mixed {
             } else {
                 preferred
             };
-            let pivot = h.trailing_zeros() as usize;
-            let mut rows = t
-                .dims
-                .map(|d| (0..d).map(|i| 1u32 << i).collect::<Vec<_>>());
-            rows[axis].remove(pivot);
-            for (j, v) in rows[axis].iter_mut().enumerate() {
-                if image >> j & 1 != 0 {
-                    *v ^= h
-                }
-            }
-            // On a concise mode every nonzero dual vector hits a factor
-            // in any decomposition. Its remaining n-1 bits are one image.
-            let u = transform(&t, &rows);
-            assert_eq!(independent(&u, axis).len(), n - 1);
-            t = concise(&u)?.tensor;
+            t = project(&t, axis, h, image)?.tensor;
         }
         Some(t)
     }
+}
+
+/// Retain the injections for lifting compact terms before axis sorting.
+pub(super) fn project(t: &TensorF2, axis: usize, h: u32, image: usize) -> Option<Block> {
+    let pivot = h.trailing_zeros() as usize;
+    let mut rows = t
+        .dims
+        .map(|d| (0..d).map(|i| 1u32 << i).collect::<Vec<_>>());
+    rows[axis].remove(pivot);
+    for (j, v) in rows[axis].iter_mut().enumerate() {
+        if image >> j & 1 != 0 {
+            *v ^= h
+        }
+    }
+    let u = transform(t, &rows);
+    assert_eq!(independent(&u, axis).len(), t.dims[axis] - 1);
+    concise(&u)
 }
 
 /// Number of nonzero matrices of rank at most two in the last slice
