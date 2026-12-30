@@ -369,6 +369,7 @@ pub mod adaptive;
 pub mod capacity;
 pub mod mixed;
 pub mod pencil;
+pub mod subspace;
 
 #[derive(Default, Debug)]
 pub struct DfsMetrics {
@@ -1234,6 +1235,7 @@ mod extended_oracle {
                 bits: (0..6).map(|j| ((i >> (2 * j)) & 3) as u32).collect(),
             };
             capacity::tests::oracle(&t, d);
+            assert!(subspace::separate(&t, 1, d, 64).certificate.is_none());
             for cap in d.saturating_sub(1)..=5 {
                 match diagnose(&t, cap, 4096) {
                     Outcome::Cover(w) => assert!(d <= cap && w.len() <= cap && t.verified(&w)),
