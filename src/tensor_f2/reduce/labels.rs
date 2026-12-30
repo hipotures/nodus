@@ -1,6 +1,6 @@
 //! Simple matrices grouped by their normal form modulo the slice space.
 //! Reuse storage between calls, but never inference results.
-use super::{Bound, DfsMetrics, add, basis64, normal, ones};
+use super::{Bound, DfsMetrics, add, basis64, ones};
 use std::cell::RefCell;
 
 thread_local! {
@@ -19,7 +19,8 @@ struct Store {
     slots: Vec<Slot>,
     mask: usize,
     bloom: Vec<u64>,
-    occupied: Vec<usize>,
+    // High half is a hash tag. Low half is a one-based dense slot index.
+    table: Vec<u32>,
     duplicates: Vec<usize>,
     links: Vec<(u64, u16)>,
     scratch: Vec<u64>,
@@ -41,20 +42,20 @@ fn hash(key: u64) -> (usize, usize, u64) {
 }
 impl Store {
     fn reset(&mut self, capacity: usize) {
-        for i in self.occupied.drain(..) {
-            self.slots[i].key = 0;
-        }
+        assert!(capacity < NONE as usize);
         let size = (2 * capacity).max(64).next_power_of_two();
         self.mask = size - 1;
-        if self.slots.len() < size {
-            self.slots.resize(size, Slot::default());
-        }
+        self.table.clear();
+        self.table.resize(size, 0);
+        self.slots.clear();
+        self.slots.reserve(capacity);
+        self.pool.clear();
+        self.pool.reserve(capacity);
         self.bloom.resize(2048, 0);
         self.bloom.fill(0);
         self.duplicates.clear();
         self.links.clear();
         self.zero.clear();
-        self.pool.clear();
         self.choices.clear();
     }
     fn insert(&mut self, key: u64, word: u64) {
@@ -62,21 +63,24 @@ impl Store {
         // can index every duplicate link, with a separate sentinel.
         let (h, j, bits) = hash(key);
         self.bloom[j] |= bits;
-        let mut i = h & self.mask;
+        let tag = h as u32 & 0xffff0000;
+        let mut bucket = h & self.mask;
         loop {
-            let slot = &mut self.slots[i];
-            if slot.key == 0 {
-                *slot = Slot {
+            let entry = self.table[bucket];
+            if entry == 0 {
+                self.slots.push(Slot {
                     key,
                     offset: self.pool.len() as u32,
                     len: 1,
                     index: NONE,
-                };
+                });
+                self.table[bucket] = tag | self.slots.len() as u32;
                 self.pool.push(word);
-                self.occupied.push(i);
                 return;
             }
-            if slot.key == key {
+            let i = (entry as u16) as usize - 1;
+            if entry & 0xffff0000 == tag && self.slots[i].key == key {
+                let slot = &mut self.slots[i];
                 if slot.index == NONE {
                     self.duplicates.push(i);
                 }
@@ -85,7 +89,7 @@ impl Store {
                 self.links.push((word, next));
                 return;
             }
-            i = (i + 1) & self.mask;
+            bucket = (bucket + 1) & self.mask;
         }
     }
     #[inline]
@@ -94,16 +98,18 @@ impl Store {
         if self.bloom[j] & bits != bits {
             return None;
         }
-        let mut i = h & self.mask;
+        let tag = h as u32 & 0xffff0000;
+        let mut bucket = h & self.mask;
         loop {
-            let s = self.slots[i];
-            if s.key == 0 {
+            let entry = self.table[bucket];
+            if entry == 0 {
                 return None;
             }
-            if s.key == key {
+            let i = (entry as u16) as usize - 1;
+            if entry & 0xffff0000 == tag && self.slots[i].key == key {
                 return Some(i);
             }
-            i = (i + 1) & self.mask;
+            bucket = (bucket + 1) & self.mask;
         }
     }
     #[inline]
@@ -117,8 +123,19 @@ impl Store {
     fn group(&mut self, a: usize, b: usize, l: &[u64; 64], d: usize) {
         self.reset(((1 << a) - 1) * ((1 << b) - 1));
         let mut cols = [0; 64];
-        for (i, c) in cols[..a * b].iter_mut().enumerate() {
-            *c = normal(l, 1 << i);
+        // Each pivot has only higher bits in its tail. Their normal
+        // forms have already been computed in this reverse traversal.
+        for i in (0..a * b).rev() {
+            let mut value = 1u64 << i;
+            if l[i] != 0 {
+                let mut tail = l[i] ^ value;
+                value = 0;
+                while tail != 0 {
+                    value ^= cols[tail.trailing_zeros() as usize];
+                    tail &= tail - 1;
+                }
+            }
+            cols[i] = value;
         }
         for x in 1u32..1 << a {
             let step = ones(x).fold(0u64, |z, i| z | (1 << (i * b)));
@@ -188,12 +205,8 @@ impl Store {
         self.include_singletons = top(d - 1) >= goal;
         if self.include_singletons {
             let first = self.choices.len();
-            self.choices.extend(
-                self.occupied
-                    .iter()
-                    .map(|&i| self.slots[i])
-                    .filter(|s| s.len == 1),
-            );
+            self.choices
+                .extend(self.slots.iter().copied().filter(|s| s.len == 1));
             // Insertion order is reproducible and ties have identical weight.
             // Historical checkpoints used ascending normal forms.
             if super::LEGACY.get() {
@@ -406,6 +419,40 @@ pub(super) fn search(
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    #[test]
+    fn dense_labels_match_independent_reduction_in_gray_order() {
+        let mut store = super::Store::default();
+        for (a, b) in [(8, 8), (2, 3), (5, 8), (6, 10), (1, 3)] {
+            let mask = u64::MAX >> (64 - a * b);
+            let (space, _) = basis64(&[3 & mask, 6 & mask, 0x8100_1011_8111_0110 & mask]);
+            store.group(a, b, &space, 3);
+            let mut keys = std::collections::BTreeMap::new();
+            let mut zero = vec![];
+            let mut next = 0;
+            for x in 1u32..1 << a {
+                for step in 1u64..1 << b {
+                    let y = step ^ (step >> 1);
+                    let word = ones(x).fold(0, |w, i| w | (y << (i * b)));
+                    let key = normal(&space, word);
+                    if key == 0 {
+                        zero.push(word);
+                    } else {
+                        let at = *keys.entry(key).or_insert_with(|| {
+                            let i = next;
+                            next += 1;
+                            assert_eq!(store.pool[i], word);
+                            i
+                        });
+                        assert_eq!(store.find(key), Some(at));
+                    }
+                }
+            }
+            assert_eq!(store.slots.len(), next);
+            assert_eq!(store.zero, zero);
+            assert_eq!(store.find(0), None);
+        }
+    }
+
     #[test]
     fn sorted_tail_and_reused_storage() {
         let t = TensorF2 {
