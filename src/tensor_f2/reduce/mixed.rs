@@ -20,6 +20,44 @@ impl Mixed {
             && self.stages[0].0 == other.stages[0].0
             && self.root == other.root
     }
+
+    /// Find a full cover avoiding every surviving direction of this
+    /// one-step plan. The caller must establish each unrestricted exclusion
+    /// at the same cap. Only equal kernels in the same compact space share
+    /// a result. A failed check rejects candidate masks, never a branch.
+    pub fn alternate_cover(&self, mut excluded: impl FnMut(&Self, usize) -> bool) -> Option<u32> {
+        let &[(_, primary, bits)] = self.stages() else {
+            return None;
+        };
+        if bits >= 8 {
+            return None;
+        }
+        let mut known = vec![false; self.size * 2];
+        let mut masks = (1..known.len() as u32)
+            .filter(|&m| m != primary)
+            .collect::<Vec<_>>();
+        let mut check = |plan: &Self, index, masks: &mut Vec<u32>| {
+            let x = plan.kernel(index).unwrap();
+            if known[x as usize] || excluded(plan, index) {
+                known[x as usize] = true;
+                true
+            } else {
+                masks.retain(|&m| (m & x).count_ones() % 2 == 0);
+                false
+            }
+        };
+        for i in 0..self.size {
+            check(self, i, &mut masks);
+        }
+        let mut other = self.clone();
+        while let Some(&mask) = masks.first() {
+            other.stages[0].1 = mask;
+            if (0..self.size).all(|i| check(&other, i, &mut masks)) {
+                return Some(mask);
+            }
+        }
+        None
+    }
     pub fn branches(&self) -> usize {
         self.size
     }
@@ -364,6 +402,38 @@ pub fn pilot_pair(
 #[cfg(test)]
 mod pilot_tests {
     use super::*;
+    #[test]
+    fn alternate_cover_matches_every_live_subset_on_three_bits() {
+        let mut t = TensorF2::zero([3; 3]);
+        for i in 0..3 {
+            t.toggle([1 << i; 3]);
+        }
+        for h in 1..8 {
+            let plan = Mixed::fixed(&t, &[(0, h)]).unwrap();
+            for live in 0u32..128 {
+                let mut seen = 0u32;
+                let found = plan.alternate_cover(|p, i| {
+                    assert!(plan.same_quotients(p));
+                    let bit = 1 << (p.kernel(i).unwrap() - 1);
+                    assert_eq!(seen & bit, 0);
+                    seen |= bit;
+                    live & bit == 0
+                });
+                let expected = (1u32..8).find(|&m| {
+                    m != h
+                        && (1..8)
+                            .all(|x| live & (1 << (x - 1)) == 0 || (x & m).count_ones() % 2 == 0)
+                });
+                assert_eq!(found, expected);
+            }
+        }
+        assert_eq!(
+            Mixed::fixed(&t, &[(0, 1), (1, 1)])
+                .unwrap()
+                .alternate_cover(|_, _| true),
+            None
+        );
+    }
     #[test]
     fn ranking_keeps_complete_covers() {
         let mut t = TensorF2::zero([4, 5, 4]);
