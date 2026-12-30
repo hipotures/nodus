@@ -97,6 +97,12 @@ The quotient traversal records the work after node 4096 in the same pass. Elapse
 
 Use `reduce::subspace::separate(t, axis, cap, pivots)` on axes of dimension 2 through 7 at caps up to 64. The packing LP starts with contraction ranks. It adds violated pencil rows and tests quotients by spans of heavy factors on demand. A simplex dictionary proposes weights for at most eight rounds of separation. A cut requires `Certificate::verify` to rebuild every projection, check integer coverage of every nonzero vector, and show that weighted capacity is strictly below the required mass. All missing certificates are inconclusive. The solver uses no external LP library.
 
+### Profile completion
+
+`reduce::profile::complete` fixes a multiset on one axis. A failed completion only rules out this profile. For every dual form it tests the residual rank against the active terms left. Equality restricts both factor spaces, and a candidate must lower the rank by one. With one spare term the rank must not increase. The search branches on the smallest product domain.
+
+`profile::search` covers all admissible lengths and sorted multisets, including repeated factors. `profile::resolve` first runs lazy separation and reuses the selected inequalities even if the LP was inconclusive. The profile budget counts recursive multiset nodes and attempted pairs. Selected axes must have dimension 2 through 7 and profiles at most 32 terms. Limits leave the result open.
+
 ### Multiplicity cuts across one-step covers
 
 [Capacity](src/tensor_f2/reduce/capacity.rs) is a separate inference for unrestricted rank. Start with `Capacity::new(&plan, r)` for a single substitution in a compact mode of dimension 2 through 16. For every proven exclusion at cap g call `record(&plan, index, g)`. A branch with kernel x kills every term carrying x, so its exclusion limits the multiplicity to r − g − 1. Only the strongest bound for x matters. Plans must share the same compact tensor and axis. Omit unknowns, local models and restricted searches.

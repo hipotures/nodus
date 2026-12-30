@@ -223,6 +223,7 @@ pub struct Report {
     pub pivots: usize,
     pub rows: usize,
     pub tested: usize,
+    pub(super) constraints: Vec<Row>,
 }
 
 fn solve(
@@ -235,7 +236,8 @@ fn solve(
     let v = orient(t, axis)?;
     let n = v.dims[0];
     let width = (1usize << n) - 1;
-    let mut active = contractions(&v);
+    report.constraints = contractions(&v);
+    let active = &mut report.constraints;
     let mut remaining = budget;
     let mut candidates = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -248,7 +250,7 @@ fn solve(
             };
             return c.verify(t, cap).then_some(c);
         }
-        let answer = propose(&active, width, cap, &mut remaining);
+        let answer = propose(active, width, cap, &mut remaining);
         report.pivots = budget - remaining;
         let (mass, dual) = answer?;
         if mass.iter().sum::<f64>() < cap as f64 + 1e-7 {

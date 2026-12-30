@@ -369,6 +369,7 @@ pub mod adaptive;
 pub mod capacity;
 pub mod mixed;
 pub mod pencil;
+pub mod profile;
 pub mod subspace;
 
 #[derive(Default, Debug)]
@@ -772,6 +773,16 @@ mod tests {
                 t.bits[i] = ((x >> (2 * i)) & 3) as u32
             }
             capacity::tests::oracle(&t, r);
+            for cap in r.saturating_sub(1)..=r + 1 {
+                let (out, _) = profile::search(&t, 0, cap, 20000);
+                match out {
+                    adaptive::Decision::Excluded => assert!(r > cap),
+                    adaptive::Decision::VerifiedModel(w) => {
+                        assert!(w.len() <= cap && t.verified(&w) && r <= cap)
+                    }
+                    _ => panic!("incomplete cube"),
+                }
+            }
             for cap in 0..=4 {
                 let b = quotient(&t, cap, 2000);
                 match diagnose(&t, cap, 2000) {
