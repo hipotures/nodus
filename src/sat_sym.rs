@@ -13,7 +13,6 @@
 
 use crate::sat_core::Lit;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 const MAX_SYM_VARS: usize = 50_000;
 const MAX_SYM_CLAUSES: usize = 250_000;
@@ -24,7 +23,6 @@ const MAX_PAIR_ATTEMPTS: usize = 192;
 const MAX_DFS_NODES_PER_PAIR: usize = 48;
 const MAX_TOTAL_DFS_NODES: usize = 256;
 const MAX_CLASS_CONSECUTIVE_MISSES: usize = 4;
-const PHASE2_TIME_BUDGET_MS: u64 = 4;
 
 /// Output of static symmetry breaking over an original variable namespace `0..orig_n_vars`.
 #[derive(Clone, Debug, Default)]
@@ -37,8 +35,22 @@ pub struct SymBreakResult {
     pub generators_found: usize,
     /// Number of active variables participating in non-singleton signed 1-WL orbits.
     pub non_singleton_vars: usize,
+    pub attempts: usize,
+    pub dfs_nodes: usize,
+    pub stop: SymStop,
+    #[cfg(test)]
+    generators: Vec<Vec<u32>>,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum SymStop {
+    #[default]
+    Skipped,
+    Generators,
+    Attempts,
+    Nodes,
+    ClassesFinished,
+}
 impl SymBreakResult {
     #[inline]
     fn empty(n_vars: usize) -> Self {
@@ -47,6 +59,7 @@ impl SymBreakResult {
             clauses: Vec::new(),
             generators_found: 0,
             non_singleton_vars: 0,
+            ..Default::default()
         }
     }
 }
@@ -108,9 +121,7 @@ impl ClauseSet {
             offsets.push(lits_slab.len());
         }
 
-        let active_count = (0..n_vars)
-            .filter(|&v| pos_deg[v] + neg_deg[v] > 0)
-            .count();
+        let active_count = (0..n_vars).filter(|&v| pos_deg[v] + neg_deg[v] > 0).count();
 
         Self {
             n_vars,
@@ -403,9 +414,8 @@ impl ClauseSet {
         u: usize,
         v: usize,
         total_nodes: &mut usize,
-        deadline: Instant,
     ) -> Option<Vec<u32>> {
-        if *total_nodes >= MAX_TOTAL_DFS_NODES || Instant::now() >= deadline {
+        if *total_nodes >= MAX_TOTAL_DFS_NODES {
             return None;
         }
         let mut c_a = base_colors.to_vec();
@@ -414,7 +424,7 @@ impl ClauseSet {
         c_a[u] = uid;
         c_b[v] = uid;
         let mut pair_nodes = 0usize;
-        self.dfs_match(&mut c_a, &mut c_b, &mut pair_nodes, total_nodes, deadline)
+        self.dfs_match(&mut c_a, &mut c_b, &mut pair_nodes, total_nodes)
     }
 
     fn dfs_match(
@@ -423,14 +433,10 @@ impl ClauseSet {
         c_b: &mut [u32],
         pair_nodes: &mut usize,
         total_nodes: &mut usize,
-        deadline: Instant,
     ) -> Option<Vec<u32>> {
         *pair_nodes += 1;
         *total_nodes += 1;
-        if *pair_nodes > MAX_DFS_NODES_PER_PAIR
-            || *total_nodes > MAX_TOTAL_DFS_NODES
-            || ((*total_nodes & 7) == 0 && Instant::now() >= deadline)
-        {
+        if *pair_nodes > MAX_DFS_NODES_PER_PAIR || *total_nodes > MAX_TOTAL_DFS_NODES {
             return None;
         }
         let n_colors = self.coupled_refine(c_a, c_b)?;
@@ -494,9 +500,7 @@ impl ClauseSet {
             let mut nb = c_b.to_vec();
             na[a0] = uid;
             nb[t] = uid;
-            if let Some(perm) =
-                self.dfs_match(&mut na, &mut nb, pair_nodes, total_nodes, deadline)
-            {
+            if let Some(perm) = self.dfs_match(&mut na, &mut nb, pair_nodes, total_nodes) {
                 return Some(perm);
             }
         }
@@ -507,11 +511,7 @@ impl ClauseSet {
 /// Emit sound Crawford-Ginsberg-Luks-Roy lex-leader clauses for `perm` under the fixed
 /// global variable ordering `0 < 1 < ... < orig_n_vars - 1`, asserting `M <=_lex M o perm`
 /// on the first `MAX_LEX_PREFIX` non-trivial support positions.
-fn emit_lex_leader(
-    perm: &[u32],
-    next_var: &mut usize,
-    out: &mut Vec<Vec<Lit>>,
-) {
+fn emit_lex_leader(perm: &[u32], next_var: &mut usize, out: &mut Vec<Vec<Lit>>) {
     let mut pairs: Vec<(u32, u32)> = Vec::new();
     let mut seen_swap_pairs: Vec<(u32, u32)> = Vec::new();
     for (v, &pv) in perm.iter().enumerate() {
@@ -606,7 +606,8 @@ fn push_unique_generator(generators: &mut Vec<Vec<u32>>, n_vars: usize, perm: Ve
 /// - Only valid for standalone one-shot pure-CNF solving (never incremental `add_clause`,
 ///   `assumptions`, or `PROOF == true`).
 pub fn break_symmetries(n_vars: usize, clauses: &[Vec<Lit>]) -> SymBreakResult {
-    if n_vars < 2 || n_vars > MAX_SYM_VARS || clauses.is_empty() || clauses.len() > MAX_SYM_CLAUSES {
+    if n_vars < 2 || n_vars > MAX_SYM_VARS || clauses.is_empty() || clauses.len() > MAX_SYM_CLAUSES
+    {
         return SymBreakResult::empty(n_vars);
     }
 
@@ -638,7 +639,7 @@ pub fn break_symmetries(n_vars: usize, clauses: &[Vec<Lit>]) -> SymBreakResult {
 
     // Order non-singleton classes smallest-first so local symmetries surface first.
     let mut non_sing: Vec<&Vec<usize>> = classes.iter().filter(|c| c.len() > 1).collect();
-    non_sing.sort_unstable_by_key(|c| c.len());
+    non_sing.sort_unstable_by_key(|c| (c.len(), c[0]));
 
     let mut generators: Vec<Vec<u32>> = Vec::new();
     let mut attempts = 0usize;
@@ -667,15 +668,12 @@ pub fn break_symmetries(n_vars: usize, clauses: &[Vec<Lit>]) -> SymBreakResult {
     }
 
     // Phase 2: bounded coupled individualization-refinement DFS (finds row/column/color swaps).
-    // Strictly bounded by total DFS nodes, consecutive per-class misses, and wall-clock time
-    // so small dense-symmetry graphs never spend more time searching for generators than solving.
-    let phase2_deadline = Instant::now() + Duration::from_millis(PHASE2_TIME_BUDGET_MS);
+    // Fixed work limits keep the chosen generators independent of host scheduling.
     let mut total_dfs_nodes = 0usize;
     for cls in &non_sing {
         if generators.len() >= MAX_GENERATORS
             || attempts >= MAX_PAIR_ATTEMPTS
             || total_dfs_nodes >= MAX_TOTAL_DFS_NODES
-            || Instant::now() >= phase2_deadline
         {
             break;
         }
@@ -688,21 +686,15 @@ pub fn break_symmetries(n_vars: usize, clauses: &[Vec<Lit>]) -> SymBreakResult {
                 || attempts >= MAX_PAIR_ATTEMPTS
                 || total_dfs_nodes >= MAX_TOTAL_DFS_NODES
                 || consecutive_misses >= MAX_CLASS_CONSECUTIVE_MISSES
-                || Instant::now() >= phase2_deadline
             {
                 break;
             }
             let u = cls[i];
             let v = cls[i + 1];
             attempts += 1;
-            if let Some(perm) = cset.find_perm_from_pair(
-                &colors,
-                n_colors,
-                u,
-                v,
-                &mut total_dfs_nodes,
-                phase2_deadline,
-            ) {
+            if let Some(perm) =
+                cset.find_perm_from_pair(&colors, n_colors, u, v, &mut total_dfs_nodes)
+            {
                 push_unique_generator(&mut generators, n_vars, perm);
                 consecutive_misses = 0;
             } else {
@@ -711,15 +703,15 @@ pub fn break_symmetries(n_vars: usize, clauses: &[Vec<Lit>]) -> SymBreakResult {
         }
     }
 
-    if generators.is_empty() {
-        return SymBreakResult {
-            n_vars,
-            clauses: Vec::new(),
-            generators_found: 0,
-            non_singleton_vars,
-        };
-    }
-
+    let stop = if generators.len() >= MAX_GENERATORS {
+        SymStop::Generators
+    } else if attempts >= MAX_PAIR_ATTEMPTS {
+        SymStop::Attempts
+    } else if total_dfs_nodes >= MAX_TOTAL_DFS_NODES {
+        SymStop::Nodes
+    } else {
+        SymStop::ClassesFinished
+    };
     let mut next_var = n_vars;
     let mut sb_clauses: Vec<Vec<Lit>> = Vec::new();
     for perm in &generators {
@@ -730,6 +722,11 @@ pub fn break_symmetries(n_vars: usize, clauses: &[Vec<Lit>]) -> SymBreakResult {
         n_vars: next_var,
         clauses: sb_clauses,
         generators_found: generators.len(),
+        attempts,
+        dfs_nodes: total_dfs_nodes,
+        stop,
+        #[cfg(test)]
+        generators,
         non_singleton_vars,
     }
 }
@@ -740,7 +737,7 @@ mod tests {
     use crate::sat_core::{SolveBudget, SolveStatus, Solver, SolverConfig};
     use crate::sat_parallel::{PortfolioConfig, PortfolioSolver};
 
-    fn make_php(pigeons: usize, holes: usize) -> (usize, Vec<Vec<Lit>>) {
+    pub(super) fn make_php(pigeons: usize, holes: usize) -> (usize, Vec<Vec<Lit>>) {
         let n_vars = pigeons * holes;
         let mut clauses = Vec::new();
         for p in 0..pigeons {
@@ -859,7 +856,11 @@ mod tests {
         }
         assert_eq!(ps.solve(SolveBudget::default()), SolveStatus::Sat);
         let m1 = ps.model().expect("SAT model must be present");
-        assert_eq!(m1.len(), n_vars, "aux sym-break vars must not leak into model()");
+        assert_eq!(
+            m1.len(),
+            n_vars,
+            "aux sym-break vars must not leak into model()"
+        );
         for cl in &clauses {
             assert!(cl.iter().any(|&l| ps.value(l) == Some(true)));
         }
@@ -873,5 +874,34 @@ mod tests {
         for cl in &clauses {
             assert!(cl.iter().any(|&l| ps.value(l) == Some(true)));
         }
+    }
+}
+
+#[cfg(test)]
+mod reproducible {
+    use super::*;
+    #[test]
+    fn generator_sequence_is_reproducible() {
+        let (n, c) = super::tests::make_php(7, 6);
+        let sample = || {
+            let r = break_symmetries(n, &c);
+            assert!(r.generators_found >= 5);
+            assert!(r.dfs_nodes <= MAX_TOTAL_DFS_NODES && r.attempts <= MAX_PAIR_ATTEMPTS);
+            (r.generators, r.attempts, r.dfs_nodes, r.stop)
+        };
+        let expected = sample();
+        for _ in 0..100 {
+            assert_eq!(sample(), expected);
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..10 {
+                scope.spawn(|| {
+                    for _ in 0..10 {
+                        assert_eq!(sample(), expected);
+                    }
+                });
+            }
+        });
+        println!("PHP_SEQUENCE={expected:?}");
     }
 }
