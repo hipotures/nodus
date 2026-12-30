@@ -381,6 +381,22 @@ pub struct DfsMetrics {
 }
 
 mod labels;
+thread_local! {
+    static LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reproduce bounded searches saved before canonical pruning. This scope
+/// is local to the calling thread, including nested reducer invocations.
+pub fn with_legacy_search<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEGACY.set(self.0);
+        }
+    }
+    let _reset = Reset(LEGACY.replace(true));
+    run()
+}
 
 /// Test the span of simple matrices over the last flattening. A cutoff
 /// cannot prove exclusion. Work is bounded by the simple pool and node cap.

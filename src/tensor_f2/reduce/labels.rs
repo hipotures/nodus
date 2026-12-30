@@ -26,6 +26,8 @@ struct Store {
     zero: Vec<u64>,
     pool: Vec<u64>,
     choices: Vec<Slot>,
+    prefix: Vec<usize>,
+    include_singletons: bool,
 }
 const NONE: u16 = u16::MAX;
 fn hash(key: u64) -> (usize, usize, u64) {
@@ -87,7 +89,7 @@ impl Store {
         }
     }
     #[inline]
-    fn lookup(&self, key: u64) -> Option<Slot> {
+    fn find(&self, key: u64) -> Option<usize> {
         let (h, j, bits) = hash(key);
         if self.bloom[j] & bits != bits {
             return None;
@@ -99,10 +101,14 @@ impl Store {
                 return None;
             }
             if s.key == key {
-                return Some(s);
+                return Some(i);
             }
             i = (i + 1) & self.mask;
         }
+    }
+    #[inline]
+    fn lookup(&self, key: u64) -> Option<Slot> {
+        self.find(key).map(|i| self.slots[i])
     }
     fn words(&self, s: Slot) -> &[u64] {
         let i = s.offset as usize;
@@ -179,7 +185,8 @@ impl Store {
         if top(d) < goal {
             return false;
         }
-        if top(d - 1) >= goal {
+        self.include_singletons = top(d - 1) >= goal;
+        if self.include_singletons {
             let first = self.choices.len();
             self.choices.extend(
                 self.occupied
@@ -189,7 +196,27 @@ impl Store {
             );
             self.choices[first..].sort_unstable_by_key(|s| s.key);
         }
+        self.prefix.clear();
+        if !super::LEGACY.get() {
+            self.prefix.push(0);
+            let mut weight = 0;
+            for (i, s) in self.choices.iter().enumerate() {
+                weight += usize::from(s.len) - 1;
+                self.prefix.push(weight);
+                let at = self.find(s.key).unwrap();
+                self.slots[at].index = i as u16;
+            }
+        }
         true
+    }
+
+    // In a greedy basis all occupied classes outside the current span
+    // have index >= start. Omitted zero-weight classes can still each
+    // contribute a representative when positives must span the quotient.
+    fn remaining(&self, start: usize, count: usize) -> usize {
+        let take = count.min(self.choices.len() - start);
+        let reps = if self.include_singletons { take } else { count };
+        reps + (self.prefix[start + take] - self.prefix[start])
     }
 }
 
@@ -246,9 +273,15 @@ impl Search<'_> {
     fn visit(&mut self, old: usize, start: usize) -> Bound {
         let leaf = 2 * old == self.full;
         let current = self.k + self.len;
-        for i in start..self.store.choices.len() {
+        let canonical = !self.store.prefix.is_empty();
+        'choice: for i in start..self.store.choices.len() {
             let s = self.store.choices[i];
-            if current + (self.full - old) * usize::from(s.len) < self.goal {
+            let possible = if canonical {
+                self.store.remaining(i, self.full - old)
+            } else {
+                (self.full - old) * usize::from(s.len)
+            };
+            if current + possible < self.goal {
                 break;
             }
             if self.sub[..old].contains(&s.key) {
@@ -257,6 +290,13 @@ impl Search<'_> {
             if !self.charge() {
                 return Bound::Limit;
             }
+            // One charge per attempted extension, even if it is rejected
+            // before recursion. A child does not pay for this edge twice.
+            let outside = if canonical {
+                self.store.remaining(i + 1, self.full - 2 * old)
+            } else {
+                0
+            };
             let mut hits = [Slot::default(); 16];
             hits[0] = s;
             let mut n = 1;
@@ -266,12 +306,20 @@ impl Search<'_> {
                 let q = s.key ^ self.sub[j];
                 self.sub[old + j] = q;
                 if let Some(h) = self.store.lookup(q) {
+                    // Every feasible subspace has a unique greedy basis.
+                    // A smaller new label would have been chosen first.
+                    if canonical && usize::from(h.index) < i {
+                        continue 'choice;
+                    }
                     hits[n] = h;
                     n += 1;
                     upper += usize::from(h.len);
                 }
+                if canonical && upper + (old - 1 - j) * usize::from(s.len) + outside < self.goal {
+                    continue 'choice;
+                }
             }
-            if leaf && upper < self.goal {
+            if (leaf || canonical) && upper + outside < self.goal {
                 continue;
             }
             // The new representative lies outside the previous quotient span.
@@ -287,7 +335,11 @@ impl Search<'_> {
                     return self.witness();
                 }
             } else {
-                let result = self.visit(2 * old, i + 1);
+                let result = if canonical && self.k + self.len + outside < self.goal {
+                    Bound::Excluded
+                } else {
+                    self.visit(2 * old, i + 1)
+                };
                 if result != Bound::Excluded {
                     return result;
                 }
@@ -356,20 +408,75 @@ mod tests {
             dims: [3, 3, 1],
             bits: vec![0, 0, 1, 0, 1, 0, 1, 0, 0],
         };
-        for _ in 0..2 {
-            let mut stats = DfsMetrics::default();
-            assert!(matches!(
-                measured(&t, 3, 244, &mut stats),
-                Outcome::Deferred(Deferred::Nodes)
-            ));
-            assert_eq!(stats.visited, 244);
-            assert!(matches!(
-                measured(&t, 3, 245, &mut stats),
-                Outcome::Cover(_)
-            ));
-            assert_eq!(stats.visited, 245);
-            let u = TensorF2::zero([8, 8, 1]);
-            assert_eq!(quotient(&u, 1, 2), Bound::Open);
+        with_legacy_search(|| {
+            for _ in 0..2 {
+                let mut stats = DfsMetrics::default();
+                assert!(matches!(
+                    measured(&t, 3, 244, &mut stats),
+                    Outcome::Deferred(Deferred::Nodes)
+                ));
+                assert_eq!(stats.visited, 244);
+                assert!(matches!(
+                    measured(&t, 3, 245, &mut stats),
+                    Outcome::Cover(_)
+                ));
+                assert_eq!(stats.visited, 245);
+                let u = TensorF2::zero([8, 8, 1]);
+                assert_eq!(quotient(&u, 1, 2), Bound::Open);
+            }
+        });
+    }
+
+    #[test]
+    fn rectangular_oracle_and_limits() {
+        // BFS over all sums of binary simple tensors.
+        let mut dist = [usize::MAX; 4096];
+        dist[0] = 0;
+        let mut queue = std::collections::VecDeque::from([0usize]);
+        let mut words = vec![];
+        for a in 1..4 {
+            for b in 1..8 {
+                for c in 1..4 {
+                    let mut word = 0;
+                    for i in 0..2 {
+                        for j in 0..3 {
+                            if a >> i & b >> j & 1 != 0 {
+                                word |= c << (2 * (i * 3 + j));
+                            }
+                        }
+                    }
+                    words.push(word);
+                }
+            }
+        }
+        while let Some(x) = queue.pop_front() {
+            for &word in &words {
+                let y = x ^ word;
+                if dist[y] == usize::MAX {
+                    dist[y] = dist[x] + 1;
+                    queue.push_back(y);
+                }
+            }
+        }
+        for (x, r) in dist.into_iter().enumerate() {
+            let t = TensorF2 {
+                dims: [2, 3, 2],
+                bits: (0..6).map(|i| ((x >> (2 * i)) & 3) as u32).collect(),
+            };
+            for cap in 0..=6 {
+                let b = quotient(&t, cap, 10000);
+                assert_eq!(
+                    b,
+                    if r <= cap {
+                        Bound::Open
+                    } else {
+                        Bound::Excluded
+                    }
+                );
+                if cap >= r {
+                    assert_ne!(quotient(&t, cap, 1), Bound::Excluded);
+                }
+            }
         }
     }
 }
