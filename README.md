@@ -2,6 +2,93 @@
 
 Zero-dependency Rust CDCL + AVX-512 XOR SAT solver designed for in-process integration (such as [`filum`](https://github.com/hipotures/filum)) and certified LRAT proof generation on AMD Zen 4 CPUs.
 
+## Tensor completion over F₂
+
+Use [`nodus::tensor_f2`](src/tensor_f2.rs) for in-process, bit-packed tensor rank searches. It handles up to 32 coordinates per axis, including symmetric matrix products SS2 through SS5. The module builds the AND and parity constraints, orders terms, handles zero padding and checks reconstructed SAT models. No DIMACS export is needed.
+
+```rust
+use nodus::tensor_f2::{Answer, TensorF2};
+
+let mut residual = TensorF2::symmetric(4);
+let fixed = [0x007, 0x009, 0x0007];
+residual.toggle(fixed); // Subtract one fixed term over F₂.
+match residual.complete(30, 2_000, 16) { // length cap, solve milliseconds, workers
+    Answer::Verified(mut terms) => {
+        terms.push(fixed);
+        assert!(TensorF2::symmetric(4).verified(&terms));
+    }
+    Answer::Unsat => println!("No completion under this constraint according to the solver"),
+    Answer::Unknown => println!("Unresolved"),
+}
+```
+
+For arbitrary inputs, start with `TensorF2::zero([a,b,c])`. Entry `bits[i*b+j]` packs the output coordinates, least significant bit first. For symmetric inputs the upper triangle is indexed row by row. The output is row-major. Use `toggle([x,y,z])` for a simple tensor. Solve budgets exclude encoding and verification.
+
+For resumable partitions, use `complete_ordered` with `Encoding::NativeXor` or `Encoding::ChainCnf`. Prefixes refer to the **padded sorted** list of terms on `support()`, in A, B, C order with increasing coordinate indices. Within a block of equal prefixes, split by the number of zero bits in the next coordinate. Include both endpoints. A returned witness drops zero terms. A negative result applies only to the specified residual, rank cap and prefixes. These calls do not produce proof certificates. Keep timeouts open.
+
+Run `cargo test --lib tensor_f2` for exhaustive small cases, planted examples and prefix checks. For the separate F₂/F₃ file encoder and proof workflow see the sibling workspace `tensor-rank-lower-bounds/crates/frontier-orch/src/encoder.rs`. For a consumer with mixed projections and resumable coverage, see the sibling checkout `adaptive-tensor-search/crates/ss4-core`.
+
+### Automatic binary tensor reduction
+
+Use [tensor_f2::reduce](src/tensor_f2/reduce.rs) to discover substitution covers without hard-coded tensor axes. The native SAT encoder also selects contraction rank constraints automatically. The chain CNF check omits those extra constraints.
+
+```rust
+use nodus::tensor_f2::{TensorF2, reduce::{self, Bound, Budget}};
+let t = TensorF2::symmetric(3);
+let cap = 14;
+if let Some(plan) = reduce::discover(&t, cap, &[], Budget::default()) {
+    let report = plan.refine(cap, 4096, 4, 125);
+    if report.result == Bound::Excluded {
+        println!("Every projection failed at the reduced target");
+    }
+}
+```
+
+The optional decomposition seed orders candidate planes by the number of terms touched. For each eligible mode the reducer selects independent slices, enumerates reduced row echelon spaces of up to three dual directions, checks their independence in the flattening image and requires the largest flattening rank to survive every graph projection. A k-dimensional choice on support of dimension n has 2^(k(n-k)) images. The projected cap is lower by k. In any feasible decomposition the k evaluations have full row rank, so some k columns are invertible. Their span is the kernel of one enumerated map. The original decomposition need not survive the other maps.
+
+The quotient filter is bounded to matrices of at most 64 entries, an axis sum up to 16, and gap at most five. Larger cases stay open. The SAT fallback runs only on sparse surviving children. Timeouts, exhausted budgets and a missing plan cannot exclude the parent. Projected models have their own type and require lifting and verification before any parent claim. The fallback uses two encodings for negative decisions without a proof certificate. `cargo test --lib tensor_f2` includes planted two- and three-direction cases, dependent support, permutations, and exhaustive binary cubes.
+
+### Concision, centroid and Koszul bounds
+
+[centroid.rs](src/tensor_f2/centroid.rs) first selects independent coordinate slices on all three modes. Each compact factor has a linear injection back into the input coordinates. `centroid::split(&t)` computes the centroid by streamed binary elimination. The matrices act on factor columns, so the convention for the three actions is (X transpose, Y transpose, Z). On a concise tensor the centroid commutes. The kernel of the linear map u ↦ u² + u gives the idempotents. Successive intersections of their images and kernels produce pairwise orthogonal primitive projectors. `Block::expand` returns the block in original coordinates. The zero tensor has an empty list. `Split::automorphisms` samples invertible basis elements and their translates by the identity. Its maps act in concise coordinates and do not by themselves remove search branches.
+
+Let wᵢ be the largest flattening rank in block i. Eliminating wᵢ independent factors of that block in the corresponding mode and restricting to the remaining blocks gives a substitution bound. For certified block bounds bᵢ, use sum(wᵢ) + max(0, max(bᵢ − wᵢ)). Do not add independent improvements. A block can be peeled when an explicit decomposition matches wᵢ. The implementation recognizes every concise 1 × m × m block and its permutations, as well as blocks with a widest mode having simple slices. The other blocks stay together. The reconstructed terms are checked in the input coordinates.
+
+[koszul.rs](src/tensor_f2/koszul.rs) evaluates exterior flattenings after concision. A simple tensor contributes rank binom(m − 1, p). The filter checks all six orders with all interior degrees, discards uncompetitive ceilings, skips transposed duplicates and stops at a certified exclusion. The default budget limits each matrix dimension to 256, with a hard implementation limit of 4096. Every returned test lists the mode order, degree, dimensions, raw rank and divisor.
+
+```rust
+use nodus::tensor_f2::{TensorF2, centroid, koszul};
+let t = TensorF2::symmetric(3);
+let cap = 14;
+let bounds = koszul::filter(&t, cap, 256);
+let node = centroid::prepare(&t, cap, 256);
+assert!(node.bound >= bounds.bound);
+if node.bound <= cap {
+    if let Some(block) = &node.remaining {
+        let residual_cap = cap - node.removed.len();
+        // Search block.tensor at residual_cap. Use node.restore(&t, &terms)
+        // after successful completion on this residual.
+        assert!(block.width() <= residual_cap);
+    }
+}
+```
+
+`TensorF2::complete` performs this preparation on an unrestricted input. `Plan::refine` runs it on projected children before quotient checks and sparse SAT. `complete_ordered` keeps the supplied coordinates because changing a basis would change the meaning of its sorted prefixes. Any lifted projection is still local to the projected problem.
+
+### Mixed projections and bounded quotient search
+
+Use `nodus::tensor_f2::reduce::mixed::discover(&t, cap, k, pilots)` for sequential cuts on at least two modes, with k equal to two or three. It tries coordinate directions and low-rank contractions. It prefers supported dimensions and smaller quotient deficits, then a smaller measured fraction of nonzero matrices of rank at most two in the last slice space. Pilot statistics only order plans. Each stage compacts the tensor and checks its actual flattening rank after projection. The full cover has `plan.branches()` nominal entries. If a mode shrinks, repeated images may occur. A missing child, a partial sample or any undecided child prevents exclusion by that plan. No projected model is a parent witness.
+
+For the quotient test let L be the slice space and d the target minus its dimension. Simple generators in any given class modulo L differ by matrices in L. The span H of the zero class and all such differences contributes at most dim H to a feasible span, on top of at most 2^d − 1 representatives. This gives a joint bound even when different classes contribute dependent differences. If a positive-weight basis is not forced, the bounded search also considers occupied zero-weight labels. At each step it measures the actual span of the classes already selected. Exhausting the node budget always defers the decision. `reduce::diagnose` reconstructs and checks covers against the supplied tensor. The older LightLabels enum value remains available for compatibility.
+
+### Adaptive mixed projections
+
+Use [ReductionTree](src/tensor_f2/reduce/adaptive.rs) to inspect a concise image with a bounded quotient search. Mixed projections retain the original axis mapping so a further cut can follow the same mode after reordering. Only unresolved prefixes can receive another substitution. A verified model blocks this plan and remains local to its image. The default fail_fast setting stops on a prefix model. Disable it for full coverage diagnostics. Exclude a parent only after every required branch is excluded.
+
+For a slice space L of dimension d and target r, let H span the elements of L of matrix rank at most two. Two simple matrices in the same coset differ by an element of H. A simple basis for a covering space of dimension s therefore needs s ≤ dim H + 2^(s−d) − 1. The right side minus s is nondecreasing for s ≥ d, so failure at r rules out every s ≤ r. The Gray scan skips d > 18 and uncompetitive bounds. A scan stopped as soon as H is large enough reports only a lower bound on its dimension.
+
+The quotient traversal records the work after node 4096 in the same pass. Elapsed time helps price future budgets. SAT symmetry discovery separately uses deterministic node and attempt limits, with stable tie breaking.
+
 ## AMD Ryzen 9 7950X3D: CCD0 / CCD1 Pinning
 
 Nodus targets dual-CCD AMD Ryzen 7950X3D servers, where the two 8-core chiplets share one NUMA node (`node0`) but have asymmetric L3 cache and frequency characteristics:

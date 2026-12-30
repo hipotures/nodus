@@ -1,0 +1,234 @@
+//! Sequential graph projections. A search over a sampled subset is only a
+//! diagnostic. Parent exclusion requires the entire Cartesian product.
+use super::{TensorF2, directions, independent, permute};
+use crate::tensor_f2::centroid::{concise, transform};
+
+#[derive(Debug, Clone)]
+pub struct Mixed {
+    root: TensorF2,
+    // (original mode, preferred dual coordinate, nominal image width)
+    stages: Vec<(usize, u32, usize)>,
+    size: usize,
+}
+
+impl Mixed {
+    pub fn branches(&self) -> usize {
+        self.size
+    }
+    pub fn stages(&self) -> &[(usize, u32, usize)] {
+        &self.stages
+    }
+    pub fn target(&self, parent: usize) -> Option<usize> {
+        parent.checked_sub(self.stages.len())
+    }
+
+    /// Coordinates may shrink after another mode is projected. Compact
+    /// before every step. Redundant high bits repeat maps, never omit one.
+    /// None denotes an unperformed substitution, never a rank cut.
+    pub fn child(&self, index: usize) -> Option<TensorF2> {
+        self.image(index).map(|(tensor, _)| tensor)
+    }
+    /// Explicit stages in the original order, checked against the compact support.
+    pub fn fixed(t: &TensorF2, stages: &[(usize, u32)]) -> Option<Self> {
+        let root = concise(t)?.tensor;
+        let mut dims = root.dims;
+        let mut size = 1usize;
+        let mut cuts = Vec::new();
+        for &(axis, h) in stages {
+            if axis >= 3 || dims[axis] < 2 || h == 0 || u64::from(h) >= (1u64 << dims[axis]) {
+                return None;
+            }
+            dims[axis] -= 1;
+            size = size.checked_mul(1usize.checked_shl(dims[axis] as u32)?)?;
+            cuts.push((axis, h, dims[axis]));
+        }
+        Some(Self {
+            root,
+            stages: cuts,
+            size,
+        })
+    }
+    /// Return the permutation as well, so recursion can address the same mode.
+    pub fn image(&self, mut index: usize) -> Option<(TensorF2, [usize; 3])> {
+        assert!(index < self.size);
+        let mut t = self.root.clone();
+        for &(axis, preferred, bits) in &self.stages {
+            let n = t.dims[axis];
+            if n <= 1 {
+                return None;
+            }
+            assert!(n <= bits + 1);
+            let image = index & ((1usize << (n - 1)) - 1);
+            index >>= bits;
+            let h = if preferred as u64 >= 1u64 << n {
+                1
+            } else {
+                preferred
+            };
+            let pivot = h.trailing_zeros() as usize;
+            let mut rows = t
+                .dims
+                .map(|d| (0..d).map(|i| 1u32 << i).collect::<Vec<_>>());
+            rows[axis].remove(pivot);
+            for (j, v) in rows[axis].iter_mut().enumerate() {
+                if image >> j & 1 != 0 {
+                    *v ^= h
+                }
+            }
+            // On a concise mode every nonzero dual vector hits a factor
+            // in any decomposition. Its remaining n-1 bits are one image.
+            let u = transform(&t, &rows);
+            assert_eq!(independent(&u, axis).len(), n - 1);
+            t = concise(&u)?.tensor;
+        }
+        let mut order = [0, 1, 2];
+        order.sort_by_key(|&a| t.dims[a]);
+        Some((permute(&t, order), order))
+    }
+}
+
+/// Number of nonzero matrices of rank at most two in the last slice
+/// space. Enumerate independent slices, even for a nonconcise input.
+pub fn small_rank_count(t: &TensorF2, max_dim: usize) -> Option<usize> {
+    let [a, b, _] = t.dims;
+    let ids = independent(t, 2);
+    if ids.len() > max_dim.min(18) {
+        return None;
+    }
+    let mut slices = vec![[0u32; 32]; ids.len()];
+    for (j, &k) in ids.iter().enumerate() {
+        for (i, &word) in t.bits.iter().enumerate() {
+            slices[j][i / b] |= ((word >> k) & 1) << (i % b)
+        }
+    }
+    let mut rows = [0u32; 32];
+    let mut count = 0;
+    'matrix: for s in 1usize..(1 << ids.len()) {
+        let delta = &slices[s.trailing_zeros() as usize];
+        for i in 0..a {
+            rows[i] ^= delta[i]
+        }
+        let (mut x, mut y) = (0, 0);
+        for &v in &rows[..a] {
+            if v == 0 || v == x || v == y || v == (x ^ y) {
+                continue;
+            }
+            if x == 0 {
+                x = v
+            } else if y == 0 {
+                y = v
+            } else {
+                continue 'matrix;
+            }
+        }
+        count += 1
+    }
+    Some(count)
+}
+
+/// Permutation of a power-of-two cover. Use different offsets for plan
+/// scoring and evaluation. Odd stride varies both early and late images.
+pub fn sample_index(size: usize, i: usize, offset: usize) -> usize {
+    assert!(size.is_power_of_two());
+    i.wrapping_mul(0x9e3779b97f4a7c15u64 as usize)
+        .wrapping_add(offset)
+        & (size - 1)
+}
+
+/// Compare cuts on different modes with coordinate and low-rank directions.
+/// Prefer a small quotient deficit, then low measured rank-one/two density.
+/// Pilot scores never justify pruning. The returned axes refer to input modes.
+pub fn discover(t: &TensorF2, cap: usize, k: usize, pilots: usize) -> Option<Mixed> {
+    if !(2..=3).contains(&k) || pilots == 0 || k > cap {
+        return None;
+    }
+    let t = concise(t)?.tensor;
+    let dirs = directions(&t, 14);
+    let mut best = None;
+    for code in 0..3usize.pow(k as u32) {
+        let axes: Vec<_> = (0..k).map(|j| (code / 3usize.pow(j as u32)) % 3).collect();
+        if axes.iter().all(|&a| a == axes[0]) {
+            continue;
+        }
+        // Modes are ordered to make adaptive second and third cuts possible.
+        for variant in 0..3 {
+            let mut dims = t.dims;
+            let mut stages = vec![];
+            let mut width = 0;
+            for &a in &axes {
+                if dims[a] <= 1 {
+                    break;
+                }
+                dims[a] -= 1;
+                let h = match variant {
+                    0 => 1,
+                    1 => dirs
+                        .iter()
+                        .find(|&&(axis, h, _)| axis == a && (h as u64) < (2u64 << dims[a]))
+                        .map_or(1, |v| v.1),
+                    _ => 1 << dims[a],
+                };
+                width += dims[a];
+                stages.push((a, h, dims[a]));
+            }
+            if stages.len() != k || width >= usize::BITS as usize {
+                continue;
+            }
+            let plan = Mixed {
+                root: t.clone(),
+                stages,
+                size: 1usize << width,
+            };
+            let mut score = (0usize, 0usize, 0u64, width);
+            for i in 0..pilots.min(64) {
+                let Some(u) = plan.child(sample_index(plan.size, i, 0x356b)) else {
+                    score.0 += 1;
+                    continue;
+                };
+                let [a, b, c] = u.dims;
+                let deficit = (cap - k).saturating_sub(c);
+                if a * b > 64 || a + b > 16 || deficit > 5 {
+                    score.0 += 1
+                }
+                score.1 += deficit;
+                if let Some(low) = small_rank_count(&u, 16) {
+                    score.2 += ((low as u64) << 24) / ((1u64 << c) - 1);
+                } else {
+                    score.0 += 1
+                }
+            }
+            if best.as_ref().is_none_or(|(s, _)| score < *s) {
+                best = Some((score, plan))
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Bound, quotient};
+    use super::*;
+    #[test]
+    fn planted_and_redundant_modes() {
+        for k in [2, 3] {
+            let mut t = TensorF2::zero([5, 6, 5]);
+            for i in 0..4 {
+                t.toggle([(1 << i) | 16, (1 << i) | 32, (1 << i) | 16])
+            }
+            let p = discover(&t, 4, k, 3).unwrap();
+            assert!(p.stages.iter().any(|s| s.0 != p.stages[0].0));
+            let ids: std::collections::BTreeSet<_> =
+                (0..p.size).map(|i| sample_index(p.size, i, 45)).collect();
+            assert_eq!(ids.len(), p.size);
+            assert!(
+                ids.into_iter()
+                    .filter_map(|i| p.child(i))
+                    .any(|x| quotient(&x, 4 - k, 10000) == Bound::Open)
+            );
+            assert_eq!(p.target(4), Some(4 - k));
+            assert_eq!(small_rank_count(&t, 4), Some(10));
+            assert_eq!(small_rank_count(&t, 3), None);
+        }
+    }
+}

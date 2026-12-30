@@ -9,6 +9,7 @@ pub mod sat_sweep;
 pub mod sat_sym;
 pub mod sat_telemetry;
 pub mod sat_xor;
+pub mod tensor_f2;
 
 pub use sat_core::{Lit, SolveBudget, SolveStatus, Solver, SolverConfig, SolverStats};
 pub use sat_parallel::{PinMode, PortfolioConfig, PortfolioSolver};
