@@ -18,9 +18,8 @@ struct Slot {
 struct Store {
     slots: Vec<Slot>,
     mask: usize,
-    bloom: Vec<u64>,
-    // High half is a hash tag. Low half is a one-based dense slot index.
-    table: Vec<u32>,
+    // Zero is empty. Every other entry indexes an exact key in slots.
+    table: Vec<u16>,
     duplicates: Vec<usize>,
     links: Vec<(u64, u16)>,
     scratch: Vec<u64>,
@@ -31,19 +30,21 @@ struct Store {
     include_singletons: bool,
 }
 const NONE: u16 = u16::MAX;
-fn hash(key: u64) -> (usize, usize, u64) {
-    let h = key.wrapping_mul(0x9e3779b97f4a7c15);
-    let h = h ^ (h >> 32);
-    (
-        h as usize,
-        h as usize & 2047,
-        1 << ((h >> 11) & 63) | 1 << ((h >> 17) & 63),
-    )
+const TABLE_BITS: usize = 18;
+
+#[inline]
+fn hash(key: u64) -> usize {
+    (key.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - TABLE_BITS)) as usize
 }
 impl Store {
     fn reset(&mut self, capacity: usize) {
         assert!(capacity < NONE as usize);
-        let size = (2 * capacity).max(64).next_power_of_two();
+        // Most labels occur once. Sparse probing avoids a second filter
+        // update on every insertion. The largest table uses 512 KiB and
+        // still has more than four buckets per possible label.
+        let size = (16 * capacity)
+            .clamp(64, 1 << TABLE_BITS)
+            .next_power_of_two();
         self.mask = size - 1;
         self.table.clear();
         self.table.resize(size, 0);
@@ -51,8 +52,6 @@ impl Store {
         self.slots.reserve(capacity);
         self.pool.clear();
         self.pool.reserve(capacity);
-        self.bloom.resize(2048, 0);
-        self.bloom.fill(0);
         self.duplicates.clear();
         self.links.clear();
         self.zero.clear();
@@ -61,10 +60,7 @@ impl Store {
     fn insert(&mut self, key: u64, word: u64) {
         // a+b <= 16, hence at most 255^2 simple matrices. A u16
         // can index every duplicate link, with a separate sentinel.
-        let (h, j, bits) = hash(key);
-        self.bloom[j] |= bits;
-        let tag = h as u32 & 0xffff0000;
-        let mut bucket = h & self.mask;
+        let mut bucket = hash(key) & self.mask;
         loop {
             let entry = self.table[bucket];
             if entry == 0 {
@@ -74,12 +70,12 @@ impl Store {
                     len: 1,
                     index: NONE,
                 });
-                self.table[bucket] = tag | self.slots.len() as u32;
+                self.table[bucket] = self.slots.len() as u16;
                 self.pool.push(word);
                 return;
             }
-            let i = (entry as u16) as usize - 1;
-            if entry & 0xffff0000 == tag && self.slots[i].key == key {
+            let i = usize::from(entry) - 1;
+            if self.slots[i].key == key {
                 let slot = &mut self.slots[i];
                 if slot.index == NONE {
                     self.duplicates.push(i);
@@ -94,19 +90,14 @@ impl Store {
     }
     #[inline]
     fn find(&self, key: u64) -> Option<usize> {
-        let (h, j, bits) = hash(key);
-        if self.bloom[j] & bits != bits {
-            return None;
-        }
-        let tag = h as u32 & 0xffff0000;
-        let mut bucket = h & self.mask;
+        let mut bucket = hash(key) & self.mask;
         loop {
             let entry = self.table[bucket];
             if entry == 0 {
                 return None;
             }
-            let i = (entry as u16) as usize - 1;
-            if entry & 0xffff0000 == tag && self.slots[i].key == key {
+            let i = usize::from(entry) - 1;
+            if self.slots[i].key == key {
                 return Some(i);
             }
             bucket = (bucket + 1) & self.mask;
@@ -419,6 +410,39 @@ pub(super) fn search(
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    #[test]
+    fn wraparound_collisions_keep_exact_keys_and_duplicate_links() {
+        let mut store = super::Store::default();
+        store.reset(4);
+        let mut keys = (1u64..).filter(|&key| super::hash(key) & 63 == 63);
+        let [a, b, c, absent] = std::array::from_fn(|_| keys.next().unwrap());
+        store.insert(a, 1);
+        store.insert(b, 2);
+        store.insert(c, 4);
+        store.insert(b, 8);
+        assert_eq!(store.table[63], 1);
+        assert_eq!(&store.table[..2], &[2, 3]);
+        assert_eq!(store.find(a), Some(0));
+        assert_eq!(store.find(b), Some(1));
+        assert_eq!(store.find(c), Some(2));
+        assert_eq!(store.find(absent), None);
+        assert_eq!(store.duplicates, [1]);
+        assert_eq!(store.links, [(8, super::NONE)]);
+        store.reset(4);
+        assert_eq!(store.find(b), None);
+    }
+
+    #[test]
+    fn all_simple_eight_by_eight_words_fit_one_based_indices() {
+        let mut store = super::Store::default();
+        store.group(8, 8, &[0; 64], 1);
+        assert_eq!(store.slots.len(), 255 * 255);
+        assert!(store.table.len() > store.slots.len());
+        for (i, key) in store.pool.iter().enumerate() {
+            assert_eq!(store.find(*key), Some(i));
+        }
+    }
+
     #[test]
     fn dense_labels_match_independent_reduction_in_gray_order() {
         let mut store = super::Store::default();
