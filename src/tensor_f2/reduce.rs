@@ -368,6 +368,7 @@ fn normal(b: &[u64; 64], mut x: u64) -> u64 {
 pub mod adaptive;
 pub mod capacity;
 pub mod mixed;
+pub mod pencil;
 
 #[derive(Default, Debug)]
 pub struct DfsMetrics {
@@ -571,6 +572,9 @@ fn run_quotient(
     }
     if cap >= a * b {
         return Bound::Open;
+    }
+    if pencil::bound(t).is_some_and(|p| p.lower() > cap) {
+        return Bound::Excluded;
     }
     if a * b > 64 || a + b > 16 || nodes == 0 {
         *reason = Some(if nodes == 0 {

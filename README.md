@@ -89,6 +89,10 @@ For a slice space L of dimension d and target r, let H span the elements of L of
 
 The quotient traversal records the work after node 4096 in the same pass. Elapsed time helps price future budgets. SAT symmetry discovery separately uses deterministic node and attempt limits, with stable tie breaking.
 
+### Two-slice bounds
+
+`reduce::pencil::bound` works in all three orientations. It strengthens the three contraction ranks with the two intersections of kernel images. The calculation uses binary elimination and returns a lower bound. Preparation and bounded quotient search both use it. A BFS test compares it with all 262,144 binary 2 × 3 × 3 ranks.
+
 ### Multiplicity cuts across one-step covers
 
 [Capacity](src/tensor_f2/reduce/capacity.rs) is a separate inference for unrestricted rank. Start with `Capacity::new(&plan, r)` for a single substitution in a compact mode of dimension 2 through 16. For every proven exclusion at cap g call `record(&plan, index, g)`. A branch with kernel x kills every term carrying x, so its exclusion limits the multiplicity to r − g − 1. Only the strongest bound for x matters. Plans must share the same compact tensor and axis. Omit unknowns, local models and restricted searches.

@@ -457,8 +457,11 @@ pub fn prepare(t: &TensorF2, cap: usize, limit: usize) -> Prepared {
     let test = super::koszul::compact(&c.tensor, cap, limit);
     out.koszul_tests = test.tested.len();
     out.bound = test.bound;
-    if test.bound > cap {
-        out.koszul_cut = out.koszul_tests > 0;
+    if let Some(p) = super::reduce::pencil::bound(&c.tensor) {
+        out.bound = out.bound.max(p.lower());
+    }
+    if out.bound > cap {
+        out.koszul_cut = test.bound > cap && out.koszul_tests > 0;
         out.remaining = Some(c);
         return out;
     }
