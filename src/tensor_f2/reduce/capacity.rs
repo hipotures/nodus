@@ -154,7 +154,27 @@ impl Capacity {
     /// multiplicity. After partial success, recompute that multiplicity.
     pub fn refine(
         &mut self,
+        budget: usize,
+        excluded: impl FnMut(&Mixed, usize, usize) -> bool,
+    ) -> Option<Cut> {
+        self.search(budget, false, excluded)
+    }
+
+    /// Also visit sparse ordinary branches at cap r-1. A nested cover
+    /// can tighten its own multiplicities even when the outer contraction
+    /// forces just one term. Each success must exclude the whole quotient.
+    pub fn refine_nested(
+        &mut self,
+        budget: usize,
+        excluded: impl FnMut(&Mixed, usize, usize) -> bool,
+    ) -> Option<Cut> {
+        self.search(budget, true, excluded)
+    }
+
+    fn search(
+        &mut self,
         mut budget: usize,
+        nested: bool,
         mut excluded: impl FnMut(&Mixed, usize, usize) -> bool,
     ) -> Option<Cut> {
         let (k, h) = self
@@ -188,7 +208,7 @@ impl Capacity {
                 });
             };
             // Ordinary width-one covers can also benefit from an inner cut.
-            if m == 1 && xs.iter().filter(|&&x| self.upper(x) > 0).count() != 1 {
+            if m == 1 && !nested && xs.iter().filter(|&&x| self.upper(x) > 0).count() != 1 {
                 return None;
             }
             let i = xs
@@ -223,6 +243,24 @@ pub(super) mod tests {
             t.toggle([if i < 2 { 5 } else { 6 }, (1 << i) | 16, (1 << i) | 8]);
         }
         t
+    }
+
+    #[test]
+    fn nested_unit_multiplicity_requires_every_branch() {
+        let t = TensorF2 {
+            dims: [2, 2, 2],
+            bits: vec![1, 0, 0, 2],
+        };
+        let p = Mixed::fixed(&t, &[(0, 1)]).unwrap();
+        let mut c = Capacity::new(&p, 1).unwrap();
+        assert!(c.refine(2, |_, _, _| unreachable!()).is_none());
+        let prove = |plan: &Mixed, i: usize, g: usize| flattenings(&plan.child(i).unwrap())[2] > g;
+        assert!(c.refine_nested(1, prove).is_none());
+        assert!(c.refine_nested(1, |_, _, _| false).is_none());
+        let cut = c.refine_nested(1, prove).unwrap();
+        assert!(cut.check(&p, 1, |q, e| prove(q, e.index, e.cap)));
+        let mut sat = Capacity::new(&p, 2).unwrap();
+        assert!(sat.refine_nested(4, prove).is_none());
     }
 
     #[test]

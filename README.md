@@ -95,7 +95,7 @@ The quotient traversal records the work after node 4096 in the same pass. Elapse
 
 Call `inspect(&tree, budget)` to spend up to budget extra child checks, or `refine` with a custom exclusion oracle. The reducer chooses a contraction h from the span of recorded masks. Its rank k requires at least k active terms. If allowing at most m − 1 copies of each active vector cannot supply k terms, at least one must occur m times. Test its quotient at r − m. Every returned cut lists the exact child premises. Use `Cut::check` with a verifier for those premises. This checks the arithmetic and branch identities, without certifying the child solver itself. Failure to derive a cut leaves the parent open.
 
-`Mixed::first` and `Mixed::second` recover nested one-step plans without sorting the intermediate coordinates. In a two-step cover, a second-stage proof belongs to its particular first-stage child. It can supply a first-stage exclusion only at the cap it actually proves.
+`Mixed::first` and `Mixed::second` recover nested one-step plans without sorting the intermediate coordinates. In a two-step cover, a second-stage proof belongs to its particular first-stage child. It can supply a first-stage exclusion only at the cap it actually proves. Use `refine_nested` for the outer pass to query live rows even when several directions remain and only one term is forced.
 
 ## AMD Ryzen 9 7950X3D: CCD0 / CCD1 Pinning
 
