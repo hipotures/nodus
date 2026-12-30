@@ -11,7 +11,7 @@ use super::{
     mixed::Mixed,
     ones, permute, rank,
 };
-pub use residual::SpanCut;
+pub use residual::{SpanCut, TightCut};
 
 /// Reference to an exclusion of a one-step quotient at the indicated cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

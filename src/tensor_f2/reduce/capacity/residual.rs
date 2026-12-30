@@ -128,3 +128,141 @@ mod tests {
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TightCut {
+    pub mask: u32,
+    pub live: Vec<u32>,
+    pub bases: usize,
+    pub residuals: usize,
+}
+impl Capacity {
+    /// At equality, each surviving direction occurs exactly once. Enumerate
+    /// every ordered basis of the column space. Its coordinates uniquely
+    /// determine the other factors. Any inconclusive residual blocks the cut.
+    ///
+    /// Optional pairs (branch index, child table) supply exclusions in a
+    /// different mode. As with record(), each exclusion must be established.
+    pub fn tight_cut(&self, tree: &ReductionTree, rows: &[(usize, Capacity)]) -> Option<TightCut> {
+        use crate::tensor_f2::reduce::{mixed::project, ones, pencil::transpose, subspace::matrix};
+        let (mask, k, live) = self.active();
+        if !(1..=3).contains(&k) || live.len() != k || live.iter().any(|&v| self.upper(v) != 1) {
+            return None;
+        }
+        let goal = self.cap.checked_sub(k)?;
+        let axis = self.axis;
+        let order = [axis, (axis + 1) % 3, (axis + 2) % 3];
+        let t = permute(&self.root, order);
+        let cols = transpose(&matrix(&t, mask), t.dims[2]);
+        let mut span = vec![0];
+        for &v in &cols {
+            if !span.contains(&v) {
+                for j in 0..span.len() {
+                    span.push(v ^ span[j]);
+                }
+            }
+        }
+        assert_eq!(span.len(), 1 << k);
+        let mut filters = vec![];
+        let p = Mixed::fixed(&self.root, &[(axis, mask)])?;
+        for (i, row) in rows {
+            let x = p.kernel(*i)?;
+            if row.axis == axis || row.cap < self.cap - 1 || !live.contains(&x) {
+                continue;
+            }
+            let mut dims = self.root.dims;
+            dims[axis] -= 1;
+            // Full support keeps the coordinate selection on both other
+            // axes equal to the identity. Never compare sorted images here.
+            if row.root.dims == dims && project(&self.root, axis, mask, *i)?.tensor == row.root {
+                filters.push((x, row));
+            }
+        }
+        let mut cut = TightCut {
+            mask,
+            live,
+            bases: 0,
+            residuals: 0,
+        };
+        let n = span.len() - 1;
+        'basis: for mut code in 0..n.pow(k as u32) {
+            let mut vs = [0u32; 3];
+            for v in &mut vs[..k] {
+                *v = span[1 + code % n];
+                code /= n;
+            }
+            if rank(vs[..k].iter().copied()) != k {
+                continue;
+            }
+            cut.bases += 1;
+            let mut ws = [0u32; 3];
+            for (j, &col) in cols.iter().enumerate() {
+                let bits = (0..1u32 << k).find(|&m| ones(m).fold(0, |s, i| s ^ vs[i]) == col)?;
+                for i in ones(bits) {
+                    ws[i] |= 1 << j;
+                }
+            }
+            let mut residual = self.root.clone();
+            for (j, &x) in cut.live.iter().enumerate() {
+                let mut term = [x, vs[j], ws[j]];
+                term.rotate_right(axis);
+                // After killing y, each x != y is still nonzero over F2.
+                if filters
+                    .iter()
+                    .any(|&(y, row)| x != y && row.upper(term[row.axis]) == 0)
+                {
+                    continue 'basis;
+                }
+                residual.toggle(term);
+            }
+            debug_assert_eq!(contraction(&residual, axis, mask), 0);
+            cut.residuals += 1;
+            let q = concise(&residual)?;
+            if tree.inspect(&q.tensor, goal).decision != Decision::Excluded {
+                return None;
+            }
+        }
+        (cut.bases == [0, 1, 6, 168][k]).then_some(cut)
+    }
+}
+#[cfg(test)]
+mod tight_tests {
+    use super::*;
+    #[test]
+    fn exact_bases_and_missing_premises() {
+        let tree = ReductionTree {
+            config: Default::default(),
+        };
+        for axis in 0..3 {
+            let mut t = TensorF2::zero([4, 4, 4]);
+            for i in 0..4 {
+                t.toggle([1 << i; 3]);
+            }
+            let p = Mixed::fixed(&t, &[(axis, 7)]).unwrap();
+            for cap in [3, 4] {
+                let mut c = Capacity::new(&p, cap).unwrap();
+                for i in 0..p.branches() {
+                    let g = if p.kernel(i).unwrap().is_power_of_two() {
+                        cap - 2
+                    } else {
+                        cap - 1
+                    };
+                    assert_eq!(
+                        tree.inspect(&p.child(i).unwrap(), g).decision,
+                        Decision::Excluded
+                    );
+                    assert!(c.record(&p, i, g));
+                }
+                let proof = c.tight_cut(&tree, &[]);
+                if cap == 4 {
+                    assert!(proof.is_none());
+                } else {
+                    let cut = proof.unwrap();
+                    assert_eq!((cut.bases, cut.residuals), (168, 168));
+                    c.bounds[1] = None;
+                    assert!(c.tight_cut(&tree, &[]).is_none());
+                }
+            }
+        }
+    }
+}
