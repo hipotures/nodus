@@ -26,16 +26,10 @@ pub fn span_filter(t: &TensorF2, goal: usize) -> Span {
             dim += 1
         }
     }
-    if dim > goal {
-        return Span::Flattening;
-    }
-    if dim > 18 || goal - dim >= usize::BITS as usize {
-        return Span::Skipped;
-    }
-    let labels = (1usize << (goal - dim)) - 1;
-    if labels >= goal {
-        return Span::Skipped;
-    }
+    let need = match threshold(dim, goal) {
+        Ok(n) => n,
+        Err(span) => return span,
+    };
     let mut slices = [[0u32; 32]; 18];
     for (s, k) in pivot
         .iter()
@@ -71,14 +65,28 @@ pub fn span_filter(t: &TensorF2, goal: usize) -> Span {
         }
         if insert(&mut basis, (j ^ (j >> 1)) as u32) {
             h += 1;
-            if h >= goal - labels {
+            if h >= need {
                 return Span::Reached(h);
             }
         }
     }
     Span::Excluded(h)
 }
-fn insert(b: &mut [u32; 32], mut x: u32) -> bool {
+pub(super) fn threshold(dim: usize, goal: usize) -> Result<usize, Span> {
+    if dim > goal {
+        return Err(Span::Flattening);
+    }
+    if dim > 18 || goal - dim >= usize::BITS as usize {
+        return Err(Span::Skipped);
+    }
+    let labels = (1usize << (goal - dim)) - 1;
+    if labels >= goal {
+        return Err(Span::Skipped);
+    }
+    Ok(goal - labels)
+}
+
+pub(super) fn insert(b: &mut [u32; 32], mut x: u32) -> bool {
     while x != 0 {
         let i = x.trailing_zeros() as usize;
         if b[i] == 0 {
@@ -133,8 +141,17 @@ impl ReductionTree {
     }
     /// Evaluates a single image. A certificate is expressed in input coordinates.
     pub fn inspect(&self, t: &TensorF2, goal: usize) -> Report {
+        self.inspect_with(t, goal, || span_filter(t, goal))
+    }
+
+    pub(super) fn inspect_with(
+        &self,
+        t: &TensorF2,
+        goal: usize,
+        filter: impl FnOnce() -> Span,
+    ) -> Report {
         let start = Instant::now();
-        let span = span_filter(t, goal);
+        let span = filter();
         let mut stats = ReductionStats {
             span,
             reason: "h",
