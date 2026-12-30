@@ -194,7 +194,11 @@ impl Store {
                     .map(|&i| self.slots[i])
                     .filter(|s| s.len == 1),
             );
-            self.choices[first..].sort_unstable_by_key(|s| s.key);
+            // Insertion order is reproducible and ties have identical weight.
+            // Historical checkpoints used ascending normal forms.
+            if super::LEGACY.get() {
+                self.choices[first..].sort_unstable_by_key(|s| s.key);
+            }
         }
         self.prefix.clear();
         if !super::LEGACY.get() {
