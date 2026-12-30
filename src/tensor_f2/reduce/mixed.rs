@@ -12,6 +12,14 @@ pub struct Mixed {
 }
 
 impl Mixed {
+    /// Branches with equal kernels in such covers are isomorphic. Only
+    /// unrestricted rank bounds transfer without mapping coordinates.
+    pub fn same_quotients(&self, other: &Self) -> bool {
+        self.stages.len() == 1
+            && other.stages.len() == 1
+            && self.stages[0].0 == other.stages[0].0
+            && self.root == other.root
+    }
     pub fn branches(&self) -> usize {
         self.size
     }

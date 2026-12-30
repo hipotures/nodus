@@ -2,8 +2,9 @@
 //! The caller supplies only unrestricted premises via Capacity::record.
 //! Rebuild the table from those premises before replaying either rule.
 use super::{Capacity, contraction, hits};
+#[cfg(test)]
+use crate::tensor_f2::TensorF2;
 use crate::tensor_f2::{
-    TensorF2,
     centroid::{concise, transform},
     reduce::{
         adaptive::{Decision, ReductionTree},
