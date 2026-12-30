@@ -154,46 +154,69 @@ impl ReductionTree {
             };
         }
         let timer = Instant::now();
-        let p = prepare(t, goal, 256);
-        stats.algebra_ns = timer.elapsed().as_nanos() as u64;
-        if p.bound > goal {
-            stats.reason = if p.koszul_cut { "koszul" } else { "centroid" };
-            return Report {
-                decision: Decision::Excluded,
-                stats,
-            };
-        }
-        let model = if let Some(b) = &p.remaining {
-            let timer = Instant::now();
-            let mut m = DfsMetrics::default();
-            let answer = measured(&b.tensor, goal - p.removed.len(), self.config.nodes, &mut m);
-            stats.quotient_ns = timer.elapsed().as_nanos() as u64;
-            stats.visited = m.visited;
-            stats.extra_ns = m.extra_ns;
-            match answer {
-                Outcome::Excluded => {
-                    stats.reason = "quotient";
-                    return Report {
-                        decision: Decision::Excluded,
-                        stats,
-                    };
-                }
-                Outcome::Cover(w) => w,
-                Outcome::Deferred(reason) => {
-                    stats.reason = match reason {
-                        super::Deferred::Nodes => "nodes",
-                        super::Deferred::Deficit => "gap",
-                        super::Deferred::Dimensions => "dims",
-                        super::Deferred::LightLabels => "light",
-                    };
-                    return Report {
-                        decision: Decision::Unresolved,
-                        stats,
-                    };
-                }
-            }
+        let mut p = if super::LEGACY.get() {
+            prepare(t, goal, 256)
         } else {
-            vec![]
+            crate::tensor_f2::centroid::screen(t, goal, 256)
+        };
+        stats.algebra_ns = timer.elapsed().as_nanos() as u64;
+        // Defer the centroid until direct search fails. Do not retry
+        // the identical quotient or spend the node budget twice.
+        let mut split = super::LEGACY.get();
+        let model = loop {
+            if p.bound > goal {
+                stats.reason = if p.koszul_cut { "koszul" } else { "centroid" };
+                return Report {
+                    decision: Decision::Excluded,
+                    stats,
+                };
+            }
+            if let Some(b) = &p.remaining {
+                let timer = Instant::now();
+                let mut m = DfsMetrics::default();
+                let answer = measured(
+                    &b.tensor,
+                    goal - p.removed.len(),
+                    self.config.nodes - stats.visited,
+                    &mut m,
+                );
+                stats.quotient_ns += timer.elapsed().as_nanos() as u64;
+                stats.visited += m.visited;
+                stats.extra_ns += m.extra_ns;
+                match answer {
+                    Outcome::Excluded => {
+                        stats.reason = "quotient";
+                        return Report {
+                            decision: Decision::Excluded,
+                            stats,
+                        };
+                    }
+                    Outcome::Cover(w) => break w,
+                    Outcome::Deferred(reason) => {
+                        if !split {
+                            let start = Instant::now();
+                            p = crate::tensor_f2::centroid::finish(t, goal, 256, p);
+                            stats.algebra_ns += start.elapsed().as_nanos() as u64;
+                            split = true;
+                            if p.bound > goal || !p.removed.is_empty() || p.remaining.is_none() {
+                                continue;
+                            }
+                        }
+                        stats.reason = match reason {
+                            super::Deferred::Nodes => "nodes",
+                            super::Deferred::Deficit => "gap",
+                            super::Deferred::Dimensions => "dims",
+                            super::Deferred::LightLabels => "light",
+                        };
+                        return Report {
+                            decision: Decision::Unresolved,
+                            stats,
+                        };
+                    }
+                }
+            } else {
+                break vec![];
+            }
         };
         let w = p.restore(t, &model);
         assert!(t.verified(&w) && w.len() <= goal);

@@ -445,6 +445,11 @@ impl Prepared {
 /// Removing a block with a verified decomposition at its own maximum
 /// flattening rank is exact by substitution. Keep other blocks together.
 pub fn prepare(t: &TensorF2, cap: usize, limit: usize) -> Prepared {
+    finish(t, cap, limit, screen(t, cap, limit))
+}
+
+/// Run inexpensive tests without computing the centroid.
+pub(super) fn screen(t: &TensorF2, cap: usize, limit: usize) -> Prepared {
     let mut out = Prepared {
         bound: 0,
         block_count: 0,
@@ -462,9 +467,18 @@ pub fn prepare(t: &TensorF2, cap: usize, limit: usize) -> Prepared {
     }
     if out.bound > cap {
         out.koszul_cut = test.bound > cap && out.koszul_tests > 0;
-        out.remaining = Some(c);
+    }
+    out.remaining = Some(c);
+    out
+}
+
+pub(super) fn finish(t: &TensorF2, cap: usize, limit: usize, mut out: Prepared) -> Prepared {
+    if out.bound > cap {
         return out;
     }
+    let Some(c) = out.remaining.take() else {
+        return out;
+    };
     let split = split_compact(c);
     out.block_count = split.blocks.len();
     let floor = split.lower_bound();
