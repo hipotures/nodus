@@ -1,6 +1,7 @@
 //! Shared low-rank slice scan for the siblings of one substitution.
 //! A child owns the exact image to which its filter applies. No caller
 //! supplies an inferred bound for an unrelated tensor.
+mod weights;
 use super::{
     TensorF2,
     adaptive::{ReductionTree, Report, Span, insert, span_filter, threshold},
@@ -55,12 +56,20 @@ impl Child<'_> {
         self.tensor
     }
     pub fn inspect(&self, tree: &ReductionTree) -> Report {
-        tree.inspect_with(&self.tensor, self.goal, || {
-            self.shared.map_or_else(
-                || span_filter(&self.tensor, self.goal),
-                |(scan, x)| scan.entries[x].span(self.goal),
-            )
-        })
+        tree.inspect_with(
+            &self.tensor,
+            self.goal,
+            || {
+                self.shared.map_or_else(
+                    || span_filter(&self.tensor, self.goal),
+                    |(scan, x)| scan.entries[x].span(self.goal),
+                )
+            },
+            || {
+                self.shared
+                    .is_some_and(|(scan, x)| weights::excludes(scan, x, self.goal))
+            },
+        )
     }
 }
 
@@ -79,6 +88,7 @@ impl Basis {
 struct Entry {
     dim: usize,
     h: usize,
+    extra: Vec<u32>,
 }
 impl Entry {
     fn span(&self, goal: usize) -> Span {
@@ -92,6 +102,10 @@ impl Entry {
 
 struct Scan {
     entries: Vec<Entry>,
+    rows: usize,
+    width: usize,
+    slices: Vec<[u32; 32]>,
+    low: Vec<u32>,
 }
 impl Scan {
     fn new(plan: &Mixed) -> Option<Self> {
@@ -108,13 +122,17 @@ impl Scan {
         if !(4..=11).contains(&b) || c < a.max(b - 1) {
             return None;
         }
-        let mut slices = [[0u32; 32]; 18];
-        for i in 0..a {
-            for j in 0..b {
-                let v = t.bits[if axis == 1 { i * b + j } else { j * a + i }];
-                for k in super::ones(v) {
-                    slices[k][i] |= 1 << j;
-                }
+        let mut slices = vec![[0u32; 32]; c];
+        let mut entries = vec![Entry::default(); 1 << b];
+        let mut low = vec![];
+        for (index, &v) in t.bits.iter().enumerate() {
+            let (i, j) = if axis == 1 {
+                (index / b, index % b)
+            } else {
+                (index % a, index / a)
+            };
+            for k in super::ones(v) {
+                slices[k][i] |= 1 << j;
             }
         }
         let mut common = Basis::default();
@@ -147,6 +165,7 @@ impl Scan {
                 1 => return None, // A nonconcise root needs a separate coordinate map.
                 2 | 4 => {
                     common.add(z);
+                    weights::record(&mut low, z);
                     if size == 2 {
                         lost[space[1] as usize] += 1;
                     }
@@ -155,12 +174,12 @@ impl Scan {
                     for &x in &space[1..] {
                         if (x & mask).count_ones() & 1 == 1 {
                             extras[x as usize].add(z);
+                            weights::record(&mut entries[x as usize].extra, z);
                         }
                     }
                 }
             }
         }
-        let mut entries = vec![Entry::default(); 1 << b];
         for index in 0..plan.branches() {
             let x = plan.kernel(index)? as usize;
             let mut all = common.clone();
@@ -174,12 +193,16 @@ impl Scan {
                 return None;
             }
             let drop = count.ilog2() as usize;
-            entries[x] = Entry {
-                dim: c.checked_sub(drop)?,
-                h: all.rank.checked_sub(drop)?,
-            };
+            entries[x].dim = c.checked_sub(drop)?;
+            entries[x].h = all.rank.checked_sub(drop)?;
         }
-        Some(Self { entries })
+        Some(Self {
+            entries,
+            rows: a,
+            width: b,
+            slices,
+            low,
+        })
     }
 }
 
@@ -244,4 +267,44 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn planted_covers_never_excluded() {
+    let mut seed = 0x8acde729u32;
+    let mut next = |d: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % ((1u32 << d) - 1) + 1
+    };
+    let mut checked = 0;
+    for _ in 0..8 {
+        let mut t = TensorF2::zero([5, 9, 14]);
+        for j in 0..17 {
+            let z = if j < 14 {
+                1u32 << j
+            } else if j == 14 {
+                16383
+            } else {
+                next(14)
+            };
+            t.toggle([next(5), next(9), z]);
+        }
+        let p = Mixed::fixed(&t, &[(1, next(9))]).unwrap();
+        let family = Family::new(&p, 17);
+        for i in 0..p.branches() {
+            let child = family.child(i).unwrap();
+            if let Some((scan, x)) = child.shared {
+                assert!(!matches!(
+                    scan.entries[x].span(17),
+                    Span::Excluded(_) | Span::Flattening
+                ));
+                assert!(!weights::excludes(scan, x, 17));
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 1000);
 }

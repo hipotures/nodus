@@ -141,7 +141,7 @@ impl ReductionTree {
     }
     /// Evaluates a single image. A certificate is expressed in input coordinates.
     pub fn inspect(&self, t: &TensorF2, goal: usize) -> Report {
-        self.inspect_with(t, goal, || span_filter(t, goal))
+        self.inspect_with(t, goal, || span_filter(t, goal), || false)
     }
 
     pub(super) fn inspect_with(
@@ -149,6 +149,7 @@ impl ReductionTree {
         t: &TensorF2,
         goal: usize,
         filter: impl FnOnce() -> Span,
+        weight_cut: impl FnOnce() -> bool,
     ) -> Report {
         let start = Instant::now();
         let span = filter();
@@ -171,6 +172,14 @@ impl ReductionTree {
             };
         }
         let timer = Instant::now();
+        if matches!(span, Span::Reached(_)) && weight_cut() {
+            stats.reason = "quotient";
+            stats.quotient_ns = timer.elapsed().as_nanos() as u64;
+            return Report {
+                decision: Decision::Excluded,
+                stats,
+            };
+        }
         let mut p = if super::LEGACY.get() {
             prepare(t, goal, 256)
         } else {
