@@ -4,7 +4,7 @@ use super::{
     TensorF2, Triple,
     adaptive::{Decision, ReductionTree},
     mixed::{Mixed, project},
-    permute, profile, rank,
+    permute, profile,
     subspace::matrix,
 };
 use crate::tensor_f2::centroid::{Block, concise};
@@ -39,6 +39,44 @@ fn append(mut m: Vec<u32>, kernel: u32, axis: usize, w: &mut Vec<Triple>) {
         term.rotate_right(axis);
         w.push(term);
     }
+}
+
+#[inline]
+fn fits(rows: &[u32], spare: usize) -> bool {
+    if spare == 0 {
+        return rows.iter().all(|&x| x == 0);
+    }
+    if spare == 1 {
+        // A binary line has exactly one nonzero vector.
+        let mut line = 0;
+        for &x in rows {
+            if x != 0 {
+                if line != 0 && x != line {
+                    return false;
+                }
+                line = x;
+            }
+        }
+        return true;
+    }
+    let mut pivots = [0; 32];
+    let mut rank = 0;
+    for &row in rows {
+        let mut x = row;
+        while x != 0 {
+            let pivot = &mut pivots[x.trailing_zeros() as usize];
+            if *pivot == 0 {
+                rank += 1;
+                if rank > spare {
+                    return false;
+                }
+                *pivot = x;
+                break;
+            }
+            x ^= *pivot;
+        }
+    }
+    true
 }
 
 /// Undo the permutation and both support compressions. With quotient terms
@@ -111,7 +149,7 @@ pub fn model(
                 residual[i] ^= term[(axis + 2) % 3];
             }
         }
-        if rank(residual.iter().copied()) <= spare {
+        if fits(&residual, spare) {
             append(residual, kernel, axis, &mut terms);
             assert!(terms.len() <= cap);
             return Lift::Verified(expand(&parent, t, terms));
@@ -180,6 +218,19 @@ pub fn cover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn residual_limits_match_full_rank() {
+        for bits in 0..1u32 << 12 {
+            let rows = [0, 1, 2, 3].map(|i| ((bits >> (3 * i)) & 7).rotate_right(1));
+            let rank = super::super::rank(rows);
+            for spare in 0..=4 {
+                assert_eq!(fits(&rows, spare), rank <= spare);
+            }
+        }
+        assert!(fits(&[], 0));
+        assert!(fits(&[0, u32::MAX, 0, u32::MAX], 1));
+        assert!(!fits(&[1, 2, 3, 4], 2));
+    }
     #[test]
     fn padded_lift_and_invalid_inputs() {
         let mut t = TensorF2::zero([4, 5, 4]);
