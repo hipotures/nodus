@@ -145,9 +145,33 @@ impl Capacity {
     /// Optional pairs (branch index, child table) supply exclusions in a
     /// different mode. As with record(), each exclusion must be established.
     pub fn tight_cut(&self, tree: &ReductionTree, rows: &[(usize, Capacity)]) -> Option<TightCut> {
+        self.enumerate_tight(tree, rows, 3, || false)
+    }
+
+    /// Opt in to the 20,160 ordered bases of a rank-four contraction.
+    /// Cancellation discards the whole partial proof.
+    pub fn tight_cut_extended(
+        &self,
+        tree: &ReductionTree,
+        rows: &[(usize, Capacity)],
+        stop: impl FnMut() -> bool,
+    ) -> Option<TightCut> {
+        self.enumerate_tight(tree, rows, 4, stop)
+    }
+
+    fn enumerate_tight(
+        &self,
+        tree: &ReductionTree,
+        rows: &[(usize, Capacity)],
+        max_rank: usize,
+        mut stop: impl FnMut() -> bool,
+    ) -> Option<TightCut> {
         use crate::tensor_f2::reduce::{mixed::project, ones, pencil::transpose, subspace::matrix};
         let (mask, k, live) = self.active();
-        if !(1..=3).contains(&k) || live.len() != k || live.iter().any(|&v| self.upper(v) != 1) {
+        if !(1..=max_rank).contains(&k)
+            || live.len() != k
+            || live.iter().any(|&v| self.upper(v) != 1)
+        {
             return None;
         }
         let goal = self.cap.checked_sub(k)?;
@@ -187,7 +211,10 @@ impl Capacity {
         };
         let n = span.len() - 1;
         'basis: for mut code in 0..n.pow(k as u32) {
-            let mut vs = [0u32; 3];
+            if code % 64 == 0 && stop() {
+                return None;
+            }
+            let mut vs = [0u32; 4];
             for v in &mut vs[..k] {
                 *v = span[1 + code % n];
                 code /= n;
@@ -196,7 +223,7 @@ impl Capacity {
                 continue;
             }
             cut.bases += 1;
-            let mut ws = [0u32; 3];
+            let mut ws = [0u32; 4];
             for (j, &col) in cols.iter().enumerate() {
                 let bits = (0..1u32 << k).find(|&m| ones(m).fold(0, |s, i| s ^ vs[i]) == col)?;
                 for i in ones(bits) {
@@ -218,17 +245,62 @@ impl Capacity {
             }
             debug_assert_eq!(contraction(&residual, axis, mask), 0);
             cut.residuals += 1;
+            if k == 4
+                && crate::tensor_f2::koszul::residual_k1(
+                    &permute(&residual, order),
+                    mask.trailing_zeros() as usize,
+                    goal,
+                )
+            {
+                continue;
+            }
             let q = concise(&residual)?;
             if tree.inspect(&q.tensor, goal).decision != Decision::Excluded {
                 return None;
             }
         }
-        (cut.bases == [0, 1, 6, 168][k]).then_some(cut)
+        (cut.bases == [0, 1, 6, 168, 20160][k]).then_some(cut)
     }
 }
 #[cfg(test)]
 mod tight_tests {
     use super::*;
+    #[test]
+    fn rank_four_checks_every_basis_and_rejects_partial_proofs() {
+        let tree = ReductionTree {
+            config: Default::default(),
+        };
+        let mut t = TensorF2::zero([5; 3]);
+        for i in 0..5 {
+            t.toggle([1 << i; 3]);
+        }
+        for axis in 0..3 {
+            let plan = Mixed::fixed(&t, &[(axis, 30)]).unwrap();
+            for cap in [4, 5] {
+                let mut table = Capacity::new(&plan, cap).unwrap();
+                for i in 0..plan.branches() {
+                    let g = if plan.kernel(i).unwrap().is_power_of_two() {
+                        cap - 2
+                    } else {
+                        cap - 1
+                    };
+                    assert_eq!(
+                        tree.inspect(&plan.child(i).unwrap(), g).decision,
+                        Decision::Excluded
+                    );
+                    assert!(table.record(&plan, i, g));
+                }
+                assert!(table.tight_cut(&tree, &[]).is_none());
+                assert!(table.tight_cut_extended(&tree, &[], || true).is_none());
+                let proof = table.tight_cut_extended(&tree, &[], || false);
+                if cap == 4 {
+                    assert_eq!(proof.unwrap().bases, 20160);
+                } else {
+                    assert!(proof.is_none());
+                }
+            }
+        }
+    }
     #[test]
     fn exact_bases_and_missing_premises() {
         let tree = ReductionTree {

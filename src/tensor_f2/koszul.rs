@@ -155,6 +155,36 @@ pub(super) fn compact(t: &TensorF2, cap: usize, limit: usize) -> Report {
 mod tests {
     use super::*;
     #[test]
+    fn packed_residual_agrees_with_materialized_k1() {
+        let mut seed = 95931u32;
+        for [m, b, c] in [[2, 3, 4], [5, 9, 14], [4, 6, 32]] {
+            let mut t = TensorF2::zero([m, b, c]);
+            for x in &mut t.bits {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *x = seed >> (32 - c);
+            }
+            let test = Test {
+                order: [0, 2, 1],
+                p: 1,
+                rows: m * (m - 1) / 2 * b,
+                cols: m * c,
+                divisor: m - 1,
+                rank: 0,
+            };
+            let rank = evaluate(&permute(&t, test.order), &test);
+            for omit in 0..=m {
+                let mut padded = t.clone();
+                padded.dims[0] += 1;
+                padded.bits.splice(omit * b..omit * b, vec![0; b]);
+                for goal in 0..=rank / (m - 1) + 1 {
+                    assert_eq!(residual_k1(&padded, omit, goal), rank > goal * (m - 1));
+                }
+            }
+        }
+    }
+    #[test]
     fn simple_divisor() {
         for m in 2..9 {
             for p in 1..m {
@@ -213,4 +243,44 @@ mod tests {
             );
         }
     }
+}
+
+/// K1 with the last mode on the column side. Omit a pivot slice
+/// of the vanishing contraction. The remaining slices give coordinates
+/// on the kernel of the contraction (the omitted coordinate is forced).
+pub(super) fn residual_k1(t: &TensorF2, omit: usize, goal: usize) -> bool {
+    let [a, b, c] = t.dims;
+    let m = a - 1;
+    if m < 2 || m * c > 128 {
+        return false;
+    }
+    let limit = goal.saturating_mul(m - 1);
+    if limit >= (m * c).min(m * (m - 1) / 2 * b) {
+        return false;
+    }
+    let mut pivots = [0u128; 128];
+    let mut rank = 0;
+    for i in 0..m {
+        let x = (i + usize::from(i >= omit)) * b;
+        for j in 0..i {
+            let y = (j + usize::from(j >= omit)) * b;
+            for k in 0..b {
+                let mut row =
+                    ((t.bits[x + k] as u128) << (j * c)) ^ ((t.bits[y + k] as u128) << (i * c));
+                while row != 0 {
+                    let p = &mut pivots[row.trailing_zeros() as usize];
+                    if *p == 0 {
+                        *p = row;
+                        rank += 1;
+                        if rank > limit {
+                            return true;
+                        }
+                        break;
+                    }
+                    row ^= *p;
+                }
+            }
+        }
+    }
+    false
 }
