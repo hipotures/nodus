@@ -4,12 +4,14 @@
 //! satisfies `n[x] <= r - rank(T/<x>)`. For every dual form h the sum of
 //! n[x] over h(x)=1 is at least the matrix rank of T(h). Both inequalities
 //! apply simultaneously, even to quotient bounds from different covers.
+mod residual;
 use super::{
     TensorF2,
     adaptive::{Decision, ReductionTree},
     mixed::Mixed,
     ones, permute, rank,
 };
+pub use residual::SpanCut;
 
 /// Reference to an exclusion of a one-step quotient at the indicated cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

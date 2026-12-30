@@ -185,8 +185,8 @@ pub(super) fn contractions(t: &TensorF2) -> Vec<Row> {
 }
 
 // Orthogonal complement of a span of candidate factors.
-fn annihilator(n: usize, xs: &[u32]) -> Vec<u32> {
-    let mut basis = [0u32; 7];
+pub(super) fn annihilator(n: usize, xs: &[u32]) -> Vec<u32> {
+    let mut basis = [0u32; 32];
     for &v in xs {
         let mut x = v;
         while x != 0 {
