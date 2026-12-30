@@ -1,0 +1,375 @@
+//! Simple matrices grouped by their normal form modulo the slice space.
+//! Reuse storage between calls, but never inference results.
+use super::{Bound, DfsMetrics, add, basis64, normal, ones};
+use std::cell::RefCell;
+
+thread_local! {
+    static STORE: RefCell<Store> = RefCell::default();
+}
+
+#[derive(Default, Clone, Copy)]
+struct Slot {
+    key: u64,
+    offset: u32,
+    len: u16,
+    index: u16,
+}
+#[derive(Default)]
+struct Store {
+    slots: Vec<Slot>,
+    mask: usize,
+    bloom: Vec<u64>,
+    occupied: Vec<usize>,
+    duplicates: Vec<usize>,
+    links: Vec<(u64, u16)>,
+    scratch: Vec<u64>,
+    zero: Vec<u64>,
+    pool: Vec<u64>,
+    choices: Vec<Slot>,
+}
+const NONE: u16 = u16::MAX;
+fn hash(key: u64) -> (usize, usize, u64) {
+    let h = key.wrapping_mul(0x9e3779b97f4a7c15);
+    let h = h ^ (h >> 32);
+    (
+        h as usize,
+        h as usize & 2047,
+        1 << ((h >> 11) & 63) | 1 << ((h >> 17) & 63),
+    )
+}
+impl Store {
+    fn reset(&mut self, capacity: usize) {
+        for i in self.occupied.drain(..) {
+            self.slots[i].key = 0;
+        }
+        let size = (2 * capacity).max(64).next_power_of_two();
+        self.mask = size - 1;
+        if self.slots.len() < size {
+            self.slots.resize(size, Slot::default());
+        }
+        self.bloom.resize(2048, 0);
+        self.bloom.fill(0);
+        self.duplicates.clear();
+        self.links.clear();
+        self.zero.clear();
+        self.pool.clear();
+        self.choices.clear();
+    }
+    fn insert(&mut self, key: u64, word: u64) {
+        // a+b <= 16, hence at most 255^2 simple matrices. A u16
+        // can index every duplicate link, with a separate sentinel.
+        let (h, j, bits) = hash(key);
+        self.bloom[j] |= bits;
+        let mut i = h & self.mask;
+        loop {
+            let slot = &mut self.slots[i];
+            if slot.key == 0 {
+                *slot = Slot {
+                    key,
+                    offset: self.pool.len() as u32,
+                    len: 1,
+                    index: NONE,
+                };
+                self.pool.push(word);
+                self.occupied.push(i);
+                return;
+            }
+            if slot.key == key {
+                if slot.index == NONE {
+                    self.duplicates.push(i);
+                }
+                let next = slot.index;
+                slot.index = self.links.len() as u16;
+                self.links.push((word, next));
+                return;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+    #[inline]
+    fn lookup(&self, key: u64) -> Option<Slot> {
+        let (h, j, bits) = hash(key);
+        if self.bloom[j] & bits != bits {
+            return None;
+        }
+        let mut i = h & self.mask;
+        loop {
+            let s = self.slots[i];
+            if s.key == 0 {
+                return None;
+            }
+            if s.key == key {
+                return Some(s);
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+    fn words(&self, s: Slot) -> &[u64] {
+        let i = s.offset as usize;
+        &self.pool[i..i + s.len as usize]
+    }
+    fn group(&mut self, a: usize, b: usize, l: &[u64; 64], d: usize) {
+        self.reset(((1 << a) - 1) * ((1 << b) - 1));
+        let mut cols = [0; 64];
+        for (i, c) in cols[..a * b].iter_mut().enumerate() {
+            *c = normal(l, 1 << i);
+        }
+        for x in 1u32..1 << a {
+            let step = ones(x).fold(0u64, |z, i| z | (1 << (i * b)));
+            let mut labels = [0; 16];
+            for (j, h) in labels[..b].iter_mut().enumerate() {
+                *h = ones(x).fold(0, |z, i| z ^ cols[i * b + j]);
+            }
+            let (mut q, mut word) = (0, 0);
+            for s in 1usize..1 << b {
+                let j = s.trailing_zeros() as usize;
+                q ^= labels[j];
+                word ^= step << j;
+                if q == 0 {
+                    self.zero.push(word);
+                } else if d != 0 {
+                    self.insert(q, word);
+                }
+            }
+        }
+    }
+    fn prepare(&mut self, zero: [u64; 64], k: usize, d: usize, goal: usize) -> bool {
+        let mut differences = zero;
+        let mut joint = k;
+        // Keep a representative and actual simple matrices whose
+        // differences from it form a basis modulo the zero class.
+        for &i in &self.duplicates {
+            let slot = &mut self.slots[i];
+            let x = self.pool[slot.offset as usize];
+            self.scratch.clear();
+            while slot.index != NONE {
+                let (v, next) = self.links[slot.index as usize];
+                self.scratch.push(v);
+                slot.index = next;
+            }
+            let mut basis = zero;
+            slot.offset = self.pool.len() as u32;
+            self.pool.push(x);
+            for &v in self.scratch.iter().rev() {
+                if add(&mut basis, x ^ v) {
+                    joint += add(&mut differences, x ^ v) as usize;
+                    self.pool.push(v);
+                    slot.len += 1;
+                }
+            }
+            if slot.len > 1 {
+                self.choices.push(*slot);
+            }
+        }
+        let count = (1 << d) - 1;
+        if joint + count < goal {
+            return false;
+        }
+        self.choices
+            .sort_unstable_by_key(|s| std::cmp::Reverse((s.len, s.key)));
+        let top = |p: usize| {
+            k + count
+                + self
+                    .choices
+                    .iter()
+                    .take((1 << p) - 1)
+                    .map(|s| s.len as usize - 1)
+                    .sum::<usize>()
+        };
+        if top(d) < goal {
+            return false;
+        }
+        if top(d - 1) >= goal {
+            let first = self.choices.len();
+            self.choices.extend(
+                self.occupied
+                    .iter()
+                    .map(|&i| self.slots[i])
+                    .filter(|s| s.len == 1),
+            );
+            self.choices[first..].sort_unstable_by_key(|s| s.key);
+        }
+        true
+    }
+}
+
+struct Search<'a> {
+    store: &'a Store,
+    goal: usize,
+    full: usize,
+    sub: [u64; 32],
+    piv: [u64; 64],
+    undo: [u8; 64],
+    len: usize,
+    k: usize,
+    limit: usize,
+    stats: &'a mut DfsMetrics,
+    proof: &'a mut Option<Vec<u64>>,
+}
+impl Search<'_> {
+    fn charge(&mut self) -> bool {
+        if self.stats.visited == self.limit {
+            return false;
+        }
+        if self.stats.visited == 4096 {
+            self.stats.after = Some(std::time::Instant::now());
+        }
+        self.stats.visited += 1;
+        true
+    }
+    fn witness(&mut self) -> Bound {
+        if let Some(out) = self.proof {
+            out.extend_from_slice(&self.store.zero);
+            for &q in &self.sub[1..self.full] {
+                if let Some(s) = self.store.lookup(q) {
+                    out.extend_from_slice(self.store.words(s));
+                }
+            }
+        }
+        Bound::Open
+    }
+    fn push(&mut self, s: Slot) {
+        for &word in self.store.words(s) {
+            let mut v = word;
+            while v != 0 {
+                let i = v.trailing_zeros() as usize;
+                if self.piv[i] == 0 {
+                    self.piv[i] = v;
+                    self.undo[self.len] = i as u8;
+                    self.len += 1;
+                    break;
+                }
+                v ^= self.piv[i];
+            }
+        }
+    }
+    fn visit(&mut self, old: usize, start: usize) -> Bound {
+        let leaf = 2 * old == self.full;
+        let current = self.k + self.len;
+        for i in start..self.store.choices.len() {
+            let s = self.store.choices[i];
+            if current + (self.full - old) * usize::from(s.len) < self.goal {
+                break;
+            }
+            if self.sub[..old].contains(&s.key) {
+                continue;
+            }
+            if !self.charge() {
+                return Bound::Limit;
+            }
+            let mut hits = [Slot::default(); 16];
+            hits[0] = s;
+            let mut n = 1;
+            let mut upper = current + usize::from(s.len);
+            self.sub[old] = s.key;
+            for j in 1..old {
+                let q = s.key ^ self.sub[j];
+                self.sub[old + j] = q;
+                if let Some(h) = self.store.lookup(q) {
+                    hits[n] = h;
+                    n += 1;
+                    upper += usize::from(h.len);
+                }
+            }
+            if leaf && upper < self.goal {
+                continue;
+            }
+            // The new representative lies outside the previous quotient span.
+            if leaf && current + 1 >= self.goal {
+                return self.witness();
+            }
+            let saved = self.len;
+            for &hit in &hits[..n] {
+                self.push(hit);
+            }
+            if leaf {
+                if self.k + self.len >= self.goal {
+                    return self.witness();
+                }
+            } else {
+                let result = self.visit(2 * old, i + 1);
+                if result != Bound::Excluded {
+                    return result;
+                }
+            }
+            // Insertion writes to exactly one previously empty pivot.
+            for &j in &self.undo[saved..self.len] {
+                self.piv[j as usize] = 0;
+            }
+            self.len = saved;
+        }
+        Bound::Excluded
+    }
+}
+
+// A cover can be extended to dimension goal by adjoining simple matrices.
+// Its quotient by the slice space has 2^d classes and an occupied basis.
+pub(super) fn search(
+    dims: [usize; 3],
+    l: &[u64; 64],
+    d: usize,
+    goal: usize,
+    limit: usize,
+    stats: &mut DfsMetrics,
+    proof: &mut Option<Vec<u64>>,
+) -> Bound {
+    STORE.with_borrow_mut(|store| {
+        store.group(dims[0], dims[1], l, d);
+        let (piv, k) = basis64(&store.zero);
+        if d == 0 {
+            if k < goal {
+                return Bound::Excluded;
+            }
+            if let Some(out) = proof {
+                out.extend_from_slice(&store.zero);
+            }
+            return Bound::Open;
+        }
+        if !store.prepare(piv, k, d, goal) {
+            return Bound::Excluded;
+        }
+        let mut search = Search {
+            store,
+            goal,
+            full: 1 << d,
+            sub: [0; 32],
+            piv,
+            undo: [0; 64],
+            len: 0,
+            k,
+            limit,
+            stats,
+            proof,
+        };
+        if !search.charge() {
+            return Bound::Limit;
+        }
+        search.visit(1, 0)
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    #[test]
+    fn sorted_tail_and_reused_storage() {
+        let t = TensorF2 {
+            dims: [3, 3, 1],
+            bits: vec![0, 0, 1, 0, 1, 0, 1, 0, 0],
+        };
+        for _ in 0..2 {
+            let mut stats = DfsMetrics::default();
+            assert!(matches!(
+                measured(&t, 3, 244, &mut stats),
+                Outcome::Deferred(Deferred::Nodes)
+            ));
+            assert_eq!(stats.visited, 244);
+            assert!(matches!(
+                measured(&t, 3, 245, &mut stats),
+                Outcome::Cover(_)
+            ));
+            assert_eq!(stats.visited, 245);
+            let u = TensorF2::zero([8, 8, 1]);
+            assert_eq!(quotient(&u, 1, 2), Bound::Open);
+        }
+    }
+}
