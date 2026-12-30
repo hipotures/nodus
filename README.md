@@ -89,6 +89,14 @@ For a slice space L of dimension d and target r, let H span the elements of L of
 
 The quotient traversal records the work after node 4096 in the same pass. Elapsed time helps price future budgets. SAT symmetry discovery separately uses deterministic node and attempt limits, with stable tie breaking.
 
+### Multiplicity cuts across one-step covers
+
+[Capacity](src/tensor_f2/reduce/capacity.rs) is a separate inference for unrestricted rank. Start with `Capacity::new(&plan, r)` for a single substitution in a compact mode of dimension 2 through 16. For every proven exclusion at cap g call `record(&plan, index, g)`. A branch with kernel x kills every term carrying x, so its exclusion limits the multiplicity to r − g − 1. Only the strongest bound for x matters. Plans must share the same compact tensor and axis. Omit unknowns, local models and restricted searches.
+
+Call `inspect(&tree, budget)` to spend up to budget extra child checks, or `refine` with a custom exclusion oracle. The reducer chooses a contraction h from the span of recorded masks. Its rank k requires at least k active terms. If allowing at most m − 1 copies of each active vector cannot supply k terms, at least one must occur m times. Test its quotient at r − m. Every returned cut lists the exact child premises. Use `Cut::check` with a verifier for those premises. This checks the arithmetic and branch identities, without certifying the child solver itself. Failure to derive a cut leaves the parent open.
+
+`Mixed::first` and `Mixed::second` recover nested one-step plans without sorting the intermediate coordinates. In a two-step cover, a second-stage proof belongs to its particular first-stage child. It can supply a first-stage exclusion only at the cap it actually proves.
+
 ## AMD Ryzen 9 7950X3D: CCD0 / CCD1 Pinning
 
 Nodus targets dual-CCD AMD Ryzen 7950X3D servers, where the two 8-core chiplets share one NUMA node (`node0`) but have asymmetric L3 cache and frequency characteristics:

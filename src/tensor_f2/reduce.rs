@@ -366,6 +366,7 @@ fn normal(b: &[u64; 64], mut x: u64) -> u64 {
     rem
 }
 pub mod adaptive;
+pub mod capacity;
 pub mod mixed;
 
 #[derive(Default, Debug)]
@@ -765,6 +766,7 @@ mod tests {
             for i in 0..4 {
                 t.bits[i] = ((x >> (2 * i)) & 3) as u32
             }
+            capacity::tests::oracle(&t, r);
             for cap in 0..=4 {
                 let b = quotient(&t, cap, 2000);
                 match diagnose(&t, cap, 2000) {
@@ -1227,6 +1229,7 @@ mod extended_oracle {
                 dims: [2, 3, 2],
                 bits: (0..6).map(|j| ((i >> (2 * j)) & 3) as u32).collect(),
             };
+            capacity::tests::oracle(&t, d);
             for cap in d.saturating_sub(1)..=5 {
                 match diagnose(&t, cap, 4096) {
                     Outcome::Cover(w) => assert!(d <= cap && w.len() <= cap && t.verified(&w)),

@@ -1,11 +1,11 @@
 //! Sequential graph projections. A search over a sampled subset is only a
-//! diagnostic. Parent exclusion requires the entire Cartesian product.
+//! diagnostic. Exclusion by ordinary coverage requires the full product.
 use super::{TensorF2, directions, independent, permute};
 use crate::tensor_f2::centroid::{concise, transform};
 
 #[derive(Debug, Clone)]
 pub struct Mixed {
-    root: TensorF2,
+    pub(super) root: TensorF2,
     // (original mode, preferred dual coordinate, nominal image width)
     stages: Vec<(usize, u32, usize)>,
     size: usize,
@@ -48,8 +48,59 @@ impl Mixed {
             size,
         })
     }
+    /// Kernel in the compact input coordinates of a single substitution.
+    pub fn kernel(&self, index: usize) -> Option<u32> {
+        let &[(_, h, _)] = self.stages() else {
+            return None;
+        };
+        if index >= self.size {
+            return None;
+        }
+        let pivot = 1u32 << h.trailing_zeros();
+        let low = pivot - 1;
+        let i = index as u32;
+        let x = (i & low) | ((i & !low) << 1);
+        Some(if (x & h).count_ones() & 1 == 0 {
+            x | pivot
+        } else {
+            x
+        })
+    }
+
+    /// First substitution, before any sorting of the intermediate axes.
+    pub fn first(&self) -> Option<Self> {
+        let &(axis, h, _) = self.stages.first()?;
+        Self::fixed(&self.root, &[(axis, h)])
+    }
+
+    /// Actual second cover of a two-step plan at first index i. Branch j
+    /// corresponds to i + first.branches() * j. Redundant high bits vanish.
+    pub fn second(&self, i: usize) -> Option<Self> {
+        let &[_, (axis, h, _)] = self.stages() else {
+            return None;
+        };
+        let first = self.first()?;
+        if i >= first.branches() {
+            return None;
+        }
+        let t = first.compact_image(i)?;
+        let mask = if u64::from(h) < 1u64 << t.dims[axis] {
+            h
+        } else {
+            1
+        };
+        Self::fixed(&t, &[(axis, mask)])
+    }
+
     /// Return the permutation as well, so recursion can address the same mode.
-    pub fn image(&self, mut index: usize) -> Option<(TensorF2, [usize; 3])> {
+    pub fn image(&self, index: usize) -> Option<(TensorF2, [usize; 3])> {
+        let t = self.compact_image(index)?;
+        let mut order = [0, 1, 2];
+        order.sort_by_key(|&a| t.dims[a]);
+        Some((permute(&t, order), order))
+    }
+
+    fn compact_image(&self, mut index: usize) -> Option<TensorF2> {
         assert!(index < self.size);
         let mut t = self.root.clone();
         for &(axis, preferred, bits) in &self.stages {
@@ -81,9 +132,7 @@ impl Mixed {
             assert_eq!(independent(&u, axis).len(), n - 1);
             t = concise(&u)?.tensor;
         }
-        let mut order = [0, 1, 2];
-        order.sort_by_key(|&a| t.dims[a]);
-        Some((permute(&t, order), order))
+        Some(t)
     }
 }
 
