@@ -292,3 +292,94 @@ mod tests {
         }
     }
 }
+
+/// Rank complete two-mode plans using a deterministic sample of the actual
+/// reducer. All pilots are discarded. No decision or bound is imported.
+/// Prefer high inner contraction ranks when the unresolved counts are close.
+pub fn pilot_pair(
+    t: &TensorF2,
+    axes: [usize; 2],
+    cap: usize,
+    tree: &super::adaptive::ReductionTree,
+    pilots: usize,
+) -> Option<Mixed> {
+    let [a, b] = axes;
+    let goal = cap.checked_sub(2)?;
+    if a == b || pilots == 0 {
+        return None;
+    }
+    let t = concise(t)?.tensor;
+    for i in axes {
+        if !(2..=16).contains(t.dims.get(i)?) {
+            return None;
+        }
+    }
+    let dirs = directions(&t, 16);
+    let mut plans = vec![];
+    if let Some(old) = discover(&t, cap, 2, 4) {
+        if old.stages.iter().all(|s| axes.contains(&s.0)) {
+            plans.push(old);
+        }
+    }
+    for [outer, inner] in [axes, [b, a]] {
+        for which in 0..3 {
+            let mask = |i: usize| match which {
+                0 => 1,
+                1 => 1 << (t.dims[i] - 1),
+                _ => dirs.iter().find(|e| e.0 == i).map_or(1, |e| e.1),
+            };
+            let p = Mixed::fixed(&t, &[(outer, mask(outer)), (inner, mask(inner))])?;
+            if !plans.iter().any(|q| q.stages == p.stages) {
+                plans.push(p);
+            }
+        }
+    }
+    plans.into_iter().min_by_key(|p| {
+        let mut missed = 0;
+        let mut work = 0;
+        let mut slack = 0u64;
+        let first = p.first().unwrap();
+        let count = pilots.min(64).min(p.size);
+        for j in 0..count {
+            let id = sample_index(p.size, j, 0xb7d3);
+            let Some(u) = p.child(id) else {
+                missed += 1;
+                continue;
+            };
+            let result = tree.inspect(&u, goal);
+            work += result.stats.visited as u128;
+            if result.decision != super::adaptive::Decision::Excluded {
+                missed += 1;
+                let next = p.second(id % first.size).unwrap();
+                let (axis, h, _) = next.stages[0];
+                let oriented = permute(&next.root, [axis, (axis + 1) % 3, (axis + 2) % 3]);
+                let k = super::rank(super::subspace::matrix(&oriented, h));
+                slack += 1024 * next.size as u64 / k.max(1) as u64;
+            }
+        }
+        // Ignore small pilot fluctuations within a two-count bucket.
+        (missed / 2, slack, missed, work)
+    })
+}
+#[cfg(test)]
+mod pilot_tests {
+    use super::*;
+    #[test]
+    fn ranking_keeps_complete_covers() {
+        let mut t = TensorF2::zero([4, 5, 4]);
+        for i in 0..4 {
+            t.toggle([1 << i, (1 << i) | 16, 1 << i]);
+        }
+        let tree = super::super::adaptive::ReductionTree {
+            config: Default::default(),
+        };
+        let p = pilot_pair(&t, [0, 1], 4, &tree, 16).unwrap();
+        assert_eq!(p.branches(), 64);
+        assert!(p.stages[0].0 != p.stages[1].0);
+        assert_eq!(
+            p.stages,
+            pilot_pair(&t, [0, 1], 4, &tree, 16).unwrap().stages
+        );
+        assert!((0..64).filter_map(|i|p.child(i)).any(|u|tree.inspect(&u,2).decision!=super::super::adaptive::Decision::Excluded));
+    }
+}
