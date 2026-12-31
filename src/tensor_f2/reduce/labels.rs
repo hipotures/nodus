@@ -4,6 +4,7 @@ use super::{Bound, DfsMetrics, add, basis64, ones};
 use std::cell::RefCell;
 
 thread_local! {
+    static COSETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STORE: RefCell<Store> = RefCell::default();
 }
 
@@ -28,6 +29,7 @@ struct Store {
     choices: Vec<Slot>,
     prefix: Vec<usize>,
     include_singletons: bool,
+    heavy: usize,
 }
 const NONE: u16 = u16::MAX;
 const TABLE_BITS: usize = 18;
@@ -193,6 +195,7 @@ impl Store {
         if top(d) < goal {
             return false;
         }
+        self.heavy = self.choices.len();
         self.include_singletons = top(d - 1) >= goal;
         if self.include_singletons {
             let first = self.choices.len();
@@ -278,10 +281,45 @@ impl Search<'_> {
             }
         }
     }
+    // The current rank includes the zero class and *all* occupied
+    // labels in H, even singletons. A completion adds at most one
+    // representative per outside label. Extra contributions must fit
+    // in the largest |W/H|-1 cosets of H in the fixed greedy suffix.
+    fn insufficient_cosets(&self, old: usize, start: usize, current: usize) -> bool {
+        let end = self.store.heavy;
+        let need = self.goal.saturating_sub(current + self.full - old);
+        if need == 0 || start >= end || end - start > 192 || old == 1 {
+            return false;
+        }
+        let mut pairs = [(0u64, 0usize); 192];
+        let mut n = 0;
+        for s in &self.store.choices[start..end] {
+            let key = self.sub[..old].iter().map(|h| h ^ s.key).min().unwrap();
+            if key != 0 {
+                pairs[n] = (key, usize::from(s.len) - 1);
+                n += 1;
+            }
+        }
+        pairs[..n].sort_unstable();
+        let mut sums = [0usize; 192];
+        let mut count = 0;
+        for group in pairs[..n].chunk_by(|a, b| a.0 == b.0) {
+            sums[count] = group.iter().map(|x| x.1).sum();
+            count += 1;
+        }
+        let take = self.full / old - 1;
+        if count > take {
+            sums[..count].select_nth_unstable_by(take, |a, b| b.cmp(a));
+        }
+        sums[..take.min(count)].iter().sum::<usize>() < need
+    }
     fn visit(&mut self, old: usize, start: usize) -> Bound {
         let leaf = 2 * old == self.full;
         let current = self.k + self.len;
         let canonical = !self.store.prefix.is_empty();
+        if canonical && !leaf && COSETS.get() && self.insufficient_cosets(old, start, current) {
+            return Bound::Excluded;
+        }
         'choice: for i in start..self.store.choices.len() {
             let s = self.store.choices[i];
             let possible = if canonical {
@@ -553,5 +591,20 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+// Opt in only at the new proof boundary. Earlier checkpoints must
+// reproduce their historical node counts and decisions.
+impl super::adaptive::ReductionTree {
+    pub fn inspect_cosets(&self, t: &super::TensorF2, goal: usize) -> super::adaptive::Report {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                COSETS.set(self.0)
+            }
+        }
+        let _reset = Reset(COSETS.replace(true));
+        self.inspect(t, goal)
     }
 }
