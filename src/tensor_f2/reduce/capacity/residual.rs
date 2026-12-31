@@ -37,6 +37,19 @@ impl Capacity {
     /// lie in span(live), even if some occur repeatedly. Killing the whole
     /// span therefore leaves at most cap - rank(T(h)) terms.
     pub fn span_cut(&self, tree: &ReductionTree, cover: bool) -> Option<SpanCut> {
+        self.span_cut_until(tree, cover, || false)
+    }
+
+    /// Check cancellation before starting another quotient search.
+    pub fn span_cut_until(
+        &self,
+        tree: &ReductionTree,
+        cover: bool,
+        mut stop: impl FnMut() -> bool,
+    ) -> Option<SpanCut> {
+        if stop() {
+            return None;
+        }
         let (mask, k, live) = self.active();
         let goal = self.cap.checked_sub(k)?;
         let n = self.root.dims[self.axis];
@@ -84,10 +97,15 @@ impl Capacity {
                 .collect::<Vec<_>>();
             masks.sort_unstable();
             for (_, h) in masks.into_iter().take(3) {
+                if stop() {
+                    return None;
+                }
                 let plan = Mixed::fixed(&q, &[(axis, h)])?;
                 if (0..plan.branches()).all(|i| {
-                    plan.child(i)
-                        .is_some_and(|t| tree.inspect(&t, goal - 1).decision == Decision::Excluded)
+                    !stop()
+                        && plan.child(i).is_some_and(|t| {
+                            tree.inspect(&t, goal - 1).decision == Decision::Excluded
+                        })
                 }) {
                     cut.cover = Some((axis, h));
                     return Some(cut);
@@ -145,7 +163,17 @@ impl Capacity {
     /// Optional pairs (branch index, child table) supply exclusions in a
     /// different mode. As with record(), each exclusion must be established.
     pub fn tight_cut(&self, tree: &ReductionTree, rows: &[(usize, Capacity)]) -> Option<TightCut> {
-        self.enumerate_tight(tree, rows, 3, || false)
+        self.tight_cut_until(tree, rows, || false)
+    }
+
+    /// Same rank limit as tight_cut, with cooperative cancellation.
+    pub fn tight_cut_until(
+        &self,
+        tree: &ReductionTree,
+        rows: &[(usize, Capacity)],
+        stop: impl FnMut() -> bool,
+    ) -> Option<TightCut> {
+        self.enumerate_tight(tree, rows, 3, stop)
     }
 
     /// Opt in to the 20,160 ordered bases of a rank-four contraction.
@@ -211,7 +239,7 @@ impl Capacity {
         };
         let n = span.len() - 1;
         'basis: for mut code in 0..n.pow(k as u32) {
-            if code % 64 == 0 && stop() {
+            if stop() {
                 return None;
             }
             let mut vs = [0u32; 4];
@@ -259,7 +287,7 @@ impl Capacity {
                 return None;
             }
         }
-        (cut.bases == [0, 1, 6, 168, 20160][k]).then_some(cut)
+        (!stop() && cut.bases == [0, 1, 6, 168, 20160][k]).then_some(cut)
     }
 }
 #[cfg(test)]
@@ -326,6 +354,15 @@ mod tight_tests {
                     );
                     assert!(c.record(&p, i, g));
                 }
+                let mut calls = 0;
+                assert!(
+                    c.tight_cut_until(&tree, &[], || {
+                        calls += 1;
+                        calls > 30
+                    })
+                    .is_none()
+                );
+                assert!(c.span_cut_until(&tree, true, || true).is_none());
                 let proof = c.tight_cut(&tree, &[]);
                 if cap == 4 {
                     assert!(proof.is_none());

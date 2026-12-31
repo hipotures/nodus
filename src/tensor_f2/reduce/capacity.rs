@@ -92,6 +92,7 @@ fn hits(mask: u32, x: u32) -> bool {
 
 /// Local to one concise tensor, axis and cap. At most 16 coordinates and
 /// 256 candidate forms. The latter limit only affects pivot selection.
+#[derive(Clone)]
 pub struct Capacity {
     root: TensorF2,
     axis: usize,
