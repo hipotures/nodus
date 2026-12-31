@@ -56,11 +56,50 @@ impl Side {
         })
     }
 
+    // Rank one alone does not force a unique term. The opposite mask must
+    // also have total multiplicity at most one. Over F2 each nonzero
+    // column is then the same factor u, and its positions determine w.
+    fn forced_one(&self, other: &Self, closed: impl Fn(usize, usize) -> bool) -> Option<CrossCut> {
+        if self.k != 1 || other.upper.iter().sum::<usize>() != 1 {
+            return None;
+        }
+        let j = other.upper.iter().position(|&n| n == 1)?;
+        let u = self.cols.iter().copied().find(|&v| v != 0)?;
+        let active = hits(self.mask, u);
+        let mut available = 0;
+        for (i, &x) in self.keys.iter().enumerate() {
+            let count = if active && x == u {
+                let Some(rest) = self.upper[i].checked_sub(1) else {
+                    return self.conflict("forbidden_factor", 1, 0);
+                };
+                rest
+            } else {
+                self.upper[i]
+            };
+            // Only distinct terms need an open edge. Test this after
+            // removing the unique summand from the count.
+            if !closed(i, j) {
+                available += count;
+            }
+        }
+        let required = rank(other.cols.iter().zip(&self.cols).map(|(&v, &w)| {
+            if active && w != 0 {
+                v ^ other.keys[j]
+            } else {
+                v
+            }
+        }));
+        self.conflict("forced_residual", required, available)
+    }
+
     fn propagate(
         &mut self,
         other: &Self,
         closed: impl Fn(usize, usize) -> bool,
     ) -> Result<bool, CrossCut> {
+        if let Some(c) = self.forced_one(other, &closed) {
+            return Err(c);
+        }
         let mut changed = false;
         let mut unforced = 0;
         for i in 0..self.keys.len() {
@@ -215,6 +254,38 @@ impl Mixed {
 mod tests {
     use super::*;
     use crate::tensor_f2::TensorF2;
+    #[test]
+    fn unique_term_respects_zero_capacity_and_inactive_factors() {
+        let mut a = Side {
+            axis: 0,
+            mask: 1,
+            keys: vec![1, 3],
+            upper: vec![0, 1],
+            cols: vec![1, 0],
+            k: 1,
+        };
+        let mut b = Side {
+            axis: 1,
+            mask: 1,
+            keys: vec![1, 3],
+            upper: vec![1, 0],
+            cols: vec![1, 0],
+            k: 1,
+        };
+        assert_eq!(
+            a.forced_one(&b, |_, _| false).unwrap().rule,
+            "forbidden_factor"
+        );
+        b.upper[1] = 1;
+        assert_eq!(a.forced_one(&b, |_, _| false), None);
+        b.upper[1] = 0;
+        a.cols[0] = 2;
+        assert_eq!(a.forced_one(&b, |_, _| false), None);
+        a.cols[0] = 1;
+        a.upper[0] = 1;
+        assert_eq!(a.forced_one(&b, |_, _| true), None);
+    }
+
     #[test]
     fn negative_room_is_not_a_zero_capacity() {
         assert_eq!(residual_room(20, 2, 19), None);
