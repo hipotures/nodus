@@ -1,11 +1,21 @@
-//! Count nonsingleton simple-matrix classes without generating the full
-//! pool. Only complete rank-two lists on a rank-one-free space qualify.
+//! Bound the span of simple matrices by exact within-class differences.
+//! A cover of length at most goal extends to goal independent simple
+//! matrices when goal <= a*b. Its image modulo L then has dimension d.
+//! Only a complete list of projected slices of rank at most two suffices.
+#[cfg(test)]
+use super::super::{basis64, normal};
 use super::{
-    super::{basis64, normal, ones},
+    super::{add, ones},
     Scan,
 };
+use std::cell::RefCell;
 
 const MAX_LOW: usize = 256;
+// Each of the two capped inputs yields at most three labels per matrix.
+const HT_SIZE: usize = 8192;
+const HT_MASK: usize = HT_SIZE - 1;
+const NONE: u32 = u32::MAX;
+const _: () = assert!(6 * MAX_LOW < HT_SIZE);
 
 // Retain an overflow marker. Truncation must never supply an exclusion.
 pub(super) fn record(list: &mut Vec<u32>, z: u32) {
@@ -14,17 +24,208 @@ pub(super) fn record(list: &mut Vec<u32>, z: u32) {
     }
 }
 
+fn outer(x: u32, y: u64, b: usize) -> u64 {
+    ones(x).fold(0, |w, i| w | (y << (i * b)))
+}
+
+#[derive(Clone, Copy)]
+struct Group {
+    lbl: u64,
+    rep: u64,
+    first_cz: u32,
+    head: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Heavy {
+    w: usize,
+    lbl: u64,
+    rep: u64,
+    start: usize,
+    len: usize,
+}
+
+struct T1cScratch {
+    s2: Vec<(u32, u64)>,
+    groups: Vec<Group>,
+    links: Vec<(u32, u32)>,
+    heavy: Vec<Heavy>,
+    diffs: Vec<u32>,
+    ht_keys: Vec<u64>,
+    ht_vals: Vec<u32>,
+    ht_gen: Vec<u32>,
+    epoch: u32,
+}
+
+impl Default for T1cScratch {
+    fn default() -> Self {
+        Self {
+            s2: Vec::new(),
+            groups: Vec::new(),
+            links: Vec::new(),
+            heavy: Vec::new(),
+            diffs: Vec::new(),
+            ht_keys: vec![0; HT_SIZE],
+            ht_vals: vec![0; HT_SIZE],
+            ht_gen: vec![0; HT_SIZE],
+            epoch: 0,
+        }
+    }
+}
+
+impl T1cScratch {
+    #[inline(always)]
+    fn bump_gen(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.ht_gen.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    #[inline(always)]
+    fn ht_find(&self, key: u64) -> Option<usize> {
+        let mut slot = ((key.wrapping_mul(0x9e3779b97f4a7c15)) >> (64 - 13)) as usize;
+        let epoch = self.epoch;
+        loop {
+            if self.ht_gen[slot] != epoch {
+                return None;
+            }
+            if self.ht_keys[slot] == key {
+                return Some(self.ht_vals[slot] as usize);
+            }
+            slot = (slot + 1) & HT_MASK;
+        }
+    }
+
+    #[inline(always)]
+    fn ht_insert(&mut self, key: u64, val: u32) {
+        let mut slot = ((key.wrapping_mul(0x9e3779b97f4a7c15)) >> (64 - 13)) as usize;
+        let epoch = self.epoch;
+        loop {
+            if self.ht_gen[slot] != epoch {
+                self.ht_gen[slot] = epoch;
+                self.ht_keys[slot] = key;
+                self.ht_vals[slot] = val;
+                return;
+            }
+            slot = (slot + 1) & HT_MASK;
+        }
+    }
+
+    #[inline(always)]
+    fn ht_get_or_insert_group(&mut self, lbl: u64, rep: u64, cz: u32) {
+        let mut slot = ((lbl.wrapping_mul(0x9e3779b97f4a7c15)) >> (64 - 13)) as usize;
+        let epoch = self.epoch;
+        loop {
+            if self.ht_gen[slot] != epoch {
+                let id = self.groups.len() as u32;
+                self.ht_gen[slot] = epoch;
+                self.ht_keys[slot] = lbl;
+                self.ht_vals[slot] = id;
+                self.groups.push(Group {
+                    lbl,
+                    rep,
+                    first_cz: cz,
+                    head: NONE,
+                });
+                return;
+            }
+            if self.ht_keys[slot] == lbl {
+                let g = &mut self.groups[self.ht_vals[slot] as usize];
+                let next = g.head;
+                g.head = self.links.len() as u32;
+                self.links.push((cz, next));
+                return;
+            }
+            slot = (slot + 1) & HT_MASK;
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<T1cScratch> = RefCell::default();
+}
+
+#[inline(always)]
+fn add32(b: &mut [u32; 18], mut x: u32) -> bool {
+    while x != 0 {
+        let i = x.trailing_zeros() as usize;
+        if b[i] == 0 {
+            b[i] = x;
+            return true;
+        }
+        x ^= b[i];
+    }
+    false
+}
+
+#[inline(always)]
+fn add32_undo(b: &mut [u32; 18], undo: &mut [u8; 18], n_undo: &mut usize, mut x: u32) -> bool {
+    while x != 0 {
+        let i = x.trailing_zeros() as usize;
+        if b[i] == 0 {
+            b[i] = x;
+            undo[*n_undo] = i as u8;
+            *n_undo += 1;
+            return true;
+        }
+        x ^= b[i];
+    }
+    false
+}
+
+#[inline(always)]
+fn is_in_span32(b: &[u32; 18], mut x: u32) -> bool {
+    while x != 0 {
+        let i = x.trailing_zeros() as usize;
+        if b[i] == 0 {
+            return false;
+        }
+        x ^= b[i];
+    }
+    true
+}
+
+#[inline(always)]
+fn outer_lbl(cols: &[u64; 64], x: u32, y: u64, b: usize) -> u64 {
+    let mut lbl = 0u64;
+    let mut xm = x;
+    while xm != 0 {
+        let base = (xm.trailing_zeros() as usize) * b;
+        xm &= xm - 1;
+        let mut ym = y;
+        while ym != 0 {
+            let j = ym.trailing_zeros() as usize;
+            ym &= ym - 1;
+            lbl ^= cols[base + j];
+        }
+    }
+    lbl
+}
+
+#[inline(always)]
+fn eval_coord(piv_orig: &[u64; 18], mut cz: u32) -> u64 {
+    let mut m = 0u64;
+    while cz != 0 {
+        let k = cz.trailing_zeros() as usize;
+        cz &= cz - 1;
+        m ^= piv_orig[k];
+    }
+    m
+}
+
 pub(super) fn excludes(scan: &Scan, x: usize, goal: usize) -> bool {
     let entry = &scan.entries[x];
     let (a, b) = (scan.rows, scan.width - 1);
     let Some(d) = goal.checked_sub(entry.dim) else {
         return false;
     };
-    if !(1..=5).contains(&d)
-        || entry.dim != scan.slices.len()
+    if d > 5
         || a * b > 64
         || goal > a * b
-        || scan.low.len() + entry.extra.len() > MAX_LOW
+        || scan.low.len() > MAX_LOW
+        || entry.extra.len() > MAX_LOW
     {
         return false;
     }
@@ -48,29 +249,389 @@ pub(super) fn excludes(scan: &Scan, x: usize, goal: usize) -> bool {
             *m |= u64::from(row) << (b * i);
         }
     }
-    let (space, dim) = basis64(&projected);
+    // Build space basis + exact coordinate mapping into F_2^dim (dim <= 18).
+    let mut space = [0u64; 64];
+    let mut space_coord = [0u32; 64];
+    let mut piv_orig = [0u64; 18];
+    let mut coord = [0u32; 18];
+    let mut dim = 0usize;
+    for k in 0..scan.slices.len() {
+        let orig = projected[k];
+        let mut v = orig;
+        let mut track = 0u32;
+        while v != 0 {
+            let i = v.trailing_zeros() as usize;
+            if space[i] == 0 {
+                let bit = 1u32 << dim;
+                space[i] = v;
+                space_coord[i] = track ^ bit;
+                piv_orig[dim] = orig;
+                coord[k] = bit;
+                dim += 1;
+                track = u32::MAX;
+                break;
+            }
+            v ^= space[i];
+            track ^= space_coord[i];
+        }
+        if track != u32::MAX {
+            coord[k] = track;
+        }
+    }
     if dim != entry.dim {
         return false;
     }
-    let matrices = scan
-        .low
-        .iter()
-        .chain(&entry.extra)
-        .map(|&z| ones(z).fold(0u64, |m, k| m ^ projected[k]));
-    let Some(weights) = classes(a, b, &space, matrices) else {
-        return false;
-    };
-    insufficient(&weights, d, goal - slots, 256)
-}
-
-fn outer(x: u32, y: u64, b: usize) -> u64 {
-    ones(x).fold(0, |w, i| w | (y << (i * b)))
+    let row_mask = (1u64 << b) - 1;
+    let mut z_bas = [0u32; 18];
+    let mut k_dim = 0usize;
+    SCRATCH.with_borrow_mut(|sc| {
+        sc.s2.clear();
+        for &z in scan.low.iter().chain(&entry.extra) {
+            let mut cz = 0u32;
+            let mut m = 0u64;
+            let mut tz = z;
+            while tz != 0 {
+                let k = tz.trailing_zeros() as usize;
+                tz &= tz - 1;
+                cz ^= coord[k];
+                m ^= projected[k];
+            }
+            if cz == 0 {
+                continue;
+            }
+            let mut p = 0u64;
+            let mut is_r1 = true;
+            for i in 0..a {
+                let row = (m >> (b * i)) & row_mask;
+                if row != 0 {
+                    if p == 0 {
+                        p = row;
+                    } else if row != p {
+                        is_r1 = false;
+                        break;
+                    }
+                }
+            }
+            if is_r1 {
+                if add32(&mut z_bas, cz) {
+                    k_dim += 1;
+                }
+            } else {
+                sc.s2.push((cz, m));
+            }
+        }
+        if d == 0 {
+            return k_dim < goal;
+        }
+        let need = goal - slots;
+        if k_dim >= need {
+            return false;
+        }
+        let need_ex = need - k_dim;
+        // Back-substitute `space` into `cols` so quotient labels take ~4-6 XORs.
+        let mut cols = [0u64; 64];
+        let ab = a * b;
+        for i in (0..ab).rev() {
+            let mut value = 1u64 << i;
+            if space[i] != 0 {
+                let mut tail = space[i] ^ value;
+                value = 0;
+                while tail != 0 {
+                    value ^= cols[tail.trailing_zeros() as usize];
+                    tail &= tail - 1;
+                }
+            }
+            cols[i] = value;
+        }
+        sc.bump_gen();
+        sc.groups.clear();
+        sc.links.clear();
+        for si in 0..sc.s2.len() {
+            let (cz, m) = sc.s2[si];
+            if is_in_span32(&z_bas, cz) {
+                continue;
+            }
+            let (mut u, mut v, mut p, mut q) = (0u32, 0u32, 0u64, 0u64);
+            for i in 0..a {
+                let row = (m >> (b * i)) & row_mask;
+                if row == 0 {
+                    continue;
+                }
+                if p == 0 {
+                    p = row;
+                }
+                if row == p {
+                    u |= 1 << i;
+                    continue;
+                }
+                if q == 0 {
+                    q = row;
+                }
+                v |= 1 << i;
+                if row != q {
+                    if row != (p ^ q) {
+                        return false;
+                    }
+                    u |= 1 << i;
+                }
+            }
+            if q == 0 {
+                continue;
+            }
+            for (ux, uy) in [(u, p), (u ^ v, p), (u ^ v, q)] {
+                let lbl = outer_lbl(&cols, ux, uy, b);
+                if lbl != 0 {
+                    let rep = outer(ux, uy, b);
+                    sc.ht_get_or_insert_group(lbl, rep, cz);
+                }
+            }
+        }
+        // Each nonzero quotient label contributes one representative and
+        // the span of pair differences, modulo simple slices already in L.
+        // For each rank-two matrix there are exactly three decompositions
+        // into unordered simple pairs. Rank-one differences lie in z_bas.
+        sc.heavy.clear();
+        sc.diffs.clear();
+        let mut joint_bas = z_bas;
+        let mut joint_dim = k_dim;
+        let mut work_bas = z_bas;
+        let mut undo = [0u8; 18];
+        for g in &sc.groups {
+            let start = sc.diffs.len();
+            if g.head == NONE {
+                // Single entry, already checked not in z_bas.
+                let cz = g.first_cz;
+                sc.diffs.push(cz);
+                if add32(&mut joint_bas, cz) {
+                    joint_dim += 1;
+                }
+            } else {
+                let mut n_undo = 0usize;
+                if add32_undo(&mut work_bas, &mut undo, &mut n_undo, g.first_cz) {
+                    sc.diffs.push(g.first_cz);
+                    if add32(&mut joint_bas, g.first_cz) {
+                        joint_dim += 1;
+                    }
+                }
+                let mut cur = g.head;
+                while cur != NONE {
+                    let (cz, next) = sc.links[cur as usize];
+                    cur = next;
+                    if add32_undo(&mut work_bas, &mut undo, &mut n_undo, cz) {
+                        sc.diffs.push(cz);
+                        if add32(&mut joint_bas, cz) {
+                            joint_dim += 1;
+                        }
+                    }
+                }
+                for &u in &undo[..n_undo] {
+                    work_bas[u as usize] = 0;
+                }
+            }
+            let len = sc.diffs.len() - start;
+            if len > 0 {
+                sc.heavy.push(Heavy {
+                    w: len,
+                    lbl: g.lbl,
+                    rep: g.rep,
+                    start,
+                    len,
+                });
+            }
+        }
+        if joint_dim < need {
+            return true;
+        }
+        sc.heavy
+            .sort_unstable_by(|x, y| y.w.cmp(&x.w).then(y.lbl.cmp(&x.lbl)));
+        if sc.heavy.iter().take(slots).map(|h| h.w).sum::<usize>() < need_ex {
+            return true;
+        }
+        if sc.heavy[0].w >= need_ex {
+            return false;
+        }
+        if d == 1 {
+            return true;
+        }
+        sc.bump_gen();
+        for i in 0..sc.heavy.len() {
+            let lbl = sc.heavy[i].lbl;
+            sc.ht_insert(lbl, i as u32);
+        }
+        // For a candidate subspace, insert all available differences and
+        // one representative per selected heavy class. Give every other
+        // label an independent vector for free. Even this relaxation must
+        // reach goal if L extends to a simple-generated space of size goal.
+        let check_xv = |bas32: &[u32; 18], dim_v: usize, reps: &[Option<usize>]| -> bool {
+            let mut bas64 = [0u64; 64];
+            for &cz in bas32 {
+                if cz != 0 {
+                    add(&mut bas64, eval_coord(&piv_orig, cz));
+                }
+            }
+            let mut dim_xv = dim_v;
+            let mut cnt = 0;
+            for p in reps.iter().copied().flatten() {
+                cnt += 1;
+                if add(&mut bas64, sc.heavy[p].rep) {
+                    dim_xv += 1;
+                }
+            }
+            dim_xv + (slots - cnt) >= goal
+        };
+        let heavy = &sc.heavy;
+        let diffs = &sc.diffs;
+        // Enumerate the greedy basis of the heavy labels by decreasing
+        // weight. Their span can be smaller than the quotient. Singletons
+        // are already paid for by slots. A budget exit never proves a cut.
+        for i in 0..heavy.len() {
+            let hi = heavy[i];
+            if hi.w * 3 < need_ex {
+                break;
+            }
+            for j in (i + 1)..heavy.len() {
+                let hj = heavy[j];
+                if hi.w + 2 * hj.w < need_ex {
+                    break;
+                }
+                let k_xy = sc.ht_find(hi.lbl ^ hj.lbl);
+                if let Some(p) = k_xy {
+                    if p < j {
+                        continue;
+                    }
+                }
+                if hi.w + hj.w + k_xy.map_or(0, |p| heavy[p].w) < need_ex {
+                    continue;
+                }
+                let mut n_undo = 0usize;
+                let mut dim_v = k_dim;
+                for p in [Some(i), Some(j), k_xy].into_iter().flatten() {
+                    let hp = heavy[p];
+                    for &cz in &diffs[hp.start..hp.start + hp.len] {
+                        if add32_undo(&mut work_bas, &mut undo, &mut n_undo, cz) {
+                            dim_v += 1;
+                        }
+                    }
+                }
+                let ok = dim_v >= need && check_xv(&work_bas, dim_v, &[Some(i), Some(j), k_xy]);
+                for &u in &undo[..n_undo] {
+                    work_bas[u as usize] = 0;
+                }
+                if ok {
+                    return false;
+                }
+            }
+        }
+        if d == 2 {
+            return true;
+        }
+        if d == 3 {
+            let mut rem = 256usize;
+            for i in 0..heavy.len() {
+                let hi = heavy[i];
+                if hi.w * 7 < need_ex {
+                    break;
+                }
+                for j in (i + 1)..heavy.len() {
+                    let hj = heavy[j];
+                    if hi.w + 6 * hj.w < need_ex {
+                        break;
+                    }
+                    let xy = hi.lbl ^ hj.lbl;
+                    let k_xy = sc.ht_find(xy);
+                    if let Some(p) = k_xy {
+                        if p < j {
+                            continue;
+                        }
+                    }
+                    let w2 = hi.w + hj.w + k_xy.map_or(0, |p| heavy[p].w);
+                    let mut n_undo2 = 0usize;
+                    let mut dim_v2 = k_dim;
+                    for p in [Some(i), Some(j), k_xy].into_iter().flatten() {
+                        let hp = heavy[p];
+                        for &cz in &diffs[hp.start..hp.start + hp.len] {
+                            if add32_undo(&mut work_bas, &mut undo, &mut n_undo2, cz) {
+                                dim_v2 += 1;
+                            }
+                        }
+                    }
+                    let mut hit = false;
+                    let mut exhausted = false;
+                    for k in (j + 1)..heavy.len() {
+                        let hk = heavy[k];
+                        if w2 + 4 * hk.w < need_ex {
+                            break;
+                        }
+                        if hk.lbl == xy {
+                            continue;
+                        }
+                        let k_xz = sc.ht_find(hi.lbl ^ hk.lbl);
+                        let k_yz = sc.ht_find(hj.lbl ^ hk.lbl);
+                        let k_xyz = sc.ht_find(xy ^ hk.lbl);
+                        if [k_xz, k_yz, k_xyz].into_iter().flatten().any(|p| p < k) {
+                            continue;
+                        }
+                        if w2
+                            + hk.w
+                            + [k_xz, k_yz, k_xyz]
+                                .into_iter()
+                                .flatten()
+                                .map(|p| heavy[p].w)
+                                .sum::<usize>()
+                            < need_ex
+                        {
+                            continue;
+                        }
+                        if rem == 0 {
+                            exhausted = true;
+                            break;
+                        }
+                        rem -= 1;
+                        let mut n_undo = n_undo2;
+                        let mut dim_v = dim_v2;
+                        for p in [Some(k), k_xz, k_yz, k_xyz].into_iter().flatten() {
+                            let hp = heavy[p];
+                            for &cz in &diffs[hp.start..hp.start + hp.len] {
+                                if add32_undo(&mut work_bas, &mut undo, &mut n_undo, cz) {
+                                    dim_v += 1;
+                                }
+                            }
+                        }
+                        if dim_v >= need
+                            && check_xv(
+                                &work_bas,
+                                dim_v,
+                                &[Some(i), Some(j), k_xy, Some(k), k_xz, k_yz, k_xyz],
+                            )
+                        {
+                            hit = true;
+                        }
+                        for &u in &undo[n_undo2..n_undo] {
+                            work_bas[u as usize] = 0;
+                        }
+                        if hit {
+                            break;
+                        }
+                    }
+                    for &u in &undo[..n_undo2] {
+                        work_bas[u as usize] = 0;
+                    }
+                    if hit || exhausted {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    })
 }
 
 // X and Y in the same class differ by a slice of rank <= 2. If rank
 // one occurs, the counting formula below is inapplicable. For rank two
 // each ordered basis of the column space determines the two row factors.
 // The six bases give exactly three unordered pairs.
+#[cfg(test)]
 fn classes(
     a: usize,
     b: usize,
@@ -135,6 +696,7 @@ fn classes(
 // Extend any feasible simple-generated space to dimension goal. Its
 // quotient has d dimensions. Give each nonzero label a free representative,
 // even when absent. A feasible quotient must supply at least need extras.
+#[cfg(test)]
 fn insufficient(weights: &[(usize, u64)], d: usize, need: usize, mut budget: usize) -> bool {
     let top = |n| weights.iter().take(n).map(|p| p.0).sum::<usize>();
     if top((1 << d) - 1) < need {
@@ -253,6 +815,37 @@ mod tests {
         }
         assert!(cuts > 0);
     }
+    #[test]
+    fn planted_covers_survive_projected_difference_bounds() {
+        use super::super::super::{TensorF2, mixed::Mixed};
+        let mut seed = 19u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let mut checked = 0;
+        for _ in 0..48 {
+            let mut t = TensorF2::zero([5, 6, 9]);
+            for _ in 0..12 {
+                t.toggle([(next() % 31) + 1, (next() % 63) + 1, (next() % 511) + 1]);
+            }
+            for axis in 0..2 {
+                let Some(plan) = Mixed::fixed(&t, &[(axis, 1)]) else {
+                    continue;
+                };
+                let Some(scan) = Scan::new(&plan) else {
+                    continue;
+                };
+                for i in 0..plan.branches() {
+                    let x = plan.kernel(i).unwrap() as usize;
+                    assert!(!excludes(&scan, x, 12));
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
     #[test]
     fn overflow_and_missing_dimension_do_not_cut() {
         let mut list = vec![];
