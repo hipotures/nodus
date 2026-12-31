@@ -2,7 +2,6 @@
 //! Here extension to cap is legal: coordinate products span all matrices.
 //! Partition by the first two occupied labels (heavy labels come first).
 use super::*;
-use std::collections::HashSet;
 
 impl ReductionTree {
     /// Unsupported sizes, cancellation and exhausted work return Unresolved.
@@ -50,7 +49,7 @@ impl Search<'_> {
                     return None;
                 }
                 sub[j + (1 << i)] = v;
-                if let Some(&k) = self.index.get(&v) {
+                if let Some(k) = self.index.get(v) {
                     for &m in &self.space[k].products {
                         r += usize::from(add(&mut p, m))
                     }
@@ -62,7 +61,7 @@ impl Search<'_> {
         }
         let mut pool = self.zero.clone();
         for v in sub {
-            if let Some(&k) = self.index.get(&v) {
+            if let Some(k) = self.index.get(v) {
                 pool.extend_from_slice(&self.space[k].products)
             }
         }
@@ -79,8 +78,9 @@ impl Search<'_> {
             }
             Ok(())
         };
-        let mut bins = HashMap::<u64, usize>::new();
-        let mut sorted = Vec::new();
+        let mut bins = Table::new(self.space.len());
+        let mut sorted = Vec::with_capacity(self.space.len());
+        let mut pairs = Vec::with_capacity(self.space.len() / 2);
         for (i, x) in self.space.iter().enumerate() {
             tick(self.stop)?;
             let a = x.q;
@@ -89,26 +89,22 @@ impl Search<'_> {
             // slots are occupied. In the 3-space modulo a, >= need-7
             // pairs are full. Four distinct points necessarily span it.
             if (11..=14).contains(&need) {
-                let pairs = self.space[(i + 1).max(heavy)..]
-                    .iter()
-                    .filter_map(|s| {
-                        let b = s.q;
-                        (b < (a ^ b)
-                            && self
-                                .index
-                                .get(&(a ^ b))
-                                .is_some_and(|&j| j > i && j >= heavy))
-                        .then_some(b)
-                    })
-                    .collect::<Vec<_>>();
-                let full: HashSet<_> = pairs.iter().copied().collect();
+                pairs.clear();
+                bins.clear();
+                for s in &self.space[(i + 1).max(heavy)..] {
+                    let b = s.q;
+                    if b < (a ^ b) && self.index.get(a ^ b).is_some_and(|j| j > i && j >= heavy) {
+                        pairs.push(b);
+                        bins.entry(b, 1);
+                    }
+                }
                 for (u, &b) in pairs.iter().enumerate() {
                     for &c in &pairs[u + 1..] {
                         tick(self.stop)?;
                         // Five full points force a line: a line-free set
                         // and its translate by a member are disjoint.
                         let bc = b ^ c;
-                        if need >= 12 && !full.contains(&bc.min(bc ^ a)) {
+                        if need >= 12 && bins.get(bc.min(bc ^ a)).is_none() {
                             continue;
                         }
                         for &d in &pairs {
@@ -126,26 +122,29 @@ impl Search<'_> {
                 tick(self.stop)?;
                 let b = self.space[j].q;
                 let ab = a ^ b;
-                if self.index.get(&ab).is_some_and(|&k| k < j) {
+                let third = self.index.get(ab);
+                if third.is_some_and(|k| k < j) {
                     continue;
                 }
-                let rem = need.saturating_sub(
-                    self.index
-                        .get(&ab)
-                        .map_or(0, |&k| self.space[k].products.len()),
-                );
+                let rem = need.saturating_sub(third.map_or(0, |k| self.space[k].products.len()));
                 // Four points per affine class modulo <a,b>, including
                 // pairs at distance a+b even when a+b is unoccupied.
                 bins.clear();
+                sorted.clear();
                 for s in &self.space[j + 1..] {
                     let v = s.q;
                     let k = v.min(v ^ a).min(v ^ b).min(v ^ ab);
                     if k != 0 {
-                        *bins.entry(k).or_default() += s.products.len()
+                        let weight = bins.entry(k, 0);
+                        if *weight == 0 {
+                            sorted.push((0, k));
+                        }
+                        *weight += s.products.len() as u32;
                     }
                 }
-                sorted.clear();
-                sorted.extend(bins.iter().map(|(&v, &w)| (w, v)));
+                for (weight, k) in &mut sorted {
+                    *weight = bins.get(*k).unwrap();
+                }
                 sorted.sort_unstable_by(|a, b| b.cmp(a));
                 // The three outside classes are C,D,C+D. At least two
                 // must be occupied, otherwise the products cannot span W.
@@ -158,7 +157,7 @@ impl Search<'_> {
                         if g + 2 * f < rem {
                             break;
                         }
-                        if g + f + bins.get(&(c ^ d)).copied().unwrap_or(0) < rem {
+                        if g + f + bins.get(c ^ d).unwrap_or(0) < rem {
                             continue;
                         }
                         if let Some(w) = self.check4([a, b, c, d], cap) {

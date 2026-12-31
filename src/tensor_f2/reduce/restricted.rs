@@ -12,10 +12,11 @@ use super::{
     certificate, normal, ones, permute,
 };
 use crate::tensor_f2::centroid::concise;
-use std::collections::HashMap;
+use table::Table;
 
 mod flips;
 mod four;
+mod table;
 struct Class {
     q: u64,
     products: Vec<u64>,
@@ -23,11 +24,20 @@ struct Class {
 struct Search<'a> {
     t: &'a TensorF2,
     space: Vec<Class>,
-    index: HashMap<u64, usize>,
+    index: Table,
     zero: Vec<u64>,
     d: usize,
     remaining: usize,
     stop: &'a mut dyn FnMut() -> bool,
+}
+
+// Only choices survive across recursion. A child may overwrite the groups
+// and suffix bound, and appends its new coset after the parent's prefix.
+struct Scratch {
+    groups: Table,
+    choices: Vec<Vec<(usize, usize)>>,
+    top: Vec<usize>,
+    elems: Vec<u64>,
 }
 
 impl ReductionTree {
@@ -100,7 +110,13 @@ fn search(
     }
     let mut s = build(t, xs, ys, d, nodes, stop);
     let (p, z) = basis64(&s.zero);
-    s.visit(0, 0, &[0], &[0; 64], &p, z)
+    let mut scratch = Scratch {
+        groups: Table::new(s.space.len()),
+        choices: (0..d).map(|_| Vec::with_capacity(s.space.len())).collect(),
+        top: vec![0; 1 << d],
+        elems: vec![0; 1 << d],
+    };
+    s.visit(0, 0, &mut scratch, &[0; 64], &p, z)
 }
 
 fn build<'a>(
@@ -120,26 +136,39 @@ fn build<'a>(
     }
     let (basis, r) = basis64(&slices);
     assert_eq!(r, c);
-    let mut classes = HashMap::<_, Vec<_>>::new();
+    let bound = xs.len() * ys.len();
+    let mut index = Table::new(bound);
+    let mut space = Vec::with_capacity(bound);
+    let mut zero = Vec::new();
     for &x in xs {
         for &y in ys {
             let m = ones(x).fold(0, |m, i| m | ((y as u64) << (b * i)));
-            classes.entry(normal(&basis, m)).or_default().push(m);
+            let q = normal(&basis, m);
+            if q == 0 {
+                zero.push(m);
+                continue;
+            }
+            let j = *index.entry(q, space.len() as u32) as usize;
+            if j == space.len() {
+                space.push(Class {
+                    q,
+                    products: Vec::new(),
+                });
+            }
+            space[j].products.push(m);
         }
     }
-    let zero = classes.remove(&0).unwrap_or_default();
     let (piv, _) = basis64(&zero);
     // Keep actual rank-one columns, independent modulo the zero class.
-    let mut space = classes
-        .into_iter()
-        .map(|(q, mut products)| {
-            let mut p = piv;
-            products.retain(|&x| add(&mut p, x));
-            Class { q, products }
-        })
-        .collect::<Vec<_>>();
+    for class in &mut space {
+        let mut p = piv;
+        class.products.retain(|&x| add(&mut p, x));
+    }
     space.sort_unstable_by_key(|s| (std::cmp::Reverse(s.products.len()), s.q));
-    let index = space.iter().enumerate().map(|(i, s)| (s.q, i)).collect();
+    index.clear();
+    for (i, s) in space.iter().enumerate() {
+        index.entry(s.q, i as u32);
+    }
     Search {
         t,
         space,
@@ -156,7 +185,7 @@ impl Search<'_> {
         &mut self,
         h: usize,
         start: usize,
-        elems: &[u64],
+        scratch: &mut Scratch,
         hp: &[u64; 64],
         piv: &[u64; 64],
         r: usize,
@@ -166,10 +195,11 @@ impl Search<'_> {
         }
         self.remaining -= 1;
         let c = self.t.dims[2];
+        let n = 1 << h;
         if r == c + h {
             let mut pool = self.zero.clone();
-            for q in elems {
-                if let Some(&j) = self.index.get(q) {
+            for &q in &scratch.elems[..n] {
+                if let Some(j) = self.index.get(q) {
                     pool.extend_from_slice(&self.space[j].products)
                 }
             }
@@ -182,23 +212,26 @@ impl Search<'_> {
         }
         // Fixed global order. The first occupied label of each affine
         // coset is its only possible next greedy generator.
-        let mut groups = HashMap::new();
-        let mut choices = Vec::<(usize, usize)>::new();
+        let groups = &mut scratch.groups;
+        groups.clear();
+        let choices = &mut scratch.choices[h];
+        choices.clear();
         for i in start..self.space.len() {
             let s = &self.space[i];
             let u = normal(hp, s.q);
             if u == 0 {
                 continue;
             }
-            let j = *groups.entry(u).or_insert_with(|| {
+            let j = *groups.entry(u, choices.len() as u32) as usize;
+            if j == choices.len() {
                 choices.push((i, 0));
-                choices.len() - 1
-            });
+            }
             choices[j].1 += s.products.len();
         }
         // An extension to dimension t adds at most 2^(t-h)-1 affine
         // cosets. Bound the other gains by the largest in the suffix.
-        let mut top = vec![0usize; (1 << (self.d - h)) - 2];
+        let top = &mut scratch.top[..(1 << (self.d - h)) - 2];
+        top.fill(0);
         for (i, g) in choices.iter_mut().rev() {
             let mut sum = r + *g;
             let mut used = 0;
@@ -219,18 +252,18 @@ impl Search<'_> {
                 *i = usize::MAX
             }
         }
-        'next: for (i, _) in choices {
+        'next: for pos in 0..choices.len() {
+            let i = scratch.choices[h][pos].0;
             if i == usize::MAX {
                 continue;
             }
             let q = self.space[i].q;
             let mut p = *piv;
             let mut rank = r;
-            let mut sub = elems.to_vec();
-            for &e in elems {
-                let v = e ^ q;
-                sub.push(v);
-                if let Some(&j) = self.index.get(&v) {
+            for k in 0..n {
+                let v = scratch.elems[k] ^ q;
+                scratch.elems[n + k] = v;
+                if let Some(j) = self.index.get(v) {
                     if j < i {
                         continue 'next;
                     }
@@ -241,7 +274,7 @@ impl Search<'_> {
             }
             let mut qp = *hp;
             assert!(add(&mut qp, q));
-            let out = self.visit(h + 1, i + 1, &sub, &qp, &p, rank);
+            let out = self.visit(h + 1, i + 1, scratch, &qp, &p, rank);
             if out != Decision::Excluded {
                 return out;
             }
