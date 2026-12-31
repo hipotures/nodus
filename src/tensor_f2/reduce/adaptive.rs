@@ -369,10 +369,15 @@ mod tests {
                     ) <= 2
                 })) - (dims[2] - r);
                 for goal in r..=r + 4 {
-                    assert_eq!(
-                        matches!(span_filter(&t, goal), Span::Excluded(_)),
-                        h + (1 << (goal - r)) - 1 < goal
-                    )
+                    let labels = (1 << (goal - r)) - 1;
+                    let expected = if labels >= goal {
+                        Span::Skipped
+                    } else if h + labels < goal {
+                        Span::Excluded(h)
+                    } else {
+                        Span::Reached(goal - labels)
+                    };
+                    assert_eq!(span_filter(&t, goal), expected);
                 }
             }
         }
@@ -384,6 +389,22 @@ mod tests {
         assert_eq!(span_filter(&t, 18), Span::Flattening);
         assert_eq!(span_filter(&t, usize::MAX), Span::Skipped)
     }
+    #[test]
+    fn span_counts_independent_slices_across_batches() {
+        // The last basis slice is a disjoint rank-three block. No
+        // low-rank combination can contain it. Bit 31 is redundant.
+        for rows in [9, 17] {
+            let mut t = TensorF2::zero([rows, 9, 32]);
+            for i in 0..9 {
+                let k = i.min(6);
+                t.bits[10 * i] = (1u32 << (k + 2)) | (1u32 << 31);
+            }
+            assert_eq!(span_filter(&t, 7), Span::Excluded(6));
+            assert_eq!(span_filter(&t, 9), Span::Reached(6));
+            assert_eq!(span_filter(&t, 10), Span::Reached(3));
+        }
+    }
+
     #[test]
     fn no_false_parent_decisions() {
         let tree = ReductionTree {
