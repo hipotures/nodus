@@ -368,6 +368,7 @@ fn normal(b: &[u64; 64], mut x: u64) -> u64 {
 pub mod adaptive;
 pub mod capacity;
 pub mod family;
+pub mod equivalence;
 pub mod lift;
 pub mod mixed;
 pub mod pencil;
