@@ -385,6 +385,7 @@ pub struct DfsMetrics {
 
 mod labels;
 mod deepen;
+mod restricted;
 thread_local! {
     static LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
