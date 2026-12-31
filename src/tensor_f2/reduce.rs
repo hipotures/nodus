@@ -372,6 +372,8 @@ pub mod lift;
 pub mod mixed;
 pub mod pencil;
 pub mod profile;
+#[cfg(target_arch = "x86_64")]
+mod rank_lanes;
 pub mod subspace;
 
 #[derive(Default, Debug)]

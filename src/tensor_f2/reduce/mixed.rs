@@ -189,9 +189,34 @@ pub(super) fn project(t: &TensorF2, axis: usize, h: u32, image: usize) -> Option
 /// space. Enumerate independent slices, even for a nonconcise input.
 pub fn small_rank_count(t: &TensorF2, max_dim: usize) -> Option<usize> {
     let [a, b, _] = t.dims;
-    let ids = independent(t, 2);
-    if ids.len() > max_dim.min(18) {
-        return None;
+    let mut pivots = [0; 32];
+    for &word in &t.bits {
+        super::adaptive::insert(&mut pivots, word);
+    }
+    // Pivot columns of the flattening select independent matrix slices.
+    let mut indices = [0usize; 18];
+    let mut dim = 0;
+    for (k, &v) in pivots.iter().enumerate() {
+        if v != 0 {
+            if dim == max_dim.min(18) {
+                return None;
+            }
+            indices[dim] = k;
+            dim += 1;
+        }
+    }
+    let ids = &indices[..dim];
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut count = 0usize;
+        if super::rank_lanes::visit(t, ids, |_, mask| {
+            count += mask.count_ones() as usize;
+            false
+        })
+        .is_some()
+        {
+            return Some(count);
+        }
     }
     let mut slices = vec![[0u32; 32]; ids.len()];
     for (j, &k) in ids.iter().enumerate() {
