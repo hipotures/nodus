@@ -898,3 +898,93 @@ mod tests {
         assert!(!excludes(&scan, 1, 17));
     }
 }
+
+#[test]
+fn projected_cuts_agree_with_direct_simple_matrix_enumeration() {
+    use crate::tensor_f2::reduce::rank;
+
+    // In a minimal extension, some subset of its simple generators
+    // projects to a basis modulo L. Try every such subset of labels
+    // and compute the span of all simple matrices it makes available.
+    fn covered(
+        groups: &std::collections::BTreeMap<u32, Vec<u32>>,
+        labels: &[u32],
+        span: &[u32],
+        goal: usize,
+        left: usize,
+    ) -> bool {
+        if left == 0 {
+            return rank(span.iter().filter_map(|q| groups.get(q)).flatten().copied()) == goal;
+        }
+        for (i, &q) in labels.iter().enumerate() {
+            if !span.contains(&q) {
+                let mut next = span.to_vec();
+                next.extend(span.iter().map(|x| x ^ q));
+                if covered(groups, &labels[i + 1..], &next, goal, left - 1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    let mut random = 0x7d4321ab_u32;
+    let mut cuts = [0; 4];
+    for _ in 0..64 {
+        let mut words = vec![0u32];
+        let mut scan = Scan {
+            entries: vec![Default::default(); 17],
+            rows: 3,
+            width: 5,
+            slices: Vec::new(),
+            low: Vec::new(),
+        };
+        // Embed a five-dimensional 3x4 matrix space into 3x5. Project
+        // away the last column. Compute all 32 elements independently.
+        while words.len() < 32 {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            let w = random & 4095;
+            if words.contains(&w) {
+                continue;
+            }
+            let mut rows = [0; 32];
+            for i in 0..3 {
+                rows[i] = (w >> (4 * i)) & 15;
+            }
+            scan.slices.push(rows);
+            for j in 0..words.len() {
+                words.push(words[j] ^ w);
+            }
+        }
+        scan.entries[16].dim = 5;
+        for (i, &w) in words.iter().enumerate().skip(1) {
+            if rank((0..3).map(|j| (w >> (4 * j)) & 15)) <= 2 {
+                scan.low.push(i as u32);
+            }
+        }
+        let mut groups = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+        for x in 1u32..8 {
+            for y in 1u32..16 {
+                let m = (0..3)
+                    .filter(|i| x >> i & 1 != 0)
+                    .fold(0, |v, i| v | (y << (4 * i)));
+                let label = words.iter().map(|s| s ^ m).min().unwrap();
+                groups.entry(label).or_default().push(m);
+            }
+        }
+        let labels = groups
+            .keys()
+            .copied()
+            .filter(|&x| x != 0)
+            .collect::<Vec<_>>();
+        for d in 0..=3 {
+            if excludes(&scan, 16, 5 + d) {
+                assert!(!covered(&groups, &labels, &[0], 5 + d, d));
+                cuts[d] += 1;
+            }
+        }
+    }
+    assert!(cuts[0] > 0 && cuts[1] > 0 && cuts[2] > 0);
+}
