@@ -930,7 +930,8 @@ fn projected_cuts_agree_with_direct_simple_matrix_enumeration() {
 
     let mut random = 0x7d4321ab_u32;
     let mut cuts = [0; 4];
-    for _ in 0..64 {
+    for case in 0..=64 {
+        let dim = if case == 0 { 4 } else { 5 };
         let mut words = vec![0u32];
         let mut scan = Scan {
             entries: vec![Default::default(); 17],
@@ -939,13 +940,20 @@ fn projected_cuts_agree_with_direct_simple_matrix_enumeration() {
             slices: Vec::new(),
             low: Vec::new(),
         };
-        // Embed a five-dimensional 3x4 matrix space into 3x5. Project
-        // away the last column. Compute all 32 elements independently.
-        while words.len() < 32 {
-            random ^= random << 13;
-            random ^= random >> 17;
-            random ^= random << 5;
-            let w = random & 4095;
+        // Start with a space having no nonzero rank <= 2 matrices to
+        // exercise definite cuts. Its rows are v, xv and x^2v modulo
+        // x^4 + x + 1. Then try random five-dimensional spaces.
+        while words.len() < 1 << dim {
+            let w = if case == 0 {
+                let step = |v: u32| (v << 1) ^ (0b10011 * (v >> 3));
+                let v = 1u32 << scan.slices.len();
+                v | (step(v) << 4) | (step(step(v)) << 8)
+            } else {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random & 4095
+            };
             if words.contains(&w) {
                 continue;
             }
@@ -958,7 +966,7 @@ fn projected_cuts_agree_with_direct_simple_matrix_enumeration() {
                 words.push(words[j] ^ w);
             }
         }
-        scan.entries[16].dim = 5;
+        scan.entries[16].dim = dim;
         for (i, &w) in words.iter().enumerate().skip(1) {
             if rank((0..3).map(|j| (w >> (4 * j)) & 15)) <= 2 {
                 scan.low.push(i as u32);
@@ -980,8 +988,8 @@ fn projected_cuts_agree_with_direct_simple_matrix_enumeration() {
             .filter(|&x| x != 0)
             .collect::<Vec<_>>();
         for d in 0..=3 {
-            if excludes(&scan, 16, 5 + d) {
-                assert!(!covered(&groups, &labels, &[0], 5 + d, d));
+            if excludes(&scan, 16, dim + d) {
+                assert!(!covered(&groups, &labels, &[0], dim + d, d));
                 cuts[d] += 1;
             }
         }
