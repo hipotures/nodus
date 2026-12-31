@@ -155,6 +155,20 @@ pub(super) fn compact(t: &TensorF2, cap: usize, limit: usize) -> Report {
 mod tests {
     use super::*;
     #[test]
+    fn packed_residual_rejects_bad_pivots() {
+        for a in 0..=2 {
+            let t = TensorF2 {
+                dims: [a, 1, 1],
+                bits: vec![1; a],
+            };
+            assert!(!residual_k1(&t, 0, 0));
+        }
+        let mut t = TensorF2::zero([3; 3]);
+        t.toggle([1, 1, 1]);
+        assert!(residual_k1(&t, 2, 0));
+        assert!(!residual_k1(&t, 3, 0));
+    }
+    #[test]
     fn packed_residual_agrees_with_materialized_k1() {
         let mut seed = 95931u32;
         for [m, b, c] in [[2, 3, 4], [5, 9, 14], [4, 6, 32]] {
@@ -250,8 +264,11 @@ mod tests {
 /// on the kernel of the contraction (the omitted coordinate is forced).
 pub(super) fn residual_k1(t: &TensorF2, omit: usize, goal: usize) -> bool {
     let [a, b, c] = t.dims;
+    if a < 3 || omit >= a {
+        return false;
+    }
     let m = a - 1;
-    if m < 2 || m * c > 128 {
+    if m * c > 128 {
         return false;
     }
     let limit = goal.saturating_mul(m - 1);
