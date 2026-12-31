@@ -212,7 +212,21 @@ pub fn concise(t: &TensorF2) -> Option<Block> {
         return None;
     }
     let axes: [_; 3] = std::array::from_fn(|a| support(t, a));
-    // Support always selects coordinate slices in increasing order.
+    // Cross-mode proofs reuse the original kernel coordinates on every
+    // uncompressed axis, even when another axis loses dimension.
+    for ((selected, back), n) in axes.iter().zip(t.dims) {
+        if selected.len() == n {
+            assert!(
+                back.len() == n
+                    && selected
+                        .iter()
+                        .zip(back)
+                        .enumerate()
+                        .all(|(i, (&x, &y))| x == 1u32 << i && y == x),
+                "full support must preserve both coordinate maps"
+            );
+        }
+    }
     let dims = axes.each_ref().map(|(ids, _)| ids.len());
     let tensor = if dims == t.dims {
         t.clone()
@@ -237,6 +251,23 @@ pub fn concise(t: &TensorF2) -> Option<Block> {
     })
 }
 
+#[test]
+fn full_support_is_identity_when_neighboring_axes_shrink() {
+    let mut t = TensorF2::zero([4, 3, 5]);
+    for term in [[4, 2, 1], [1, 4, 16], [8, 1, 4]] {
+        t.toggle(term);
+    }
+    for order in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+        let v = permute(&t, order);
+        let full = order.iter().position(|&a| a == 1).unwrap();
+        let block = concise(&v).unwrap();
+        assert_eq!(block.tensor.dims, [3; 3]);
+        assert_eq!(block.lift[full], vec![1, 2, 4]);
+        assert_eq!(block.expand(), v);
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn packed_support_preserves_selected_slices_and_injections() {
     let mut seed = 193u32;
