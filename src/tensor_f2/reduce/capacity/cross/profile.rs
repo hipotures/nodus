@@ -394,11 +394,89 @@ impl Mixed {
                 fail_fast: true,
             },
         };
-        let grid = Grid::build(self, cap, &mut excluded, &mut stop)?;
+        let grid = Grid::build_with(self, cap, &mut excluded, &mut stop, Some(&tr))?;
         let mut state = State::new(grid);
         let result = state
             .bounds(t, cap, &tr, &mut stop)
             .or_else(|| state.refine(t, cap, &tr, &mut stop));
         if stop() { None } else { result }
+    }
+}
+
+// On the compressed support, quotienting by an outside vector is
+// injective. For a vector inside it, use the actual compressed mask
+// and its image index. Inside vectors missing this mask prove nothing.
+type Pullback = (Vec<Option<Option<usize>>>, bool);
+pub(super) fn pullback(
+    block: &crate::tensor_f2::centroid::Block,
+    b: usize,
+    h: u32,
+    cap: usize,
+    tr: &ReductionTree,
+) -> Option<Pullback> {
+    let n = block.lift[b].len();
+    let d = block.tensor.dims[b];
+    if n > 10 || d >= n {
+        return None;
+    }
+    let mut ids = vec![None; 1 << n];
+    let h = if h >= 1 << d { 1 } else { h };
+    let low = (1 << h.trailing_zeros()) - 1;
+    for y in 0u32..1 << d {
+        let v = block.lift[b]
+            .iter()
+            .enumerate()
+            .fold(0usize, |x, (i, &r)| x | ((hits(y, r) as usize) << i));
+        assert!(ids[v].is_none());
+        let index = ((y & low) | ((y >> 1) & !low)) as usize;
+        ids[v] = Some((d >= 2 && hits(h, y)).then_some(index));
+    }
+    Some((
+        ids,
+        strictly_exceeds_cap(&block.tensor, cap.checked_sub(2)?, tr),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn planted_and_compressed_both_orders() {
+        let examples: &[&[[u32; 3]]] = &[
+            &[[1, 1, 1], [2, 2, 2], [4, 4, 4]],
+            &[[1, 1, 1], [1, 2, 2], [2, 4, 4], [4, 8, 8]],
+            &[
+                [1, 1, 1],
+                [1, 2, 2],
+                [1, 4, 4],
+                [2, 8, 8],
+                [4, 16, 16],
+                [8, 3, 7],
+            ],
+            &[[1, 1, 1], [2, 2, 2], [4, 4, 4], [8, 8, 8], [3, 5, 6]],
+        ];
+        for terms in examples {
+            let mut t = TensorF2::zero([5; 3]);
+            for &x in *terms {
+                t.toggle(x);
+            }
+            for a in 0..2 {
+                for h in [1, 3, 7] {
+                    for g in [1, 3, 7] {
+                        let p = Mixed::fixed(&t, &[(a, h), (1 - a, g)]).unwrap();
+                        let stride = p.first().unwrap().branches();
+                        for cap in [terms.len(), terms.len() + 1] {
+                            // Only plain flattening premises from the actual child.
+                            let cut = |i, j| {
+                                p.child(i + stride * j)
+                                    .is_some_and(|x| flattening_lb(&x) > cap - 2)
+                            };
+                            assert_eq!(p.profile_cut(cap, cut, || false), None);
+                        }
+                        assert_eq!(p.profile_cut(2, |_, _| true, || true), None);
+                    }
+                }
+            }
+        }
     }
 }

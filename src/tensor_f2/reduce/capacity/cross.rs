@@ -161,8 +161,17 @@ impl Grid {
     fn build(
         plan: &Mixed,
         cap: usize,
+        excluded: impl FnMut(usize, usize) -> bool,
+        stop: &mut impl FnMut() -> bool,
+    ) -> Option<Self> {
+        Self::build_with(plan, cap, excluded, stop, None)
+    }
+    fn build_with(
+        plan: &Mixed,
+        cap: usize,
         mut excluded: impl FnMut(usize, usize) -> bool,
         stop: &mut impl FnMut() -> bool,
+        pullback: Option<&super::ReductionTree>,
     ) -> Option<Self> {
         let &[(a, h, _), (b, g, _)] = plan.stages() else {
             return None;
@@ -181,19 +190,30 @@ impl Grid {
                 return None;
             }
             let block = project(&plan.root, a, h, i)?;
-            // A compressed axis has a different coordinate system. Leave
-            // the entire row unknown, including for the transposed pass.
-            if block.tensor.dims[b] != plan.root.dims[b] {
-                continue;
-            }
-            assert!(
-                block.lift[b]
-                    .iter()
-                    .copied()
-                    .eq((0..plan.root.dims[b]).map(|j| 1u32 << j))
-            );
+            let reduced = block.tensor.dims[b] != plan.root.dims[b];
+            let translated = if reduced {
+                let Some(tree) = pullback else { continue };
+                Some(profile::pullback(&block, b, g, cap, tree)?)
+            } else {
+                assert!(
+                    block.lift[b]
+                        .iter()
+                        .copied()
+                        .eq((0..plan.root.dims[b]).map(|j| 1u32 << j))
+                );
+                None
+            };
             for j in 0..second.branches() {
-                if !excluded(i, j) {
+                let cut = if let Some((ids, outside)) = &translated {
+                    match ids[inner.keys[j] as usize] {
+                        Some(Some(k)) => excluded(i, k),
+                        Some(None) => false,
+                        None => *outside,
+                    }
+                } else {
+                    excluded(i, j)
+                };
+                if !cut {
                     continue;
                 }
                 closed[i + stride * j] = true;
