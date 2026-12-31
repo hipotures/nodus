@@ -333,6 +333,22 @@ mod tests {
     use super::super::{Bound, quotient};
     use super::*;
     #[test]
+    fn small_rank_count_caps_the_dimension_after_removing_dependencies() {
+        // The extra rows are zero. With only two nonzero rows every
+        // combination has rank at most two, even in the scalar fallback.
+        for a in [2, 17] {
+            let mut t = TensorF2::zero([a, 10, 32]);
+            for i in 0..18 {
+                t.bits[i] = (1u32 << (i + 1)) | (1u32 << 31);
+            }
+            assert_eq!(small_rank_count(&t, 17), None);
+            assert_eq!(small_rank_count(&t, 18), Some((1 << 18) - 1));
+            t.bits[18] = 1u32 << 31;
+            assert_eq!(small_rank_count(&t, 32), None);
+        }
+    }
+
+    #[test]
     fn planted_and_redundant_modes() {
         for k in [2, 3] {
             let mut t = TensorF2::zero([5, 6, 5]);
