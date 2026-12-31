@@ -1241,7 +1241,10 @@ impl Solver {
         }
 
         // 1. Extract 3-var and 4-var XOR gates from active irredundant clauses.
-        let (mut eqs, contra) = {
+        let (mut eqs, contra) = if self.tensor_xor_only {
+            assert!(!PROOF);
+            (Vec::new(), None)
+        } else {
             let arena = &self.arena;
             let iter = self.clause_refs.iter().filter_map(|&cref| {
                 let base = cref as usize;
@@ -1277,7 +1280,7 @@ impl Solver {
         }
 
         // 2. Append explicit `add_xor` equations (skipping any referencing a BVE-eliminated var;
-        //    `encode_xor_cnf` always emits backing CNF clauses so soundness is preserved).
+        //    the tensor-only path disables elimination and freezes every XOR variable).
         //    In `PROOF == true`, `encode_xor_cnf` already inserted all `k = 3, 4` clauses (including
         //    split `k >= 5` equations) extracted above with exact live `ClauseId`s, so only add
         //    backed `k = 2` explicit equations here to avoid duplicates.
@@ -1299,6 +1302,7 @@ impl Solver {
                 vars.push(r >> 1);
             }
             if has_elim {
+                assert!(!self.tensor_xor_only);
                 continue;
             }
             // Cancel duplicates mod 2.
@@ -1360,6 +1364,12 @@ impl Solver {
 
         // 3. Partition into connected components.
         let comps = partition_components(&eqs, self.n_vars);
+        if self.tensor_xor_only {
+            assert_eq!(comps.len(), self.explicit_xors.len());
+            assert!(
+                comps.len() < 16383 && comps.iter().all(|c| c.len() == 1 && c[0].vars.len() >= 5)
+            );
+        }
 
         // 4. Build RREF matrices for non-trivial components (`>= 2` equations, or single eq len >= 5).
         let mut all_units: Vec<(u32, u64, usize)> = Vec::new();

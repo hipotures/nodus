@@ -968,6 +968,7 @@ pub struct Solver {
 
     // Phase 3 XOR Gauss-Jordan state & stats
     pub(crate) explicit_xors: Vec<XorEq>,
+    pub(crate) tensor_xor_only: bool,
     pub(crate) xor_matrices: Vec<XorMatrix>,
     pub(crate) wide_xor_mats: Vec<u16>,
     pub(crate) xor_watches: Vec<Vec<XorWatch>>,
@@ -1216,6 +1217,7 @@ impl Solver {
             swept_equivs: 0,
             prefork_ms: 0.0,
             explicit_xors: Vec::new(),
+            tensor_xor_only: false,
             xor_matrices: Vec::new(),
             wide_xor_mats: Vec::new(),
             xor_watches: vec![Vec::new(); n_vars],
@@ -1774,7 +1776,15 @@ impl Solver {
             // Allow re-initialization if new explicit XORs were added incrementally.
             self.xor_initialized = false;
         }
-        self.encode_xor_cnf(&reduced, rhs);
+        if self.tensor_xor_only {
+            assert!(self.lrat.is_none() && self.cfg.enable_xor && !self.cfg.enable_inproc);
+            assert!((5..=64).contains(&reduced.len()) && reduced.len() == vars.len());
+            for v in reduced {
+                self.freeze_var(v);
+            }
+        } else {
+            self.encode_xor_cnf(&reduced, rhs);
+        }
     }
 
     fn encode_xor_cnf(&mut self, vars: &[u32], rhs: bool) {

@@ -1247,6 +1247,48 @@ impl PortfolioSolver {
     }
 
     pub fn solve(&mut self, budget: SolveBudget) -> SolveStatus {
+        self.solve_impl(budget, false)
+    }
+
+    // Only the one-shot tensor encoder supplies pairwise disjoint long rows.
+    // Keep a single variable namespace for the entire sharing portfolio.
+    fn tensor_eligible(&self) -> bool {
+        let c = self.cfg.base_config;
+        if !c.enable_xor
+            || c.enable_inproc
+            || c.enable_bve
+            || c.enable_sym_break
+            || self.xors.is_empty()
+            || self.xors.len() >= 16383
+        {
+            return false;
+        }
+        let mut used = vec![false; self.n_vars];
+        self.xors.iter().all(|(xs, _)| {
+            (5..=64).contains(&xs.len())
+                && xs
+                    .iter()
+                    .all(|&v| !std::mem::replace(&mut used[v as usize], true))
+        })
+    }
+
+    pub(crate) fn solve_tensor(&mut self, budget: SolveBudget) -> SolveStatus {
+        let status = self.solve_impl(budget, self.tensor_eligible());
+        if status == SolveStatus::Sat
+            && self.xors.iter().any(|(xs, rhs)| {
+                xs.iter()
+                    .fold(false, |acc, &v| acc ^ (self.model[v as usize] > 0))
+                    != *rhs
+            })
+        {
+            self.model.clear();
+            self.has_model = false;
+            return SolveStatus::Interrupted;
+        }
+        status
+    }
+
+    fn solve_impl(&mut self, budget: SolveBudget, tensor_only: bool) -> SolveStatus {
         self.has_model = false;
         self.model.clear();
         let solve_start = std::time::Instant::now();
@@ -1278,10 +1320,17 @@ impl PortfolioSolver {
                     pin_current_thread(cpu);
                 }
             }
-            let mut solver = Solver::new(work_n_vars, self.cfg.base_config);
+            let mut cfg = self.cfg.base_config;
+            if tensor_only {
+                cfg.enable_sweep = false;
+                cfg.enable_factor = false;
+                cfg.enable_congruence = false;
+            }
+            let mut solver = Solver::new(work_n_vars, cfg);
             for cl in work_clauses {
                 solver.add_clause(cl);
             }
+            solver.tensor_xor_only = tensor_only;
             for (vars, rhs) in &self.xors {
                 solver.add_xor(vars, *rhs);
             }
@@ -1434,6 +1483,13 @@ impl PortfolioSolver {
                 None
             };
             let mut wcfg = diversify_config(base_cfg, tid);
+            if tensor_only {
+                wcfg.enable_sweep = false;
+                wcfg.enable_bve = false;
+                wcfg.enable_inproc = false;
+                wcfg.enable_factor = false;
+                wcfg.enable_congruence = false;
+            }
             // Per-worker `enable_xor` decoupling for pure-DIMACS portfolios:
             // keep 75% of workers (incl. worker 0) on full-speed CDCL with chronological
             // backtracking and zero Gauss-Jordan tax, while a diversified 25% subset
@@ -1490,6 +1546,7 @@ impl PortfolioSolver {
                         }
                     }
                 }
+                solver.tensor_xor_only = tensor_only;
                 for (vars, rhs) in xors_c.iter() {
                     if hub_c.cancel.load(Ordering::Relaxed) {
                         if let Some(ref ts) = tel_c {
@@ -1691,5 +1748,40 @@ mod tests {
 
         // Explicit drop joins all worker threads cleanly.
         drop(pool);
+    }
+}
+
+#[test]
+fn tensor_parity_uses_disjoint_long_rows_only() {
+    for threads in [1, 2] {
+        let cfg = PortfolioConfig {
+            threads,
+            pin: PinMode::Off,
+            base_config: SolverConfig {
+                enable_inproc: false,
+                enable_bve: false,
+                enable_xor: true,
+                ..Default::default()
+            },
+        };
+        for width in [4, 5, 17, 64, 65] {
+            for rhs in [false, true] {
+                let mut solver = PortfolioSolver::new(width, cfg.clone());
+                let xs = (0..width as u32).collect::<Vec<_>>();
+                for &x in &xs {
+                    solver.add_clause(&[Lit::pos(x)]);
+                }
+                solver.add_xor(&xs, rhs);
+                assert_eq!(solver.tensor_eligible(), (5..=64).contains(&width));
+                let expected = if rhs == (width % 2 == 1) {
+                    SolveStatus::Sat
+                } else {
+                    SolveStatus::Unsat
+                };
+                assert_eq!(solver.solve_tensor(SolveBudget::default()), expected);
+                solver.add_xor(&xs, !rhs);
+                assert!(!solver.tensor_eligible());
+            }
+        }
     }
 }

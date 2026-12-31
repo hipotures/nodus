@@ -230,7 +230,7 @@ impl TensorF2 {
         for (xs, bit) in equations {
             s.add_xor(&xs, bit);
         }
-        match s.solve(SolveBudget {
+        match s.solve_tensor(SolveBudget {
             timeout_ms: Some(ms),
             ..Default::default()
         }) {
