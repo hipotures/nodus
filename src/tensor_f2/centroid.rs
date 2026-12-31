@@ -76,7 +76,110 @@ impl Block {
     }
 }
 // Keep independent coordinate slices and record the inverse on the support.
+// Pivot in insertion order. Each new pivot row vanishes at all earlier
+// pivot positions. Its coefficient mask is expressed in the original
+// retained slices, so the injection is independent of the pivot order.
+fn support_small_rows(
+    n: usize,
+    width: usize,
+    mut get_row: impl FnMut(usize, &mut [u32; 16]),
+) -> (Vec<u32>, Vec<u32>) {
+    let mut piv_rows = [[0u32; 16]; 32];
+    let mut piv_coeff = [0u32; 32];
+    let mut piv_word = [0u8; 32];
+    let mut piv_bit = [0u8; 32];
+
+    let mut ids = Vec::with_capacity(n);
+    let mut back = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut row = [0u32; 16];
+        get_row(i, &mut row);
+        let mut coeff = 0u32;
+        for p in 0..ids.len() {
+            if (row[piv_word[p] as usize] >> piv_bit[p]) & 1 != 0 {
+                for j in 0..width {
+                    row[j] ^= piv_rows[p][j];
+                }
+                coeff ^= piv_coeff[p];
+            }
+        }
+        let mut found = None;
+        for j in 0..width {
+            if row[j] != 0 {
+                found = Some((j, row[j].trailing_zeros() as usize));
+                break;
+            }
+        }
+        if let Some((w, bit_idx)) = found {
+            let bit = 1u32 << ids.len();
+            let n_piv = ids.len();
+            ids.push(1u32 << i);
+            piv_rows[n_piv] = row;
+            piv_coeff[n_piv] = coeff ^ bit;
+            piv_word[n_piv] = w as u8;
+            piv_bit[n_piv] = bit_idx as u8;
+
+            coeff = bit;
+        }
+        back.push(coeff);
+    }
+    (ids, back)
+}
+
 fn support(t: &TensorF2, a: usize) -> (Vec<u32>, Vec<u32>) {
+    let [da, db, dc] = t.dims;
+    if a == 0 && db <= 16 {
+        return support_small_rows(da, db, |i, row| {
+            row[..db].copy_from_slice(&t.bits[i * db..i * db + db]);
+        });
+    }
+    if a == 1 && da <= 16 {
+        return support_small_rows(db, da, |j, row| {
+            for i in 0..da {
+                row[i] = t.bits[i * db + j];
+            }
+        });
+    }
+    if a == 2 && da * db <= 64 {
+        let mut slices = [0u64; 32];
+        for (p, &v) in t.bits.iter().enumerate() {
+            let bit = 1u64 << p;
+            let mut x = v;
+            while x != 0 {
+                let k = x.trailing_zeros() as usize;
+                x &= x - 1;
+                slices[k] |= bit;
+            }
+        }
+        let mut piv_row = [0u64; 64];
+        let mut piv_coeff = [0u32; 64];
+        let mut ids = Vec::with_capacity(dc);
+        let mut back = Vec::with_capacity(dc);
+        for i in 0..dc {
+            let mut row = slices[i];
+            let mut coeff = 0u32;
+            while row != 0 {
+                let k = row.trailing_zeros() as usize;
+                if piv_row[k] != 0 {
+                    row ^= piv_row[k];
+                    coeff ^= piv_coeff[k];
+                } else {
+                    let bit = 1u32 << ids.len();
+                    ids.push(1u32 << i);
+                    piv_row[k] = row;
+                    piv_coeff[k] = coeff ^ bit;
+                    coeff = bit;
+                    break;
+                }
+            }
+            back.push(coeff);
+        }
+        return (ids, back);
+    }
+    support_general(t, a)
+}
+
+fn support_general(t: &TensorF2, a: usize) -> (Vec<u32>, Vec<u32>) {
     let u = permute(t, [a, (a + 1) % 3, (a + 2) % 3]);
     let mut piv: Vec<Option<(Vec<u32>, u32)>> = vec![None; 32 * u.dims[1]];
     let mut ids = vec![];
@@ -109,11 +212,74 @@ pub fn concise(t: &TensorF2) -> Option<Block> {
         return None;
     }
     let axes: [_; 3] = std::array::from_fn(|a| support(t, a));
-    let rows = axes.each_ref().map(|(r, _)| r.clone());
+    // Support always selects coordinate slices in increasing order.
+    let dims = axes.each_ref().map(|(ids, _)| ids.len());
+    let tensor = if dims == t.dims {
+        t.clone()
+    } else {
+        let mut out = TensorF2::zero(dims);
+        for (i, &x) in axes[0].0.iter().enumerate() {
+            let start = x.trailing_zeros() as usize * t.dims[1];
+            for (j, &y) in axes[1].0.iter().enumerate() {
+                let v = t.bits[start + y.trailing_zeros() as usize];
+                out.bits[i * dims[1] + j] = if dims[2] == t.dims[2] {
+                    v
+                } else {
+                    apply(&axes[2].0, v)
+                };
+            }
+        }
+        out
+    };
     Some(Block {
-        tensor: transform(t, &rows),
+        tensor,
         lift: axes.map(|(_, v)| v),
     })
+}
+
+#[test]
+fn packed_support_preserves_selected_slices_and_injections() {
+    let mut seed = 193u32;
+    for dims in [
+        [6, 10, 14],
+        [16, 4, 32],
+        [17, 16, 19],
+        [32, 2, 32],
+        [2, 32, 1],
+        [15, 15, 25],
+    ] {
+        let [a, b, c] = dims;
+        let mut t = TensorF2::zero(dims);
+        for i in 0..a {
+            for j in 0..b {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                t.bits[i * b + j] = seed >> (32 - c);
+            }
+        }
+        for pass in 0..3 {
+            if pass == 1 {
+                for j in 0..b {
+                    t.bits[b + j] = t.bits[j];
+                }
+                for i in 0..a {
+                    t.bits[i * b + 1] = t.bits[i * b];
+                }
+                for w in &mut t.bits {
+                    *w &= !1;
+                }
+            } else if pass == 2 {
+                t.bits.fill(0);
+            }
+            for axis in 0..3 {
+                assert_eq!(support(&t, axis), support_general(&t, axis));
+            }
+            if let Some(block) = concise(&t) {
+                assert_eq!(block.expand(), t);
+            } else {
+                assert!(t.bits.iter().all(|&x| x == 0));
+            }
+        }
+    }
 }
 
 // Stream equations. Only pivot rows are retained.
