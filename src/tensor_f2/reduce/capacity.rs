@@ -6,6 +6,7 @@
 //! apply simultaneously, even to quotient bounds from different covers.
 mod cross;
 mod residual;
+mod sweep;
 use super::{
     TensorF2,
     adaptive::{Decision, ReductionTree},
