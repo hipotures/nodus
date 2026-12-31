@@ -10,6 +10,7 @@ use crate::tensor_f2::{
     },
 };
 use std::collections::BTreeSet;
+mod tight;
 
 struct State {
     a: Side,
@@ -348,13 +349,21 @@ impl State {
         None
     }
 
-    fn bounds(&mut self, t: &TensorF2, cap: usize, tr: &ReductionTree) -> Option<String> {
+    fn bounds(
+        &mut self,
+        t: &TensorF2,
+        cap: usize,
+        tr: &ReductionTree,
+        stop: &mut impl FnMut() -> bool,
+    ) -> Option<String> {
         self.propagate(cap)
             .or_else(|| self.update_lower_axis(t, cap, 0, tr))
             .or_else(|| self.update_lower_axis(t, cap, 1, tr))
             .or_else(|| self.span_cut_ab(t, cap, tr))
             .or_else(|| self.hybrid_t8_axis(t, cap, 0, 48, tr))
             .or_else(|| self.hybrid_t8_axis(t, cap, 1, 48, tr))
+            .or_else(|| self.tight(t, cap, 0, tr, stop))
+            .or_else(|| self.tight(t, cap, 1, tr, stop))
     }
 }
 impl Mixed {
@@ -386,7 +395,7 @@ impl Mixed {
         };
         let grid = Grid::build(self, cap, &mut excluded, &mut stop)?;
         let mut state = State::new(grid);
-        let result = state.bounds(t, cap, &tr);
+        let result = state.bounds(t, cap, &tr, &mut stop);
         if stop() { None } else { result }
     }
 }
