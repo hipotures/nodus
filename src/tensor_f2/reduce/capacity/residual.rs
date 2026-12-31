@@ -101,12 +101,20 @@ impl Capacity {
                     return None;
                 }
                 let plan = Mixed::fixed(&q, &[(axis, h)])?;
-                if (0..plan.branches()).all(|i| {
-                    !stop()
-                        && plan.child(i).is_some_and(|t| {
-                            tree.inspect(&t, goal - 1).decision == Decision::Excluded
-                        })
-                }) {
+                let mut complete = true;
+                for i in 0..plan.branches() {
+                    if stop() {
+                        return None;
+                    }
+                    if !plan
+                        .child(i)
+                        .is_some_and(|t| tree.inspect(&t, goal - 1).decision == Decision::Excluded)
+                    {
+                        complete = false;
+                        break;
+                    }
+                }
+                if complete {
                     cut.cover = Some((axis, h));
                     return Some(cut);
                 }
@@ -239,7 +247,7 @@ impl Capacity {
         };
         let n = span.len() - 1;
         'basis: for mut code in 0..n.pow(k as u32) {
-            if stop() {
+            if (k < 4 || code % 64 == 0) && stop() {
                 return None;
             }
             let mut vs = [0u32; 4];
