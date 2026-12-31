@@ -1,6 +1,7 @@
 //! Propagate unrestricted two-step exclusions in the original coordinates.
 //! No inference here is exported as an unconditional child exclusion.
 mod profile;
+pub use profile::TripleReport;
 use super::{Mixed, hits, ones, permute, rank};
 use crate::tensor_f2::reduce::mixed::project;
 

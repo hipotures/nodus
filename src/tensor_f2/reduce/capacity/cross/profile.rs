@@ -12,6 +12,8 @@ use crate::tensor_f2::{
 use std::collections::BTreeSet;
 mod cosets;
 mod tight;
+mod triples;
+pub use triples::TripleReport;
 
 struct State {
     a: Side,

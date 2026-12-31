@@ -13,7 +13,7 @@ use super::{
     mixed::Mixed,
     ones, permute, rank,
 };
-pub use cross::CrossCut;
+pub use cross::{CrossCut, TripleReport};
 pub use residual::{SpanCut, TightCut};
 
 /// Reference to an exclusion of a one-step quotient at the indicated cap.
