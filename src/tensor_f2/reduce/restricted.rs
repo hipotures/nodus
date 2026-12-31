@@ -14,6 +14,7 @@ use super::{
 use crate::tensor_f2::centroid::concise;
 use std::collections::HashMap;
 
+mod four;
 struct Class {
     q: u64,
     products: Vec<u64>,
@@ -96,6 +97,20 @@ fn search(
     if d > 8 || stop() {
         return Decision::Unresolved;
     }
+    let mut s = build(t, xs, ys, d, nodes, stop);
+    let (p, z) = basis64(&s.zero);
+    s.visit(0, 0, &[0], &[0; 64], &p, z)
+}
+
+fn build<'a>(
+    t: &'a TensorF2,
+    xs: &[u32],
+    ys: &[u32],
+    d: usize,
+    nodes: usize,
+    stop: &'a mut dyn FnMut() -> bool,
+) -> Search<'a> {
+    let [_, b, c] = t.dims;
     let mut slices = vec![0; c];
     for (i, &word) in t.bits.iter().enumerate() {
         for k in ones(word) {
@@ -112,7 +127,7 @@ fn search(
         }
     }
     let zero = classes.remove(&0).unwrap_or_default();
-    let (piv, z) = basis64(&zero);
+    let (piv, _) = basis64(&zero);
     // Keep actual rank-one columns, independent modulo the zero class.
     let mut space = classes
         .into_iter()
@@ -133,7 +148,6 @@ fn search(
         remaining: nodes,
         stop,
     }
-    .visit(0, 0, &[0], &[0; 64], &piv, z)
 }
 
 impl Search<'_> {
