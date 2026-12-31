@@ -31,7 +31,7 @@ pub struct Cut {
     pub premises: Vec<Exclusion>,
 }
 
-fn contraction(t: &TensorF2, axis: usize, h: u32) -> usize {
+pub(super) fn contraction(t: &TensorF2, axis: usize, h: u32) -> usize {
     let v = permute(t, [axis, (axis + 1) % 3, (axis + 2) % 3]);
     let b = v.dims[1];
     rank((0..b).map(|j| ones(h).fold(0, |row, i| row ^ v.bits[i * b + j])))
