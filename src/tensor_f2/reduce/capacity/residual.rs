@@ -45,6 +45,22 @@ impl Capacity {
         &self,
         tree: &ReductionTree,
         cover: bool,
+        stop: impl FnMut() -> bool,
+    ) -> Option<SpanCut> {
+        self.span_bound(tree, cover, false, stop)
+    }
+
+    /// Check just the projected tensor with the affine coset bound.
+    /// Keep the original search mode unchanged for archived certificates.
+    pub fn span_cosets(&self, tree: &ReductionTree) -> Option<SpanCut> {
+        self.span_bound(tree, false, true, || false)
+    }
+
+    fn span_bound(
+        &self,
+        tree: &ReductionTree,
+        cover: bool,
+        cosets: bool,
         mut stop: impl FnMut() -> bool,
     ) -> Option<SpanCut> {
         if stop() {
@@ -75,6 +91,9 @@ impl Capacity {
             forms,
             cover: None,
         };
+        if cosets {
+            return (tree.inspect_cosets(&q, goal).decision == Decision::Excluded).then_some(cut);
+        }
         match tree.inspect(&q, goal).decision {
             Decision::Excluded => return Some(cut),
             Decision::VerifiedModel(_) => return None,
