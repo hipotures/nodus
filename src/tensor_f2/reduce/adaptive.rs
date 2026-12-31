@@ -30,6 +30,38 @@ pub fn span_filter(t: &TensorF2, goal: usize) -> Span {
         Ok(n) => n,
         Err(span) => return span,
     };
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut ids = [0; 18];
+        for (dst, (k, _)) in ids
+            .iter_mut()
+            .zip(pivot.iter().enumerate().filter(|(_, r)| **r != 0))
+        {
+            *dst = k;
+        }
+        let mut basis = [0; 32];
+        let mut h = 0;
+        // The visitation order can change. Only the span dimension matters.
+        if super::rank_lanes::visit(t, &ids[..dim], |prefix, mask| {
+            for lane in super::ones(mask) {
+                if insert(&mut basis, prefix | lane as u32) {
+                    h += 1;
+                    if h == need {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .is_some()
+        {
+            return if h == need {
+                Span::Reached(h)
+            } else {
+                Span::Excluded(h)
+            };
+        }
+    }
     let mut slices = [[0u32; 32]; 18];
     for (s, k) in pivot
         .iter()
@@ -321,7 +353,7 @@ mod tests {
     #[test]
     fn span_matches_slow() {
         let mut seed = 77u32;
-        for dims in [[4, 5, 7], [3, 4, 8], [5, 4, 6]] {
+        for dims in [[4, 5, 7], [3, 4, 8], [5, 4, 6], [8, 16, 9], [17, 7, 6]] {
             for _ in 0..30 {
                 let mut t = TensorF2::zero(dims);
                 for v in &mut t.bits {
