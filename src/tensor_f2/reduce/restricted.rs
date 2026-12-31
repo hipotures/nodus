@@ -14,6 +14,7 @@ use super::{
 use crate::tensor_f2::centroid::concise;
 use std::collections::HashMap;
 
+mod flips;
 mod four;
 struct Class {
     q: u64,

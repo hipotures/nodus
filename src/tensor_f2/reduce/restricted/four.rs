@@ -40,7 +40,7 @@ impl ReductionTree {
 
 type Result4 = Result<Option<Vec<[u32; 3]>>, ()>;
 impl Search<'_> {
-    fn check4(&self, gens: [u64; 4], cap: usize) -> Option<Vec<[u32; 3]>> {
+    pub(super) fn check4(&self, gens: [u64; 4], cap: usize) -> Option<Vec<[u32; 3]>> {
         let mut sub = [0; 16];
         let (mut p, mut r) = basis64(&self.zero);
         for (i, x) in gens.into_iter().enumerate() {
