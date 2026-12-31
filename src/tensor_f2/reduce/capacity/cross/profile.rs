@@ -10,6 +10,7 @@ use crate::tensor_f2::{
     },
 };
 use std::collections::BTreeSet;
+mod cosets;
 mod tight;
 
 struct State {
@@ -395,7 +396,9 @@ impl Mixed {
         };
         let grid = Grid::build(self, cap, &mut excluded, &mut stop)?;
         let mut state = State::new(grid);
-        let result = state.bounds(t, cap, &tr, &mut stop);
+        let result = state
+            .bounds(t, cap, &tr, &mut stop)
+            .or_else(|| state.refine(t, cap, &tr, &mut stop));
         if stop() { None } else { result }
     }
 }
