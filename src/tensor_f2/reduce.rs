@@ -599,6 +599,22 @@ impl Plan {
 mod tests {
     use super::*;
     #[test]
+    fn full_slice_space_needs_no_extension_beyond_the_ambient_space() {
+        let mut t = TensorF2::zero([2, 3, 6]);
+        for i in 0..6 {
+            t.toggle([1 << (i / 3), 1 << (i % 3), 1 << i]);
+        }
+        for cap in [6, 7] {
+            assert_eq!(quotient(&t, cap, 0), Bound::Open);
+            let Outcome::Cover(w) = measured(&t, cap, 0, &mut DfsMetrics::default()) else {
+                panic!("expected a coordinate cover");
+            };
+            assert_eq!(w.len(), 6);
+            assert!(t.verified(&w));
+        }
+    }
+
+    #[test]
     fn exhaustive_cubes() {
         // Exact ranks via breadth-first sums of simple tensors, independent of SAT.
         let mut dist = [usize::MAX; 256];

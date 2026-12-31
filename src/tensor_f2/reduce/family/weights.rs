@@ -223,7 +223,9 @@ pub(super) fn excludes(scan: &Scan, x: usize, goal: usize) -> bool {
     };
     if d > 5
         || a * b > 64
-        || goal > a * b
+        // The extension to dimension goal requires room in the ambient
+        // matrix space. At equality the coordinate matrices already suffice.
+        || goal >= a * b
         || scan.low.len() > MAX_LOW
         || entry.extra.len() > MAX_LOW
     {
@@ -324,6 +326,8 @@ pub(super) fn excludes(scan: &Scan, x: usize, goal: usize) -> bool {
             return k_dim < goal;
         }
         let need = goal - slots;
+        // H = {0} is possible. Z and one representative per nonzero
+        // class can already meet the goal without any heavy class.
         if k_dim >= need {
             return false;
         }
@@ -844,6 +848,33 @@ mod tests {
             }
         }
         assert!(checked > 0);
+    }
+
+    #[test]
+    fn zero_heavy_span_and_oversized_goals_survive() {
+        use super::super::super::{TensorF2, mixed::Mixed};
+        let mut t = TensorF2::zero([4, 5, 6]);
+        for i in 0..6 {
+            t.toggle([1 << (i % 4), 1 << (i % 5), 1 << i]);
+        }
+        let plan = Mixed::fixed(&t, &[(1, 16)]).unwrap();
+        let scan = Scan::new(&plan).unwrap();
+        // Five independent simple slices remain. One ordinary label
+        // suffices to extend Z to a six-dimensional cover.
+        assert_eq!(scan.entries[16].dim, 5);
+        assert!(!excludes(&scan, 16, 6));
+
+        let mut t = TensorF2::zero([2, 4, 6]);
+        for i in 0..6 {
+            t.toggle([1 << (i / 3), 1 << (i % 3), 1 << i]);
+        }
+        t.toggle([2, 8, 1]);
+        let plan = Mixed::fixed(&t, &[(1, 8)]).unwrap();
+        let scan = Scan::new(&plan).unwrap();
+        assert_eq!(scan.entries[8].dim, 6);
+        for goal in [6, 7] {
+            assert!(!excludes(&scan, 8, goal));
+        }
     }
 
     #[test]
